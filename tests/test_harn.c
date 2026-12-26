@@ -708,6 +708,27 @@ static void test_session_and_goal_tools(const char *dir) {
     CHECK(tl.len == 4 && strcmp(tl.items[3].content, "after repair") == 0,
           "appended turn after torn tail survived reload");
     turns_free(&tl);
+    /* session_last_unanswered_user detects interrupted user turn (including mid-tool-loop),
+     * clears on final assistant text reply or roll marker. */
+    char urec[256];
+    TurnList ut;
+    turns_init(&ut);
+    turns_push(&ut, TURN_USER, "fix collisions", "u1", false, 0, NULL, NULL, NULL);
+    session_append_turn(&sess, &ut.items[0]);
+    CHECK(session_last_unanswered_user(&sess, urec, sizeof(urec)) && strcmp(urec, "fix collisions") == 0,
+          "unanswered user turn detected");
+    turns_push(&ut, TURN_ASSISTANT, "", "tc", false, 0, NULL, NULL, "[{\"id\":\"1\"}]");
+    session_append_turn(&sess, &ut.items[1]);
+    CHECK(session_last_unanswered_user(&sess, urec, sizeof(urec)) && strcmp(urec, "fix collisions") == 0,
+          "mid-tool-loop still counts as unanswered");
+    turns_push(&ut, TURN_ASSISTANT, "all fixed", "done", false, 0, NULL, NULL, NULL);
+    session_append_turn(&sess, &ut.items[2]);
+    CHECK(!session_last_unanswered_user(&sess, urec, sizeof(urec)), "final assistant reply clears pending");
+    turns_push(&ut, TURN_USER, "another task", "u2", false, 0, NULL, NULL, NULL);
+    session_append_turn(&sess, &ut.items[3]);
+    session_append_roll(&sess, 1, "rolled");
+    CHECK(!session_last_unanswered_user(&sess, urec, sizeof(urec)), "roll marker clears pending");
+    turns_free(&ut);
     session_close(&sess);
 
     /* Goal tools schema toggle + execution signals */

@@ -198,6 +198,8 @@ typedef struct {
     uint64_t     total_out_tok;
     uint32_t     goal_iters;
     bool         thinking;
+    bool         dirty_session;
+    bool         recovered_interrupted;
 } RuntimeState;
 
 typedef enum {
@@ -350,13 +352,22 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
                     (unsigned long long)rt->total_out_tok,
                     rt->goal_iters);
         }
+    } else if (!opts->prompt) {
+        char prev_user[440];
+        if (session_last_unanswered_user(&rt->sess, prev_user, sizeof(prev_user))) {
+            snprintf(rt->objective, sizeof(rt->objective),
+                     "[Interrupted prior request] %s", prev_user);
+            rt->recovered_interrupted = true;
+        }
     }
     return true;
 }
 
 static void rt_close(RuntimeState *rt) {
-    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
-                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    if (rt->dirty_session) {
+        session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                            rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    }
     agy_close(&rt->agy);
     turns_free(&rt->turns);
     ui_steer_destroy(&rt->steer);
@@ -370,6 +381,7 @@ static void rt_push_turn(RuntimeState *rt, TurnRole role, const char *content,
                          const char *tool_calls_json) {
     if (turns_push(&rt->turns, role, content, summary, pinned, blob_id,
                    tool_call_id, tool_name, tool_calls_json)) {
+        rt->dirty_session = true;
         session_append_turn(&rt->sess, &rt->turns.items[rt->turns.len - 1u]);
     }
 }
@@ -476,6 +488,7 @@ static bool rt_roll_keep_recent(RuntimeState *rt, uint32_t iter_num, const char 
         bridge_start = has_sum ? (orig_len + 1u) : orig_len;
     }
 
+    rt->dirty_session = true;
     session_append_roll(&rt->sess, iter_num, summary);
     for (size_t i = bridge_start; i < rt->turns.len; i++) {
         session_append_turn(&rt->sess, &rt->turns.items[i]);
@@ -1661,6 +1674,11 @@ static int cmd_chat(int argc, char **argv) {
         ui_banner(&rt.ui, provider_name(rt.provider), rt.model_buf, opts.dir,
                   rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
                   rt.odd_buf, had_prior);
+        if (rt.recovered_interrupted && rt.objective[0]) {
+            char imsg[240];
+            copy_single_line_utf8(imsg, sizeof(imsg), rt.objective, strlen(rt.objective));
+            ui_info(&rt.ui, imsg);
+        }
 
         char line[4096];
         char hist[64][512];

@@ -239,3 +239,68 @@ bool session_load(const Session *sess, TurnList *turns,
     free(raw);
     return true;
 }
+
+bool session_last_unanswered_user(const Session *sess, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    out[0] = '\0';
+    if (!sess || sess->fd < 0 || sess->size == 0) return false;
+
+    const uint64_t max_tail = 65536u;
+    size_t load_sz = (size_t)(sess->size > max_tail ? max_tail : sess->size);
+    uint64_t start_off = sess->size - load_sz;
+    char *raw = (char *)malloc(load_sz + 1u);
+    if (!raw) return false;
+    ssize_t got = pread_all_fd(sess->fd, raw, load_sz, start_off);
+    if (got <= 0) {
+        free(raw);
+        return false;
+    }
+    raw[got] = '\0';
+
+    Arena a;
+    arena_init(&a, 8192u);
+    size_t pos = 0;
+    if (start_off > 0) {
+        while (pos < (size_t)got && raw[pos] != '\n') pos++;
+        if (pos < (size_t)got) pos++;
+    }
+
+    bool pending_user = false;
+    while (pos < (size_t)got) {
+        size_t nl = pos;
+        while (nl < (size_t)got && raw[nl] != '\n') nl++;
+        size_t llen = nl - pos;
+        if (llen > 0) {
+            arena_reset(&a);
+            const JsonVal *v = json_parse(raw + pos, llen, &a, NULL);
+            if (v && v->type == JSON_OBJ) {
+                const char *type = json_get_str(v, "type", "");
+                if (strcmp(type, "roll") == 0) {
+                    pending_user = false;
+                    out[0] = '\0';
+                } else if (strcmp(type, "turn") == 0) {
+                    int64_t role_i = json_get_i64(v, "role", 0);
+                    if (role_i == TURN_USER) {
+                        size_t clen = 0;
+                        const char *c = json_get_str_len(v, "content", &clen);
+                        if (c && clen > 0) {
+                            copy_single_line_utf8(out, out_cap, c, clen);
+                            pending_user = (out[0] != '\0');
+                        }
+                    } else if (role_i == TURN_ASSISTANT) {
+                        const char *tcs = json_get_str(v, "tool_calls", "");
+                        if (!tcs || !tcs[0]) {
+                            pending_user = false;
+                            out[0] = '\0';
+                        }
+                    }
+                }
+            }
+        }
+        pos = (nl < (size_t)got) ? (nl + 1u) : (size_t)got;
+    }
+
+    arena_free(&a);
+    free(raw);
+    return pending_user;
+}

@@ -25,4 +25,8 @@ bool session_load(const Session *sess, TurnList *turns,
                   uint64_t *in_tok_out, uint64_t *out_tok_out,
                   uint32_t *goal_iters_out);
 
+/* Read tail of session.jsonl (single pread <= 64 KiB) and return the last user prompt
+ * if no assistant reply or roll marker followed it. */
+bool session_last_unanswered_user(const Session *sess, char *out, size_t out_cap);
+
 #endif
