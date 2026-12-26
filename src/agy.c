@@ -485,7 +485,9 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
         }
         if (deadline_ns > 0 && now_mono_ns() >= deadline_ns) {
             out->timed_out = true;
-            snprintf(out->err, sizeof(out->err), "agy idle timed out after %ds", timeout_sec);
+            snprintf(out->err, sizeof(out->err),
+                     "agy idle timed out after %ds (no stdout events — raise with --timeout N or 0 to disable, then /continue)",
+                     timeout_sec);
             kill_and_reap(as);
             agy_close(as);
             out->dt_ms = (now_mono_ns() - t0) / 1000000ULL;

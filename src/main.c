@@ -40,8 +40,9 @@ static const char *DEFAULT_SYSTEM =
     "- Record durable milestones in the repo ODD file using odd_log or write_atomic.\n"
     "- Prefer read_range over reading huge files whole.";
 
-#define OPENROUTER_DEFAULT_MODEL "deepseek/deepseek-v4.1-flash-1214"
-#define OPENROUTER_DEFAULT_URL   "https://openrouter.ai/api/v1/chat/completions"
+#define OPENROUTER_DEFAULT_MODEL     "deepseek/deepseek-v4.1-flash-1214"
+#define OPENROUTER_DEFAULT_URL       "https://openrouter.ai/api/v1/chat/completions"
+#define AGY_DEFAULT_IDLE_TIMEOUT_SEC 600
 
 typedef enum {
     PROVIDER_AGY = 0,
@@ -158,6 +159,7 @@ typedef struct {
     bool         provider_explicit;
     bool         url_explicit;
     bool         model_explicit;
+    bool         timeout_explicit;
     const char  *url;
     const char  *model;
     const char  *effort;
@@ -295,7 +297,7 @@ static void print_usage(void) {
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
-        "  --timeout <sec>         HTTP/agy timeout seconds (default: 120)\n"
+        "  --timeout <sec>         HTTP timeout (default: 120s); agy idle timeout (default: 600s, 0=off)\n"
         "  --verbose               Log token budget, retries, and tool timings to stderr"
     );
 }
@@ -721,6 +723,28 @@ static void build_ui_image_lines(const RuntimeState *rt, UiImageLine *out, size_
     }
 }
 
+static void agy_save_checkpoint(RuntimeState *rt, const AgyUiCtx *actx,
+                                const char *user_prompt, const char *label,
+                                int tool_count, size_t pct) {
+    if (tool_count <= 0) return;
+    char ctitle[96], req_short[200];
+    copy_single_line_utf8(req_short, sizeof(req_short), user_prompt, strlen(user_prompt));
+    snprintf(ctitle, sizeof(ctitle), "%s (%d tools, %zu%%)", label, tool_count, pct);
+    Buf cbody;
+    buf_init(&cbody);
+    buf_append_f(&cbody, "Request: %s", req_short);
+    if (actx->recent_n > 0) {
+        buf_append_str(&cbody, "\nTools:");
+        int rstart = (actx->recent_n < 8) ? 0 : actx->recent_head;
+        for (int i = 0; i < actx->recent_n; i++) {
+            buf_append_f(&cbody, "\n%s", actx->recent_tools[(rstart + i) % 8]);
+        }
+    }
+    (void)store_mem_put(&rt->store, MEM_KIND_FACT, "roll/checkpoint",
+                        ctitle, cbody.data ? cbody.data : "", rt->odd_buf, false);
+    buf_free(&cbody);
+}
+
 static VisionCap show_image_card(const RuntimeState *rt, const char *store_dir, bool interactive) {
     if (rt->images.count == 0) return VISION_UNKNOWN;
     char reason[128];
@@ -841,7 +865,9 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         buf_init(&resp);
         AgyTurnResult res;
         agy_cb_start_llm(&actx);
-        bool ok = agy_send_turn(&rt->agy, wire.data, opts->timeout_sec, &g_cancel, &cbs, &res, &resp);
+        /* agy emits no stdout while thinking or generating large tool edits; use a higher default idle cap. */
+        int agy_timeout = opts->timeout_explicit ? opts->timeout_sec : AGY_DEFAULT_IDLE_TIMEOUT_SEC;
+        bool ok = agy_send_turn(&rt->agy, wire.data, agy_timeout, &g_cancel, &cbs, &res, &resp);
         agy_cb_stop_spinners(&actx);
         buf_free(&wire);
 
@@ -859,6 +885,12 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         if (res.ctx_used > 0) rt->last_stats.total_tokens = res.ctx_used;
 
         if (!ok) {
+            if (res.timed_out && actx.tool_count > 0) {
+                size_t pct = rt->cfg.max_ctx_tokens > 0
+                    ? (rt->last_stats.total_tokens * 100u) / rt->cfg.max_ctx_tokens : 0u;
+                agy_save_checkpoint(rt, &actx, user_prompt, "Idle-timeout checkpoint",
+                                    actx.tool_count, pct);
+            }
             ui_err(&rt->ui, res.err[0] ? res.err : "agy turn failed");
             buf_free(&actx.step_text);
             buf_free(&actx.pending_text);
@@ -877,24 +909,8 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                 ? (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens : 0u;
             uint64_t rt0 = now_mono_ns();
             /* Save a deterministic superseding checkpoint pointer before rolling so mem.jsonl stays current. */
-            if (res.tool_count > 0) {
-                char ctitle[80], req_short[200];
-                copy_single_line_utf8(req_short, sizeof(req_short), user_prompt, strlen(user_prompt));
-                snprintf(ctitle, sizeof(ctitle), "Auto-roll checkpoint (%d tools, %zu%%)", res.tool_count, pct);
-                Buf cbody;
-                buf_init(&cbody);
-                buf_append_f(&cbody, "Request: %s", req_short);
-                if (actx.recent_n > 0) {
-                    buf_append_str(&cbody, "\nTools:");
-                    int rstart = (actx.recent_n < 8) ? 0 : actx.recent_head;
-                    for (int i = 0; i < actx.recent_n; i++) {
-                        buf_append_f(&cbody, "\n%s", actx.recent_tools[(rstart + i) % 8]);
-                    }
-                }
-                (void)store_mem_put(&rt->store, MEM_KIND_FACT, "roll/checkpoint",
-                                    ctitle, cbody.data ? cbody.data : "", rt->odd_buf, false);
-                buf_free(&cbody);
-            }
+            agy_save_checkpoint(rt, &actx, user_prompt, "Auto-roll checkpoint",
+                                res.tool_count, pct);
             size_t kept_n = 0;
             char rsum[180], imsg[220];
             snprintf(rsum, sizeof(rsum),
@@ -1846,7 +1862,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--max-steps") == 0 && *i + 1 < argc)  { opts->max_steps = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--max-iters") == 0 && *i + 1 < argc)  { opts->max_iters = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--max-retries") == 0 && *i + 1 < argc){ opts->max_retries = atoi(argv[++(*i)]); return true; }
-    if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); opts->timeout_explicit = true; return true; }
     if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
     if (strcmp(a, "--thinking") == 0)                    { opts->thinking = true; return true; }
     if (strcmp(a, "--verbose") == 0)                     { opts->verbose = true; return true; }

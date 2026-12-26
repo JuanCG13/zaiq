@@ -1142,6 +1142,14 @@ static void test_agy_provider(void) {
           "agy midturn roll killed worker and captured step + think tokens");
     rec.roll_on_ctx = false;
 
+    /* Idle timeout fires cleanly with actionable guidance when stdout stays silent. */
+    CHECK(agy_ensure_started(&as, "m4", "", dir, err, sizeof(err)), "agy restart for idle timeout");
+    cancel = 0;
+    AgyTurnResult rto;
+    CHECK(!agy_send_turn(&as, "HANG", 1, &cancel, &cb, &rto, &resp) &&
+          rto.timed_out && strstr(rto.err, "--timeout") != NULL && !agy_is_alive(&as),
+          "agy idle timeout actionable error");
+
     /* Cancel flag kills hanging process promptly. */
     CHECK(agy_ensure_started(&as, "m2", "", dir, err, sizeof(err)), "agy restart for cancel");
     cancel = 1;
