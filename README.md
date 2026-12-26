@@ -39,6 +39,8 @@ Inside `--dir` (default `.zaiq/`):
      - **Tier 3**: Collapsed episodic ledger (`[T#] ... -> B#`).
   3. Eviction drops Tier 3 then Tier 2 oldest-first, preserving pinned invariants.
   4. Turn selection keeps a contiguous recent tail and never splits `assistant(tool_calls)` from its `tool` responses.
+  5. At `>=90%` of `max_ctx_tokens` (including `tools_tok` in OpenRouter mode and mid-turn inside `agy`), ZaiQ auto-rolls deterministically in microseconds (`<=5K` working memory + pinned invariants + small intact recent bridge), keeping `session.jsonl` consistent for `--resume`.
+- `--timeout` acts as an idle timeout in `agy` mode (refreshing on every active stdout event) so long multi-tool turns do not falsely abort.
 - Token counts use a conservative byte ratio calibrated via EMA from server `usage.prompt_tokens`.
 
 ## Quick Usage

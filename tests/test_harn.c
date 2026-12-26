@@ -309,6 +309,39 @@ static void test_compaction_invariants(const char *dir) {
     buf_free(&msgs_json);
     turns_free(&huge_tc);
 
+    /* extra_tokens (tools_tok) must be accounted inside max_ctx_tokens, and fail closed if oversized */
+    Buf ex_msgs;
+    buf_init(&ex_msgs);
+    size_t ex_pb = 0;
+    CompactStats ex_st;
+    cfg.max_ctx_tokens = 4096;
+    cfg.reserve_out_tokens = 1024;
+    CHECK(compact_assemble_messages_ex(&s, &cfg, &calib, &turns, "obj", "sys", 1200u, &ex_msgs, &ex_pb, &ex_st),
+          "assemble_ex fits with extra_tokens");
+    CHECK(ex_st.total_tokens <= cfg.max_ctx_tokens, "assemble_ex respects max_ctx incl extra_tokens");
+    buf_clear(&ex_msgs);
+    CHECK(!compact_assemble_messages_ex(&s, &cfg, &calib, &turns, "obj", "sys", 3200u, &ex_msgs, &ex_pb, &ex_st),
+          "assemble_ex fails closed when extra_tokens + reserve >= max_ctx");
+    buf_free(&ex_msgs);
+
+    /* turns_roll_keep_recent preserves pinned turns and keeps assistant(tool_calls)+tool groups intact */
+    TurnList rl;
+    turns_init(&rl);
+    turns_push(&rl, TURN_USER, "pin rule", "PIN", true, 0, NULL, NULL, NULL);
+    turns_push(&rl, TURN_USER, "old1", "old1", false, 0, NULL, NULL, NULL);
+    turns_push(&rl, TURN_ASSISTANT, "old2", "old2", false, 0, NULL, NULL, NULL);
+    turns_push(&rl, TURN_USER, "old3", "old3", false, 0, NULL, NULL, NULL);
+    turns_push(&rl, TURN_ASSISTANT, "", "tc", false, 0, NULL, NULL, "[{\"id\":\"1\"}]");
+    turns_push(&rl, TURN_TOOL, "r1", "t1", false, 0, "1", "shell_exec", NULL);
+    turns_push(&rl, TURN_TOOL, "r2", "t2", false, 0, "2", "shell_exec", NULL);
+    size_t kept_r = 0;
+    turns_roll_keep_recent(&rl, 2u, &kept_r);
+    CHECK(rl.len == 4u && rl.items[0].pinned &&
+          rl.items[1].role == TURN_ASSISTANT && rl.items[1].tool_calls_json != NULL &&
+          rl.items[2].role == TURN_TOOL && rl.items[3].role == TURN_TOOL && kept_r == 3u,
+          "roll_keep_recent preserves pinned + intact tool group");
+    turns_free(&rl);
+
     turns_free(&turns);
     store_close(&s);
     g_pass++;
@@ -895,6 +928,7 @@ typedef struct {
     int  tool_starts;
     int  tool_dones;
     bool tool_err;
+    bool roll_on_ctx;
     size_t last_ctx;
     char last_tool[32];
     char last_preview[64];
@@ -915,10 +949,12 @@ static void mock_on_tool_done(void *ctx, const char *name, const char *preview,
     r->tool_err = is_err;
 }
 
-static void mock_on_ctx(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
+static bool mock_on_ctx(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
     (void)llm_ms; (void)is_tool_done;
     AgyCbRec *r = (AgyCbRec *)ctx;
     if (ctx_used > 0) r->last_ctx = ctx_used;
+    if (!is_tool_done && r->roll_on_ctx && ctx_used >= 100000u) return true;
+    return false;
 }
 
 static void test_agy_provider(void) {
@@ -950,6 +986,17 @@ static void test_agy_provider(void) {
         "    if 'FAIL' in txt:\n"
         "        sys.stderr.write('boom stderr\\n'); sys.stderr.flush()\n"
         "        sys.exit(3)\n"
+        "    if 'IDLE_ALIVE' in txt:\n"
+        "        for k in range(4):\n"
+        "            time.sleep(0.35)\n"
+        "            print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'ACTIVE','tool_name':'read_file','tool_info':{'parameters':{'Path': os.getcwd() + f'/src/f{k}.c'}}}}), flush=True)\n"
+        "            print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'DONE','tool_name':'read_file','duration_seconds':0.01,'tool_info':{'parameters':{'Path': os.getcwd() + f'/src/f{k}.c'},'output':'ok'}}}), flush=True)\n"
+        "        print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':'IDLE_OK','usage':{'input_tokens':cum_in+100,'output_tokens':cum_out+10,'cache_read_tokens':cum_cache}}}), flush=True)\n"
+        "        cum_in += 100; cum_out += 10; continue\n"
+        "    if 'MID_ROLL' in txt:\n"
+        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.1,'usage':{'input_tokens':120000,'output_tokens':77,'cache_read_tokens':0}}}), flush=True)\n"
+        "        time.sleep(5)\n"
+        "        continue\n"
         "    if 'NO_NL' in txt:\n"
         "        sys.stdout.write(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':'NO_NL_OK','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}))\n"
         "        sys.stdout.flush(); sys.stdout.close(); time.sleep(2); sys.exit(0)\n"
@@ -1026,6 +1073,21 @@ static void test_agy_provider(void) {
     CHECK(agy_send_turn(&as, "NO_NL", 5, &cancel, &cb, &ra, &resp) && strcmp(resp.data, "NO_NL_OK") == 0,
           "agy unterminated final result ok");
     CHECK(!agy_is_alive(&as), "agy dead session closed after EOF result");
+
+    /* Idle timeout refreshes on active events, and cwd prefix is stripped from preview. */
+    CHECK(agy_ensure_started(&as, "m4", "", dir, err, sizeof(err)), "agy start m4");
+    memset(&rec, 0, sizeof(rec));
+    AgyTurnResult ridle, rroll;
+    CHECK(agy_send_turn(&as, "IDLE_ALIVE", 1, &cancel, &cb, &ridle, &resp) && strcmp(resp.data, "IDLE_OK") == 0,
+          "agy idle timeout stayed alive across active events");
+    CHECK(strcmp(rec.last_preview, "src/f3.c") == 0, "agy preview strips cwd prefix");
+
+    /* Mid-turn roll aborts cleanly, closes process, and surfaces step token totals. */
+    rec.roll_on_ctx = true;
+    CHECK(agy_send_turn(&as, "MID_ROLL", 5, &cancel, &cb, &rroll, &resp), "agy midturn roll ok");
+    CHECK(rroll.rolled_midturn && rroll.in_tok == 120000 && rroll.out_tok == 77 && !agy_is_alive(&as),
+          "agy midturn roll killed worker and captured step tokens");
+    rec.roll_on_ctx = false;
 
     /* Cancel flag kills hanging process promptly. */
     CHECK(agy_ensure_started(&as, "m2", "", dir, err, sizeof(err)), "agy restart for cancel");

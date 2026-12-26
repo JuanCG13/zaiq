@@ -43,7 +43,7 @@ static double agy_json_num(const JsonVal *obj, const char *key, double fallback)
     return (v && v->type == JSON_NUM) ? v->u.num : fallback;
 }
 
-static void extract_tool_preview(const JsonVal *params, char *dst, size_t dst_cap) {
+static void extract_tool_preview(const char *cwd, const JsonVal *params, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return;
     dst[0] = '\0';
     if (!params || params->type != JSON_OBJ) return;
@@ -51,10 +51,21 @@ static void extract_tool_preview(const JsonVal *params, char *dst, size_t dst_ca
         "CommandLine", "command", "TargetFile", "Path", "path",
         "SearchPath", "Query", "query", "Url", "url", "DirectoryPath", NULL
     };
+    size_t clen = (cwd && cwd[0]) ? strlen(cwd) : 0u;
     for (int i = 0; keys[i]; i++) {
         size_t vlen = 0;
         const char *v = json_get_str_len(params, keys[i], &vlen);
         if (v && vlen > 0) {
+            if (clen > 0 && vlen >= clen && strncmp(v, cwd, clen) == 0) {
+                if (vlen == clen) {
+                    copy_single_line_utf8(dst, dst_cap, ".", 1u);
+                    return;
+                }
+                if (v[clen] == '/') {
+                    v += clen + 1u;
+                    vlen -= clen + 1u;
+                }
+            }
             copy_single_line_utf8(dst, dst_cap, v, vlen);
             return;
         }
@@ -76,14 +87,21 @@ static bool tool_output_is_err(const char *state, const JsonVal *su, const char 
 }
 
 static bool write_ndjson_cancel(int fd, const char *data, size_t len,
-                                uint64_t deadline_ns, volatile sig_atomic_t *cancel_flag) {
+                                uint64_t idle_ns, volatile sig_atomic_t *cancel_flag,
+                                bool *timed_out_io) {
+    if (timed_out_io) *timed_out_io = false;
+    uint64_t deadline_ns = idle_ns ? (now_mono_ns() + idle_ns) : 0u;
     size_t off = 0;
     while (off < len) {
         if (cancel_flag && *cancel_flag) return false;
-        if (deadline_ns > 0 && now_mono_ns() >= deadline_ns) return false;
+        if (deadline_ns > 0 && now_mono_ns() >= deadline_ns) {
+            if (timed_out_io) *timed_out_io = true;
+            return false;
+        }
         ssize_t n = write(fd, data + off, len - off);
         if (n > 0) {
             off += (size_t)n;
+            if (idle_ns) deadline_ns = now_mono_ns() + idle_ns;
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
@@ -302,7 +320,10 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
             if (strcmp(state, "DONE") == 0) {
                 const JsonVal *u = json_get(su, "usage");
                 int64_t ui = json_get_i64(u, "input_tokens", 0);
+                int64_t uo = json_get_i64(u, "output_tokens", 0);
                 int64_t uc = json_get_i64(u, "cache_read_tokens", 0);
+                if (ui > 0) out->step_in_sum += (uint64_t)ui;
+                if (uo > 0) out->step_out_sum += (uint64_t)uo;
                 double dur_s = agy_json_num(su, "duration_seconds", 0.0);
                 size_t ctx = 0;
                 if (ui > 0) ctx += (size_t)ui;
@@ -310,14 +331,20 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
                 if (ctx > 0) as->last_ctx_used = ctx;
                 out->ctx_used = as->last_ctx_used;
                 uint64_t llm_ms = dur_s > 0.0 ? (uint64_t)(dur_s * 1000.0) : 0u;
-                if (cb && cb->on_ctx_update) cb->on_ctx_update(cb->ctx, as->last_ctx_used, llm_ms, false);
+                if (cb && cb->on_ctx_update &&
+                    cb->on_ctx_update(cb->ctx, as->last_ctx_used, llm_ms, false)) {
+                    out->rolled_midturn = true;
+                    out->in_tok = out->step_in_sum;
+                    out->out_tok = out->step_out_sum;
+                    *done_io = true;
+                }
             }
         } else if (strcmp(st_type, "tool") == 0) {
             const char *tname = json_get_str(su, "tool_name", "tool");
             const JsonVal *tinfo = json_get(su, "tool_info");
             const JsonVal *params = json_get(tinfo, "parameters");
             char preview[80];
-            extract_tool_preview(params, preview, sizeof(preview));
+            extract_tool_preview(as->cwd, params, preview, sizeof(preview));
             if (strcmp(state, "ACTIVE") == 0) {
                 if (cb && cb->on_tool_start) cb->on_tool_start(cb->ctx, tname, preview);
             } else if (strcmp(state, "DONE") == 0 || strcmp(state, "ERROR") == 0 || strcmp(state, "FAILED") == 0) {
@@ -327,7 +354,7 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
                 bool is_err = tool_output_is_err(state, su, tout);
                 out->tool_count++;
                 if (cb && cb->on_tool_done) cb->on_tool_done(cb->ctx, tname, preview, is_err, tus, tout);
-                if (cb && cb->on_ctx_update) cb->on_ctx_update(cb->ctx, as->last_ctx_used, 0u, true);
+                if (cb && cb->on_ctx_update) (void)cb->on_ctx_update(cb->ctx, as->last_ctx_used, 0u, true);
             }
         }
     } else if (strcmp(ev, "result") == 0) {
@@ -395,7 +422,8 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
     }
 
     uint64_t t0 = now_mono_ns();
-    uint64_t deadline_ns = (timeout_sec > 0) ? (t0 + (uint64_t)timeout_sec * 1000000000ULL) : 0u;
+    uint64_t idle_ns = (timeout_sec > 0) ? ((uint64_t)timeout_sec * 1000000000ULL) : 0u;
+    uint64_t deadline_ns = idle_ns ? (t0 + idle_ns) : 0u;
 
     Buf payload;
     buf_init(&payload);
@@ -403,11 +431,12 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
     buf_append_json_str(&payload, prompt, strlen(prompt));
     buf_append_str(&payload, "}]}}\n");
 
-    if (!write_ndjson_cancel(as->in_fd, payload.data, payload.len, deadline_ns, cancel_flag)) {
+    bool w_to = false;
+    if (!write_ndjson_cancel(as->in_fd, payload.data, payload.len, idle_ns, cancel_flag, &w_to)) {
         buf_free(&payload);
         if (cancel_flag && *cancel_flag) {
             out->cancelled = true;
-        } else if (deadline_ns > 0 && now_mono_ns() >= deadline_ns) {
+        } else if (w_to) {
             out->timed_out = true;
             snprintf(out->err, sizeof(out->err), "agy write timed out after %ds", timeout_sec);
         } else {
@@ -418,6 +447,7 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
         return false;
     }
     buf_free(&payload);
+    if (idle_ns) deadline_ns = now_mono_ns() + idle_ns;
 
     bool done = false;
     bool out_open = true;
@@ -433,7 +463,7 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
         }
         if (deadline_ns > 0 && now_mono_ns() >= deadline_ns) {
             out->timed_out = true;
-            snprintf(out->err, sizeof(out->err), "agy timed out after %ds", timeout_sec);
+            snprintf(out->err, sizeof(out->err), "agy idle timed out after %ds", timeout_sec);
             kill_and_reap(as);
             agy_close(as);
             out->dt_ms = (now_mono_ns() - t0) / 1000000ULL;
@@ -466,6 +496,8 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
             for (;;) {
                 ssize_t rn = read(as->out_fd, rbuf, sizeof(rbuf));
                 if (rn > 0) {
+                    /* Refresh idle deadline on every active stdout chunk so long tool chains never falsely time out. */
+                    if (idle_ns) deadline_ns = now_mono_ns() + idle_ns;
                     if (as->line_buf.len + (size_t)rn > AGY_MAX_LINE_BYTES) {
                         snprintf(out->err, sizeof(out->err), "agy output line exceeded %u bytes",
                                  (unsigned)AGY_MAX_LINE_BYTES);
@@ -506,6 +538,11 @@ bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
     }
 
     out->dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+    if (out->rolled_midturn) {
+        kill_and_reap(as);
+        agy_close(as);
+        return true;
+    }
     if (!done) {
         drain_err_fd(as, &err_open);
         if (as->err_tail[0]) {

@@ -400,15 +400,96 @@ static size_t drain_steer_to_feedback(RuntimeState *rt, Buf *feedback) {
     return n;
 }
 
-static void rt_roll(RuntimeState *rt, uint32_t iter_num, const char *summary) {
-    agy_close(&rt->agy); /* Next prompt starts a fresh warm agy seeded with <=5K working memory. */
-    turns_retain_pinned(&rt->turns);
-    session_append_roll(&rt->sess, iter_num, summary);
-    if (summary && summary[0]) {
-        turns_push(&rt->turns, TURN_USER, summary, summary, false, 0, NULL, NULL, NULL);
+static bool turns_has_droppable_for_roll(const TurnList *tl, size_t max_recent_turns) {
+    if (!tl || tl->len == 0) return false;
+    if (max_recent_turns == 0) {
+        for (size_t i = 0; i < tl->len; i++) {
+            if (!tl->items[i].pinned) return true;
+        }
+        return false;
     }
+    size_t keep_from = tl->len;
+    size_t kept_recent = 0;
+    size_t i = tl->len;
+    while (i > 0) {
+        size_t grp_end = i;
+        size_t grp_start = i - 1u;
+        if (tl->items[grp_start].role == TURN_TOOL) {
+            while (grp_start > 0 && tl->items[grp_start - 1u].role == TURN_TOOL) grp_start--;
+            if (grp_start > 0 && tl->items[grp_start - 1u].role == TURN_ASSISTANT &&
+                tl->items[grp_start - 1u].tool_calls_json) {
+                grp_start--;
+            }
+        }
+        size_t grp_len = grp_end - grp_start;
+        if (kept_recent + grp_len <= max_recent_turns || keep_from == tl->len) {
+            keep_from = grp_start;
+            kept_recent += grp_len;
+            i = grp_start;
+            if (kept_recent >= max_recent_turns) break;
+        } else {
+            break;
+        }
+    }
+    for (size_t k = 0; k < keep_from; k++) {
+        if (!tl->items[k].pinned) return true;
+    }
+    return false;
+}
+
+static bool rt_roll_keep_recent(RuntimeState *rt, uint32_t iter_num, const char *summary,
+                                size_t max_recent_turns, size_t *kept_recent_out,
+                                bool force_roll) {
+    if (kept_recent_out) *kept_recent_out = 0;
+    if (!force_roll && !turns_has_droppable_for_roll(&rt->turns, max_recent_turns)) {
+        return false;
+    }
+    agy_close(&rt->agy); /* Next prompt starts a fresh warm agy seeded with <=5K working memory. */
+    size_t kept_n = 0;
+    turns_roll_keep_recent(&rt->turns, max_recent_turns, &kept_n);
+
+    /* Partition as [pinned...] [summary?] [non-pinned bridge...] to match session_load() exactly. */
+    bool has_sum = (summary && summary[0]);
+    size_t orig_len = rt->turns.len;
+    if (has_sum) {
+        if (!turns_push(&rt->turns, TURN_USER, summary, summary, false, 0, NULL, NULL, NULL)) {
+            has_sum = false;
+        }
+    }
+    size_t sum_idx = has_sum ? orig_len : rt->turns.len;
+    size_t total = rt->turns.len;
+    size_t bridge_start = 0;
+    TurnMsg *tmp = total > 0 ? (TurnMsg *)malloc(total * sizeof(TurnMsg)) : NULL;
+    if (tmp) {
+        size_t w = 0;
+        for (size_t i = 0; i < orig_len; i++) {
+            if (rt->turns.items[i].pinned) tmp[w++] = rt->turns.items[i];
+        }
+        if (has_sum) tmp[w++] = rt->turns.items[sum_idx];
+        bridge_start = w;
+        for (size_t i = 0; i < orig_len; i++) {
+            if (!rt->turns.items[i].pinned) tmp[w++] = rt->turns.items[i];
+        }
+        memcpy(rt->turns.items, tmp, total * sizeof(TurnMsg));
+        free(tmp);
+    } else {
+        bridge_start = has_sum ? (orig_len + 1u) : orig_len;
+    }
+
+    session_append_roll(&rt->sess, iter_num, summary);
+    for (size_t i = bridge_start; i < rt->turns.len; i++) {
+        session_append_turn(&rt->sess, &rt->turns.items[i]);
+    }
+    rt->last_stats.total_tokens = 0;
+    rt->last_stats.dropped_turns = 0;
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    if (kept_recent_out) *kept_recent_out = kept_n;
+    return true;
+}
+
+static void rt_roll(RuntimeState *rt, uint32_t iter_num, const char *summary) {
+    (void)rt_roll_keep_recent(rt, iter_num, summary, 0u, NULL, true);
 }
 
 static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
@@ -475,6 +556,10 @@ typedef struct {
     bool          tool_active;
     bool          warned_ctx85;
     int           tool_count;
+    size_t        roll_ctx;
+    char          recent_tools[8][120];
+    int           recent_n;
+    int           recent_head;
 } AgyUiCtx;
 
 static void agy_cb_stop_spinners(AgyUiCtx *c) {
@@ -510,14 +595,26 @@ static void agy_cb_tool_done(void *ctx, const char *name, const char *preview,
     agy_cb_stop_spinners(c);
     ui_tool_line(&c->rt->ui, name, preview, is_err, us, 0u);
     ui_tool_detail(&c->rt->ui, name, out ? out : "", is_err);
+    char rec[120];
+    snprintf(rec, sizeof(rec), "- %s %s (%s)",
+             name ? name : "tool", preview ? preview : "", is_err ? "err" : "ok");
+    if (c->recent_n < 8) {
+        strcpy(c->recent_tools[c->recent_n++], rec);
+    } else {
+        strcpy(c->recent_tools[c->recent_head], rec);
+        c->recent_head = (c->recent_head + 1) % 8;
+    }
     c->tool_count++;
     agy_cb_start_llm(c);
 }
 
-static void agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
+static bool agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
     AgyUiCtx *c = (AgyUiCtx *)ctx;
     if (ctx_used > 0) c->live.ctx_used = ctx_used;
     if (llm_ms > 0) c->live.last_llm_ms = llm_ms;
+    if (!is_tool_done && c->roll_ctx > 0 && c->live.ctx_used >= c->roll_ctx) {
+        return true; /* Trigger immediate mid-turn auto-roll. */
+    }
     if (!is_tool_done && !c->warned_ctx85 && c->live.max_ctx > 0 &&
         (c->live.ctx_used * 100u) / c->live.max_ctx >= 85u) {
         agy_cb_stop_spinners(c);
@@ -525,12 +622,14 @@ static void agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool 
         ui_fmt_tok(c->live.ctx_used, cu, sizeof(cu));
         ui_fmt_tok(c->live.max_ctx, cm, sizeof(cm));
         snprintf(wmsg, sizeof(wmsg),
-                 "context at %zu%% (%s/%s) — will auto-roll agy session at max_ctx",
-                 (c->live.ctx_used * 100u) / c->live.max_ctx, cu, cm);
+                 "context at %zu%% (%s/%s) — auto-roll triggers at %u%%",
+                 (c->live.ctx_used * 100u) / c->live.max_ctx, cu, cm,
+                 (unsigned)HARN_AUTO_ROLL_PCT);
         ui_warn(&c->rt->ui, wmsg);
         c->warned_ctx85 = true;
         agy_cb_start_llm(c);
     }
+    return false;
 }
 
 static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
@@ -548,6 +647,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
 
     PromptOutcome outcome = PROMPT_OK;
     int turn_idx = 0;
+    int midturn_rolls = 0;
     Buf cur_prompt;
     buf_init(&cur_prompt);
     buf_append_str(&cur_prompt, user_prompt);
@@ -608,6 +708,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         actx.live.step = turn_idx;
         actx.live.max_steps = opts->max_steps;
         actx.live.has_stats = true;
+        actx.roll_ctx = (rt->cfg.max_ctx_tokens * HARN_AUTO_ROLL_PCT) / 100u;
 
         AgyCallbacks cbs = {
             .ctx = &actx,
@@ -641,6 +742,61 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
             outcome = PROMPT_ERR;
             break;
         }
+
+        if (res.rolled_midturn) {
+            buf_free(&resp);
+            size_t pct = rt->cfg.max_ctx_tokens > 0
+                ? (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens : 0u;
+            uint64_t rt0 = now_mono_ns();
+            size_t kept_n = 0;
+            char rsum[180], imsg[220];
+            snprintf(rsum, sizeof(rsum),
+                     "[AUTO-ROLL] agy mid-turn hit %zu%% (%d tools) — continuing fresh <=5K",
+                     pct, res.tool_count);
+            rt_roll_keep_recent(rt, rt->goal_iters, rsum, 3u, &kept_n, true);
+            uint64_t rus = (now_mono_ns() - rt0) / 1000ULL;
+            snprintf(imsg, sizeof(imsg),
+                     "mid-turn auto-roll (%zu%% → <=5K wm + %zu recent · %d tools · %lluµs) — continuing",
+                     pct, kept_n, res.tool_count, (unsigned long long)rus);
+            ui_info(&rt->ui, imsg);
+
+            if (midturn_rolls >= 16 || (res.tool_count == 0 && midturn_rolls >= 2)) {
+                ui_warn(&rt->ui, "stopped mid-turn auto-roll loop (no tool progress before 90% ctx)");
+                break;
+            }
+            midturn_rolls++;
+
+            Buf cont;
+            buf_init(&cont);
+            buf_append_f(&cont,
+                         "Auto-rolled mid-turn at %zu%% context to stay within %zu tokens. "
+                         "Continue and finish the task concisely without repeating completed work.\n"
+                         "Original request: %s\n",
+                         pct, rt->cfg.max_ctx_tokens, user_prompt);
+            if (actx.recent_n > 0) {
+                buf_append_str(&cont, "Recent completed tool actions before roll:\n");
+                int start = (actx.recent_n < 8) ? 0 : actx.recent_head;
+                for (int i = 0; i < actx.recent_n; i++) {
+                    buf_append_f(&cont, "%s\n", actx.recent_tools[(start + i) % 8]);
+                }
+            }
+            if (!goal_mode) {
+                char smsg[UI_STEER_MSG_MAX];
+                while (ui_steer_pop(&rt->steer, smsg, sizeof(smsg))) {
+                    char ssum[180], sshort[120];
+                    copy_single_line_utf8(sshort, sizeof(sshort), smsg, strlen(smsg));
+                    snprintf(ssum, sizeof(ssum), "[T%u] user (steer): %s", rt->turns.next_id, sshort);
+                    rt_push_turn(rt, TURN_USER, smsg, ssum, false, 0, NULL, NULL, NULL);
+                    ui_queued_line(&rt->ui, smsg);
+                    buf_append_f(&cont, "\n[USER STEER] %s\n", smsg);
+                }
+            }
+            buf_clear(&cur_prompt);
+            buf_append(&cur_prompt, cont.data, cont.len);
+            buf_free(&cont);
+            continue;
+        }
+        midturn_rolls = 0;
 
         const char *content = resp.data ? resp.data : "";
         if (!text_is_blank(content)) {
@@ -707,9 +863,19 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         }
         buf_free(&resp);
 
-        if (res.ctx_used > 0 && res.ctx_used >= rt->cfg.max_ctx_tokens) {
-            ui_warn(&rt->ui, "agy context reached max_ctx — rolling to fresh <=5K session");
-            rt_roll(rt, rt->goal_iters, "[ROLL] agy context reached max_ctx");
+        if (res.ctx_used > 0 && rt->cfg.max_ctx_tokens > 0 &&
+            (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens >= HARN_AUTO_ROLL_PCT) {
+            size_t pct = (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens;
+            uint64_t rt0 = now_mono_ns();
+            size_t kept_n = 0;
+            char rsum[160], imsg[200];
+            snprintf(rsum, sizeof(rsum), "[AUTO-ROLL] agy context hit %zu%% — rolled to <=5K wm", pct);
+            rt_roll_keep_recent(rt, rt->goal_iters, rsum, 3u, &kept_n, true);
+            uint64_t rus = (now_mono_ns() - rt0) / 1000ULL;
+            snprintf(imsg, sizeof(imsg),
+                     "auto-rolled agy context (%zu%% → <=5K wm + %zu recent turn%s · %lluµs)",
+                     pct, kept_n, kept_n == 1u ? "" : "s", (unsigned long long)rus);
+            ui_info(&rt->ui, imsg);
         }
 
         if (!goal_mode) {
@@ -780,18 +946,51 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         buf_init(&msgs_json);
         buf_init(&req_body);
         size_t prompt_bytes = 0;
+        size_t tools_tok = calib_est_tokens(&rt->calib, tools_json.len);
         CompactStats st;
-        if (!compact_assemble_messages(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
-                                       rt->objective, DEFAULT_SYSTEM,
-                                       &msgs_json, &prompt_bytes, &st)) {
+        if (!compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
+                                          rt->objective, DEFAULT_SYSTEM, tools_tok,
+                                          &msgs_json, &prompt_bytes, &st)) {
             ui_err(&rt->ui, "context cannot fit inside max_ctx");
             buf_free(&msgs_json);
             buf_free(&req_body);
             outcome = PROMPT_ERR;
             break;
         }
-        size_t tools_tok = calib_est_tokens(&rt->calib, tools_json.len);
-        st.total_tokens += tools_tok;
+        /* Deterministic auto-roll at >=90% real budget (keeps <=5K wm + intact recent bridge). */
+        if (st.max_ctx_tokens > 0 &&
+            (st.total_tokens * 100u) / st.max_ctx_tokens >= HARN_AUTO_ROLL_PCT &&
+            rt->turns.len > 6u) {
+            size_t before_pct = (st.total_tokens * 100u) / st.max_ctx_tokens;
+            uint64_t rt0 = now_mono_ns();
+            size_t kept_n = 0;
+            char rsum[160];
+            snprintf(rsum, sizeof(rsum),
+                     "[AUTO-ROLL] context hit %zu%% — rolled to <=5K wm + recent bridge", before_pct);
+            if (rt_roll_keep_recent(rt, rt->goal_iters, rsum, 6u, &kept_n, false)) {
+                buf_clear(&msgs_json);
+                prompt_bytes = 0;
+                if (!compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
+                                                  rt->objective, DEFAULT_SYSTEM, tools_tok,
+                                                  &msgs_json, &prompt_bytes, &st)) {
+                    ui_err(&rt->ui, "context cannot fit inside max_ctx after auto-roll");
+                    buf_free(&msgs_json);
+                    buf_free(&req_body);
+                    outcome = PROMPT_ERR;
+                    break;
+                }
+                uint64_t rus = (now_mono_ns() - rt0) / 1000ULL;
+                size_t after_pct = st.max_ctx_tokens > 0 ? (st.total_tokens * 100u) / st.max_ctx_tokens : 0u;
+                char imsg[200];
+                snprintf(imsg, sizeof(imsg),
+                         "auto-rolled context (%zu%% → %zu%% · <=5K wm + %zu recent turn%s · %lluµs)",
+                         before_pct, after_pct, kept_n, kept_n == 1u ? "" : "s",
+                         (unsigned long long)rus);
+                ui_info(&rt->ui, imsg);
+                warned_drop = false;
+                warned_ctx85 = false;
+            }
+        }
         rt->last_stats = st;
 
         if (!warned_drop && st.dropped_turns > 0) {

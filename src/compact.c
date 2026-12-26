@@ -117,6 +117,60 @@ void turns_retain_pinned(TurnList *tl) {
     tl->len = w;
 }
 
+void turns_roll_keep_recent(TurnList *tl, size_t max_recent_turns, size_t *kept_recent_out) {
+    if (kept_recent_out) *kept_recent_out = 0;
+    if (!tl) return;
+    if (max_recent_turns == 0) {
+        turns_retain_pinned(tl);
+        return;
+    }
+
+    size_t keep_from = tl->len;
+    size_t kept_recent = 0;
+    size_t i = tl->len;
+    while (i > 0) {
+        size_t grp_end = i;
+        size_t grp_start = i - 1u;
+        if (tl->items[grp_start].role == TURN_TOOL) {
+            while (grp_start > 0 && tl->items[grp_start - 1u].role == TURN_TOOL) {
+                grp_start--;
+            }
+            if (grp_start > 0 && tl->items[grp_start - 1u].role == TURN_ASSISTANT &&
+                tl->items[grp_start - 1u].tool_calls_json) {
+                grp_start--;
+            }
+        }
+        size_t grp_len = grp_end - grp_start;
+        if (kept_recent + grp_len <= max_recent_turns || keep_from == tl->len) {
+            keep_from = grp_start;
+            kept_recent += grp_len;
+            i = grp_start;
+            if (kept_recent >= max_recent_turns) break;
+        } else {
+            break;
+        }
+    }
+
+    size_t w = 0;
+    size_t non_pin_kept = 0;
+    for (size_t k = 0; k < tl->len; k++) {
+        bool keep = tl->items[k].pinned || (k >= keep_from);
+        if (keep) {
+            if (!tl->items[k].pinned && k >= keep_from) non_pin_kept++;
+            if (w != k) tl->items[w] = tl->items[k];
+            w++;
+        } else {
+            free(tl->items[k].content);
+            free(tl->items[k].summary_ptr);
+            free(tl->items[k].tool_call_id);
+            free(tl->items[k].tool_name);
+            free(tl->items[k].tool_calls_json);
+        }
+    }
+    tl->len = w;
+    if (kept_recent_out) *kept_recent_out = non_pin_kept;
+}
+
 bool turns_push(TurnList *tl, TurnRole role, const char *content, const char *summary_ptr,
                 bool pinned, uint64_t blob_id, const char *tool_call_id,
                 const char *tool_name, const char *tool_calls_json) {
@@ -436,12 +490,17 @@ static size_t serialized_turn_bytes(const TurnMsg *m, bool has_clip, size_t max_
     return n + 1u; /* leading comma in array */
 }
 
-bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const TokenCalib *calib,
-                               const TurnList *turns, const char *objective,
-                               const char *system_base, Buf *messages_json_out,
-                               size_t *prompt_bytes_out, CompactStats *stats_out) {
+bool compact_assemble_messages_ex(const Store *s, const CompactCfg *cfg, const TokenCalib *calib,
+                                  const TurnList *turns, const char *objective,
+                                  const char *system_base, size_t extra_tokens,
+                                  Buf *messages_json_out, size_t *prompt_bytes_out,
+                                  CompactStats *stats_out) {
     CompactCfg eff = *cfg;
     compact_cfg_clamp(&eff);
+    if (extra_tokens >= eff.max_ctx_tokens ||
+        eff.reserve_out_tokens + extra_tokens >= eff.max_ctx_tokens) {
+        return false;
+    }
 
     CompactStats st;
     memset(&st, 0, sizeof(st));
@@ -462,7 +521,7 @@ bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const Toke
     }
     st.workmem_tokens = calib_est_tokens(calib, workmem.len);
 
-    size_t max_prompt_tokens = eff.max_ctx_tokens - eff.reserve_out_tokens;
+    size_t max_prompt_tokens = eff.max_ctx_tokens - eff.reserve_out_tokens - extra_tokens;
     size_t base_len = system_base ? strlen(system_base) : 0;
     size_t base_tok = calib_est_tokens(calib, base_len);
 
@@ -504,7 +563,7 @@ bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const Toke
     }
 
     st.sys_tokens = calib_est_tokens(calib, sys_msg_json.len + 1u);
-    if (st.sys_tokens + st.reserve_tokens > eff.max_ctx_tokens) {
+    if (st.sys_tokens > max_prompt_tokens) {
         /* Retry without optional catalog if catalog pushed system over budget. */
         if (catalog.len > 0) {
             buf_clear(&sys_full);
@@ -525,7 +584,7 @@ bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const Toke
                  buf_append_ch(&sys_msg_json, '}');
             st.sys_tokens = calib_est_tokens(calib, sys_msg_json.len + 1u);
         }
-        if (!ok || st.sys_tokens + st.reserve_tokens > eff.max_ctx_tokens) {
+        if (!ok || st.sys_tokens > max_prompt_tokens) {
             buf_free(&sys_msg_json);
             buf_free(&workmem); buf_free(&catalog); buf_free(&sys_full);
             return false;
@@ -611,7 +670,7 @@ bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const Toke
     if (ok) ok = buf_append_ch(messages_json_out, ']');
 
     st.turns_tokens = calib_est_tokens(calib, turns_bytes);
-    st.total_tokens = st.sys_tokens + st.turns_tokens + st.reserve_tokens;
+    st.total_tokens = st.sys_tokens + st.turns_tokens + st.reserve_tokens + extra_tokens;
     if (!ok || st.total_tokens > eff.max_ctx_tokens) {
         buf_free(&sys_msg_json);
         buf_free(&workmem); buf_free(&catalog); buf_free(&sys_full);
@@ -627,4 +686,12 @@ bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const Toke
     buf_free(&catalog);
     buf_free(&sys_full);
     return true;
+}
+
+bool compact_assemble_messages(const Store *s, const CompactCfg *cfg, const TokenCalib *calib,
+                               const TurnList *turns, const char *objective,
+                               const char *system_base, Buf *messages_json_out,
+                               size_t *prompt_bytes_out, CompactStats *stats_out) {
+    return compact_assemble_messages_ex(s, cfg, calib, turns, objective, system_base, 0u,
+                                        messages_json_out, prompt_bytes_out, stats_out);
 }

@@ -35,9 +35,12 @@ typedef struct {
     bool     ok;
     bool     cancelled;
     bool     timed_out;
+    bool     rolled_midturn;
     uint64_t in_tok;
     uint64_t out_tok;
     uint64_t cache_tok;
+    uint64_t step_in_sum;
+    uint64_t step_out_sum;
     uint64_t dt_ms;
     size_t   ctx_used;
     int      tool_count;
@@ -51,7 +54,7 @@ typedef struct {
     void (*on_tool_start)(void *ctx, const char *name, const char *preview);
     void (*on_tool_done)(void *ctx, const char *name, const char *preview,
                          bool is_err, uint64_t us, const char *out);
-    void (*on_ctx_update)(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done);
+    bool (*on_ctx_update)(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done);
 } AgyCallbacks;
 
 void agy_init(AgySession *as);
