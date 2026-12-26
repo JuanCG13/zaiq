@@ -1,4 +1,4 @@
-# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.2)
+# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.5)
 
 Part of the **InzaiQ** philosophy (*Innovation, Intelligence, Quality*): a minimal C11 CLI agent harness built for fast pointer-indexed file I/O (`mmap` + `pread`),
 repo-durable ODD documentation, a hard **128K** context cap, and deterministic **≤5K**
@@ -62,7 +62,7 @@ Inside `--dir` (default `.zaiq/`):
 zaiq
 # Or override endpoint/model:
 zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --model local --odd odd/tasks/c11-agent-harness.md --verbose
-# REPL commands: /goal <obj>  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /quit
+# REPL commands: /goal <obj>  /continue  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /help  /quit
 
 # Autonomous long-running goal loop (clean <=5K working-memory roll between iterations)
 zaiq goal "Implement and verify feature X" \
@@ -72,6 +72,15 @@ zaiq goal "Implement and verify feature X" \
   --max-tokens 500000 \
   --resume
 ```
+
+## Terminal UI & Limits
+
+- Clean pastel-blue ANSI 256 interface (`NO_COLOR` and `isatty` aware; raw unstyled output when piped).
+- Opens clean at top-of-screen on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and selection keep working smoothly.
+- Live `/` command autocomplete dropdown while typing (pure `termios`, `Up`/`Down` to select or browse history, `Tab` to complete, `Esc` to dismiss).
+- Animated braille spinners with a pastel-blue shimmer wave and live elapsed timers during LLM `thinking…` requests and tool executions (disabled automatically when stderr is non-TTY).
+- Displays mid-task model commentary (`message.content` when `tool_calls` are present), compact `│ thinking` blocks (`message.reasoning` / `reasoning_content`, toggled with `--thinking` / `/thinking` without inflating <=5K working memory), `cwd`-relative tool previews, and subtle `└` detail lines on errors, writes, and `mem_put`.
+- Inspects `choices[0].finish_reason` and embedded errors so empty/`length`/`error` responses never display a silent `✓` and instead suggest `/continue`.
 
 ## Transport, Tools & Autonomous Execution
 

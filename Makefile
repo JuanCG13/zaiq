@@ -1,16 +1,16 @@
 CC      ?= gcc
-CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshadow -Wpedantic
-DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
+CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
+DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer
 
 PREFIX  ?= $(HOME)/.local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
 
 BUILD   := build
-LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c
+LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c src/ui.c
 CLI_SRC := src/main.c
 TST_SRC := tests/test_harn.c
 
-LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h
+LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h
 
 .PHONY: all install uninstall test asan bench clean
 

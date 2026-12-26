@@ -661,7 +661,8 @@ bool http_post_json_retry(const char *url, const char *api_key,
             delay_ms = base + (int)(now_mono_ns() % 500u);
         }
 
-        fprintf(stderr, "[zaiq] retry %d/%d after %s (status=%d) in %dms\n",
+        fprintf(stderr, "%s[zaiq] retry %d/%d after %s (status=%d) in %dms\n",
+                isatty(STDERR_FILENO) ? "\r\x1b[2K" : "",
                 attempt + 1, max_retries, ok ? "http" : resp->err, resp->status, delay_ms);
         if (!sleep_interruptible_ms(delay_ms, cancel_flag)) {
             snprintf(resp->err, sizeof(resp->err), "cancelled");

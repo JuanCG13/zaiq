@@ -5,6 +5,7 @@
 #include "session.h"
 #include "store.h"
 #include "tools.h"
+#include "ui.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -785,9 +786,62 @@ static void test_http_retry_and_cancel(void) {
     g_pass++;
 }
 
+static void test_ui_helpers(void) {
+    UiState ui;
+    memset(&ui, 0, sizeof(ui));
+    strcpy(ui.cwd, "/home/dev/proj");
+
+    char p[64];
+    const char *a1 = "{\"path\":\"/home/dev/proj/app/page.tsx\",\"start_line\":10,\"end_line\":40}";
+    ui_tool_arg_preview(&ui, "read_range", a1, strlen(a1), p, sizeof(p));
+    CHECK(strcmp(p, "app/page.tsx (10-40)") == 0, "preview read_range strips cwd");
+
+    const char *a2 = "{\"command\":\"cd /home/dev/proj && npm run build\"}";
+    ui_tool_arg_preview(&ui, "shell_exec", a2, strlen(a2), p, sizeof(p));
+    CHECK(strcmp(p, "npm run build") == 0, "preview shell_exec strips cd cwd");
+
+    ui.color_out = false;
+    Buf out;
+    buf_init(&out);
+    ui_render_markdown(&ui, "# Title\n**bold** and `code`\n- item\n", &out);
+    CHECK(strcmp(out.data, "# Title\n**bold** and `code`\n- item\n") == 0, "markdown raw when no color");
+
+    ui.color_out = true;
+    buf_clear(&out);
+    ui_render_markdown(&ui, "# Title\n**bold** and `code`\n- item\n| A | B |\n```c\nint x;\n```\n", &out);
+    CHECK(strstr(out.data, "\x1b[") != NULL && strstr(out.data, "Title") != NULL &&
+          strstr(out.data, "bold") != NULL && strstr(out.data, "• ") != NULL &&
+          strstr(out.data, "│") != NULL && strstr(out.data, "int x;") != NULL &&
+          strstr(out.data, "╭─") != NULL,
+          "markdown styled with pastel ANSI");
+    buf_free(&out);
+
+    /* Slash command prefix filtering for live '/' dropdown */
+    size_t idx[16];
+    size_t n_all = ui_filter_cmds("/", idx, 16);
+    CHECK(n_all >= 10, "bare slash lists all commands");
+    size_t n_co = ui_filter_cmds("/co", idx, 16);
+    CHECK(n_co == 2 && strcmp(ui_cmd_at(idx[0])->cmd, "/continue") == 0 &&
+          strcmp(ui_cmd_at(idx[1])->cmd, "/compact") == 0,
+          "prefix /co matches /continue and /compact");
+    CHECK(ui_filter_cmds("/goal my task", idx, 16) == 0, "space closes slash menu");
+    CHECK(ui_filter_cmds("/th", idx, 16) == 1 &&
+          strcmp(ui_cmd_at(idx[0])->cmd, "/thinking") == 0,
+          "prefix /th matches /thinking");
+    CHECK(ui_filter_cmds("hello", idx, 16) == 0, "non-slash yields no menu");
+
+    /* Spinner start/stop must be safe no-op when non-TTY */
+    UiSpinner sp;
+    ui.tty_err = false;
+    ui_spinner_start(&sp, &ui, false, NULL, "thinking…", 1, 40);
+    ui_spinner_stop(&sp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
+    test_ui_helpers();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";
