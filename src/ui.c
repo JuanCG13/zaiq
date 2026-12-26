@@ -35,7 +35,8 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/mem",      "/mem <query>",      "Search mmap pointer memory index",           true  },
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd <path>",       "Attach active ODD markdown spec",            true  },
-    { "/model",    "/model <id>",       "Switch model for next requests",             true  },
+    { "/model",    "/model [id]",       "Pick model interactively or set by id",      false },
+    { "/effort",   "/effort [level]",   "Set agy thinking effort (low..xhigh/max)",   false },
     { "/provider", "/provider <name>",  "Switch backend: agy (default) or openrouter", true },
     { "/resume",   "/resume",           "Reload .zaiq/session.jsonl",                 false },
     { "/help",     "/help",             "Show this command list",                     false },
@@ -965,6 +966,114 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
             }
         }
     }
+    return rc;
+}
+
+static void draw_select_menu(const UiState *ui, const char *title,
+                             const char *const *labels, const char *const *descs,
+                             size_t count, size_t sel, size_t scroll, size_t vis) {
+    bool c = ui->color_err;
+    fputs("\r\x1b[J", stderr);
+    fprintf(stderr, "  %s%s%s  %s(↑/↓ select · Enter apply · Esc cancel)%s\n",
+            col(c, C_BLUE), title ? title : "Select", col(c, C_RESET),
+            col(c, C_MUTED), col(c, C_RESET));
+    for (size_t i = 0; i < vis; i++) {
+        size_t idx = scroll + i;
+        if (idx >= count) break;
+        const char *lbl = labels[idx] ? labels[idx] : "";
+        const char *dsc = (descs && descs[idx]) ? descs[idx] : "";
+        if (idx == sel) {
+            fprintf(stderr, "  %s%s▸ %-30s %s%s\n",
+                    col(c, C_SELBG), col(c, C_ICE), lbl, dsc, col(c, C_RESET));
+        } else {
+            fprintf(stderr, "  %s  %-30s %s%s%s\n",
+                    col(c, C_BLUE), lbl, col(c, C_MUTED), dsc, col(c, C_RESET));
+        }
+    }
+    fprintf(stderr, "\x1b[%zuA", vis + 1u);
+    fflush(stderr);
+}
+
+int ui_select_menu(const UiState *ui, const char *title,
+                   const char *const *labels, const char *const *descs,
+                   size_t count, size_t initial_idx,
+                   volatile sig_atomic_t *cancel_flag) {
+    if (!ui || !labels || count == 0 || !ui->tty_in || !ui->tty_err) return -1;
+    ui_install_safety_hooks();
+    if (!g_termios_saved && tcgetattr(STDIN_FILENO, &g_orig_termios) != 0) return -1;
+    g_termios_saved = true;
+
+    struct termios raw = g_orig_termios;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | IEXTEN);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+    raw.c_cc[VMIN]  = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
+        g_termios_saved = false;
+        return -1;
+    }
+
+    size_t sel = (initial_idx < count) ? initial_idx : 0u;
+    size_t vis = count < 10u ? count : 10u;
+    size_t scroll = 0u;
+    if (sel >= vis) scroll = sel - vis + 1u;
+
+    fputs("\x1b[?25l", stderr);
+    g_cursor_hidden = true;
+    draw_select_menu(ui, title, labels, descs, count, sel, scroll, vis);
+
+    int rc = -1;
+    for (;;) {
+        unsigned char ch = 0;
+        ssize_t got = read(STDIN_FILENO, &ch, 1);
+        if (got < 0) {
+            if (errno == EINTR && cancel_flag && *cancel_flag) { rc = -2; break; }
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (got == 0) { rc = -1; break; }
+        if (ch == 3) { rc = -2; break; }
+        if (ch == 'q' || ch == 'Q') { rc = -1; break; }
+        if (ch == '\r' || ch == '\n') { rc = (int)sel; break; }
+        if (ch == 'k' || ch == 'K') {
+            sel = (sel == 0) ? (count - 1u) : (sel - 1u);
+        } else if (ch == 'j' || ch == 'J') {
+            sel = (sel + 1u) % count;
+        } else if (ch == 27) {
+            struct termios nb = raw;
+            nb.c_cc[VMIN] = 0;
+            nb.c_cc[VTIME] = 1;
+            tcsetattr(STDIN_FILENO, TCSANOW, &nb);
+            unsigned char s1 = 0, s2 = 0;
+            ssize_t r1 = read(STDIN_FILENO, &s1, 1);
+            if (r1 < 0 && errno == EINTR && cancel_flag && *cancel_flag) {
+                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                rc = -2;
+                break;
+            }
+            if (r1 == 1 && s1 == '[' && read(STDIN_FILENO, &s2, 1) == 1) {
+                if (s2 == 'A') sel = (sel == 0) ? (count - 1u) : (sel - 1u);
+                else if (s2 == 'B') sel = (sel + 1u) % count;
+                else if (s2 == 'H') sel = 0u;
+                else if (s2 == 'F') sel = count - 1u;
+            } else {
+                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                rc = -1;
+                break;
+            }
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        }
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + vis) scroll = sel - vis + 1u;
+        draw_select_menu(ui, title, labels, descs, count, sel, scroll, vis);
+    }
+
+    fputs("\r\x1b[J\x1b[?25h", stderr);
+    fflush(stderr);
+    g_cursor_hidden = false;
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
+    g_termios_saved = false;
     return rc;
 }
 

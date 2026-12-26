@@ -68,6 +68,90 @@ static const char *provider_default_model(ProviderKind p) {
     return p == PROVIDER_OPENROUTER ? OPENROUTER_DEFAULT_MODEL : AGY_DEFAULT_MODEL;
 }
 
+static const char *const AGY_MODEL_IDS[] = {
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-helium-low",
+    "gemini-helium-medium",
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+};
+static const char *const AGY_MODEL_DESCS[] = {
+    "Gemini Neon (Low)",
+    "Gemini Neon (Medium, default)",
+    "Gemini Neon (High)",
+    "Gemini Neon (XHigh)",
+    "Gemini Carbon (Low)",
+    "Gemini Carbon (Medium)",
+    "Gemini Carbon (High)",
+    "Gemini Helium (Low, fastest)",
+    "Gemini Helium (Medium)",
+    "Gemini Helium (High)",
+    "Gemini Helium (XHigh)",
+    "Gemini Hydrogen (Low)",
+    "Gemini Hydrogen (Medium)",
+    "Gemini Hydrogen (High)",
+    "Gemini Hydrogen (XHigh)",
+    "Orchestrator (Neon)",
+    "Orchestrator (Carbon)",
+    "Claude Sonnet 5.5 (Low)",
+    "Claude Sonnet 5.5 (Medium)",
+    "Claude Sonnet 5.5 (High)",
+    "Claude Opus 5.5 (Low)",
+    "Claude Opus 5.5 (Medium)",
+    "Claude Opus 5.5 (High)",
+};
+static const char *const OR_MODEL_IDS[] = {
+    "deepseek/deepseek-v4.1-flash-1214",
+    "google/gemini-2.5-pro",
+    "google/gemini-2.5-flash",
+    "anthropic/claude-sonnet-4.5",
+    "openai/gpt-5",
+};
+static const char *const OR_MODEL_DESCS[] = {
+    "DeepSeek V4.1 Flash (default)",
+    "Google Gemini 2.5 Pro",
+    "Google Gemini 2.5 Flash",
+    "Anthropic Claude Sonnet 4.5",
+    "OpenAI GPT-5",
+};
+static const char *const EFFORT_IDS[] = {
+    "default", "none", "low", "medium", "high", "xhigh", "max",
+};
+static const char *const EFFORT_DESCS[] = {
+    "Use model built-in thinking level",
+    "Disable reasoning effort",
+    "Light thinking",
+    "Balanced thinking",
+    "Deep thinking",
+    "Extra-high thinking",
+    "Maximum thinking",
+};
+
+static bool valid_effort(const char *s) {
+    if (!s || !s[0]) return true;
+    return strcmp(s, "none") == 0 || strcmp(s, "low") == 0 ||
+           strcmp(s, "medium") == 0 || strcmp(s, "high") == 0 ||
+           strcmp(s, "xhigh") == 0 || strcmp(s, "max") == 0;
+}
+
 typedef struct {
     ProviderKind provider;
     bool         provider_explicit;
@@ -75,6 +159,7 @@ typedef struct {
     bool         model_explicit;
     const char  *url;
     const char  *model;
+    const char  *effort;
     const char  *key_env;
     const char  *dir;
     const char  *odd_path;
@@ -108,6 +193,7 @@ typedef struct {
     char         objective[512];
     char         odd_buf[4096];
     char         model_buf[256];
+    char         effort_buf[16];
     uint64_t     total_in_tok;
     uint64_t     total_out_tok;
     uint32_t     goal_iters;
@@ -190,6 +276,7 @@ static void print_usage(void) {
         "  --provider <name>       agy (default, env: ZAIQ_PROVIDER) or openrouter\n"
         "  --url <url>             OpenAI-compatible URL (implies openrouter if no --provider)\n"
         "  --model <name>          Model name (env: ZAIQ_MODEL; default depends on provider)\n"
+        "  --effort <level>        agy reasoning effort: none|low|medium|high|xhigh|max\n"
         "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY, fallback: OPENROUTER_API_KEY)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
@@ -226,6 +313,9 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     ui_steer_init(&rt->steer);
     rt->thinking = opts->thinking;
     copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
+    if (opts->effort && opts->effort[0]) {
+        copy_single_line_utf8(rt->effort_buf, sizeof(rt->effort_buf), opts->effort, strlen(opts->effort));
+    }
     if (opts->odd_path && opts->odd_path[0]) {
         copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf), opts->odd_path, strlen(opts->odd_path));
         rt->cfg.odd_path = rt->odd_buf;
@@ -337,8 +427,9 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
     if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
     const char *cwd_bn = strrchr(rt->ui.cwd, '/');
     cwd_bn = (cwd_bn && cwd_bn[1]) ? cwd_bn + 1 : (rt->ui.cwd[0] ? rt->ui.cwd : ".");
-    printf(" iters=%u bpt=%.2f provider=%s model=%s cwd=%s git=%s odd=%s\n",
+    printf(" iters=%u bpt=%.2f provider=%s model=%s effort=%s cwd=%s git=%s odd=%s\n",
            rt->goal_iters, rt->calib.bytes_per_tok, provider_name(rt->provider), rt->model_buf,
+           rt->effort_buf[0] ? rt->effort_buf : "-",
            cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
 }
@@ -471,7 +562,8 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
 
         char start_err[256];
         start_err[0] = '\0';
-        if (!agy_ensure_started(&rt->agy, rt->model_buf, rt->ui.cwd, start_err, sizeof(start_err))) {
+        if (!agy_ensure_started(&rt->agy, rt->model_buf, rt->effort_buf, rt->ui.cwd,
+                                start_err, sizeof(start_err))) {
             ui_err(&rt->ui, start_err[0] ? start_err : "failed to start agy");
             outcome = PROMPT_ERR;
             break;
@@ -1284,6 +1376,18 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     }
     if (strcmp(a, "--url") == 0 && *i + 1 < argc)        { opts->url = argv[++(*i)]; opts->url_explicit = true; return true; }
     if (strcmp(a, "--model") == 0 && *i + 1 < argc)      { opts->model = argv[++(*i)]; opts->model_explicit = true; return true; }
+    if (strcmp(a, "--effort") == 0 && *i + 1 < argc) {
+        const char *ev = argv[++(*i)];
+        if (strcmp(ev, "default") == 0) {
+            opts->effort = NULL;
+        } else if (!valid_effort(ev)) {
+            fprintf(stderr, "error: invalid --effort '%s' (use none|low|medium|high|xhigh|max)\n", ev);
+            exit(2);
+        } else {
+            opts->effort = ev;
+        }
+        return true;
+    }
     if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; return true; }
     if (strcmp(a, "--dir") == 0 && *i + 1 < argc)        { opts->dir = argv[++(*i)]; return true; }
     if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
@@ -1428,7 +1532,71 @@ static int cmd_chat(int argc, char **argv) {
                 continue;
             }
             if (strcmp(line, "/odd") == 0) { ui_info(&rt.ui, "usage: /odd <path>"); continue; }
-            if (strcmp(line, "/model") == 0) { ui_info(&rt.ui, "usage: /model <id>"); continue; }
+            if (strcmp(line, "/model") == 0) {
+                const char *const *ids = (rt.provider == PROVIDER_AGY) ? AGY_MODEL_IDS : OR_MODEL_IDS;
+                const char *const *descs = (rt.provider == PROVIDER_AGY) ? AGY_MODEL_DESCS : OR_MODEL_DESCS;
+                size_t cnt = (rt.provider == PROVIDER_AGY)
+                    ? (sizeof(AGY_MODEL_IDS) / sizeof(AGY_MODEL_IDS[0]))
+                    : (sizeof(OR_MODEL_IDS) / sizeof(OR_MODEL_IDS[0]));
+                size_t cur = 0;
+                for (size_t k = 0; k < cnt; k++) {
+                    if (strcmp(ids[k], rt.model_buf) == 0) { cur = k; break; }
+                }
+                if (rt.ui.tty_in && rt.ui.tty_err) {
+                    char title[64];
+                    snprintf(title, sizeof(title), "Model (%s)", provider_name(rt.provider));
+                    int pick = ui_select_menu(&rt.ui, title, ids, descs, cnt, cur, &g_cancel);
+                    if (pick >= 0 && (size_t)pick < cnt) {
+                        copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), ids[pick], strlen(ids[pick]));
+                        char msg[320];
+                        snprintf(msg, sizeof(msg), "model = %s", rt.model_buf);
+                        ui_info(&rt.ui, msg);
+                    }
+                } else {
+                    for (size_t k = 0; k < cnt; k++) {
+                        printf("  %s%s  %s\n", (k == cur) ? "* " : "  ", ids[k], descs[k]);
+                    }
+                }
+                continue;
+            }
+            if (strcmp(line, "/effort") == 0) {
+                size_t cnt = sizeof(EFFORT_IDS) / sizeof(EFFORT_IDS[0]);
+                size_t cur = 0;
+                for (size_t k = 1; k < cnt; k++) {
+                    if (strcmp(EFFORT_IDS[k], rt.effort_buf) == 0) { cur = k; break; }
+                }
+                if (rt.ui.tty_in && rt.ui.tty_err) {
+                    int pick = ui_select_menu(&rt.ui, "Thinking effort (agy)",
+                                              EFFORT_IDS, EFFORT_DESCS, cnt, cur, &g_cancel);
+                    if (pick >= 0 && (size_t)pick < cnt) {
+                        if (pick == 0) rt.effort_buf[0] = '\0';
+                        else copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf),
+                                                   EFFORT_IDS[pick], strlen(EFFORT_IDS[pick]));
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "effort = %s",
+                                 rt.effort_buf[0] ? rt.effort_buf : "default");
+                        ui_info(&rt.ui, msg);
+                    }
+                } else {
+                    ui_info(&rt.ui, "usage: /effort <default|none|low|medium|high|xhigh|max>");
+                }
+                continue;
+            }
+            if (strncmp(line, "/effort ", 8) == 0) {
+                const char *ev = line + 8;
+                if (strcmp(ev, "default") == 0) {
+                    rt.effort_buf[0] = '\0';
+                    ui_info(&rt.ui, "effort = default");
+                } else if (!valid_effort(ev)) {
+                    ui_err(&rt.ui, "usage: /effort <default|none|low|medium|high|xhigh|max>");
+                } else {
+                    copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf), ev, strlen(ev));
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "effort = %s", rt.effort_buf);
+                    ui_info(&rt.ui, msg);
+                }
+                continue;
+            }
             if (strcmp(line, "/provider") == 0) {
                 char msg[384];
                 snprintf(msg, sizeof(msg), "provider = %s (model = %s) · usage: /provider <agy|openrouter>",

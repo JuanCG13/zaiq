@@ -929,9 +929,11 @@ static void test_agy_provider(void) {
     const char *py =
         "#!/usr/bin/env python3\n"
         "import json, os, sys, time\n"
-        "model = ''\n"
+        "model = ''; eff = ''\n"
         "if '--model' in sys.argv:\n"
         "    model = sys.argv[sys.argv.index('--model') + 1]\n"
+        "if '--effort' in sys.argv:\n"
+        "    eff = sys.argv[sys.argv.index('--effort') + 1]\n"
         "pid = os.getpid()\n"
         "print(json.dumps({'event':'init','conversation_id':'conv1','init':{'model':model}}), flush=True)\n"
         "turn = 0\n"
@@ -963,7 +965,7 @@ static void test_agy_provider(void) {
         "    step_cache = 0 if turn == 1 else 38000\n"
         "    cum_in += step_in; cum_out += 50; cum_cache += step_cache\n"
         "    print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.2,'usage':{'input_tokens':step_in,'output_tokens':50,'cache_read_tokens':step_cache}}}), flush=True)\n"
-        "    print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':f'PID={pid} T={turn} M={model}','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}), flush=True)\n";
+        "    print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':f'PID={pid} T={turn} M={model} E={eff}','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}), flush=True)\n";
     CHECK(atomic_write_file(script, py, strlen(py)), "write mock agy");
     CHECK(chmod(script, 0755) == 0, "chmod mock agy");
 
@@ -971,7 +973,7 @@ static void test_agy_provider(void) {
     AgySession as;
     agy_init(&as);
     char err[256];
-    CHECK(agy_ensure_started(&as, "m1", dir, err, sizeof(err)), "agy start m1");
+    CHECK(agy_ensure_started(&as, "m1", "", dir, err, sizeof(err)), "agy start m1");
     pid_t pid1 = as.pid;
 
     AgyCbRec rec;
@@ -996,22 +998,22 @@ static void test_agy_provider(void) {
     CHECK(strstr(resp.data, "T=2 M=m1") != NULL, "agy turn2 resp");
 
     /* Switching model must restart worker with new PID. */
-    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart m2");
+    CHECK(agy_ensure_started(&as, "m2", "high", dir, err, sizeof(err)), "agy restart m2");
     CHECK(as.pid != pid1, "agy new pid on model change");
     CHECK(agy_send_turn(&as, "third", 5, &cancel, &cb, &r3, &resp), "agy turn3 ok");
-    CHECK(r3.in_tok == 40000 && strstr(resp.data, "T=1 M=m2") != NULL, "agy model switch reset");
+    CHECK(r3.in_tok == 40000 && strstr(resp.data, "T=1 M=m2 E=high") != NULL, "agy model+effort switch reset");
 
     /* Non-zero exit captures stderr tail cleanly. */
     CHECK(!agy_send_turn(&as, "FAIL", 5, &cancel, &cb, &rfail, &resp), "agy fail returns false");
     CHECK(strstr(rfail.err, "boom stderr") != NULL, "agy stderr tail captured");
 
     /* Non-zero exit captures >512B stderr tail cleanly. */
-    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart for fail_long");
+    CHECK(agy_ensure_started(&as, "m2", "", dir, err, sizeof(err)), "agy restart for fail_long");
     CHECK(!agy_send_turn(&as, "FAIL_LONG", 5, &cancel, &cb, &rfail, &resp), "agy fail_long false");
     CHECK(strstr(rfail.err, "REAL_TAIL_ERR") != NULL, "agy long stderr tail captured");
 
     /* Missing result.usage must NOT reset cumulative baseline. */
-    CHECK(agy_ensure_started(&as, "m3", dir, err, sizeof(err)), "agy start m3");
+    CHECK(agy_ensure_started(&as, "m3", "", dir, err, sizeof(err)), "agy start m3");
     AgyTurnResult ra, rb, rc2;
     CHECK(agy_send_turn(&as, "first", 5, &cancel, &cb, &ra, &resp) && ra.in_tok == 40000 && ra.out_tok == 50,
           "agy m3 turn1");
@@ -1026,7 +1028,7 @@ static void test_agy_provider(void) {
     CHECK(!agy_is_alive(&as), "agy dead session closed after EOF result");
 
     /* Cancel flag kills hanging process promptly. */
-    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart for cancel");
+    CHECK(agy_ensure_started(&as, "m2", "", dir, err, sizeof(err)), "agy restart for cancel");
     cancel = 1;
     uint64_t ct0 = now_mono_ns();
     CHECK(!agy_send_turn(&as, "HANG", 5, &cancel, &cb, &rcanc, &resp), "agy cancel false");

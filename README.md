@@ -67,7 +67,7 @@ ZAIQ_PROVIDER=openrouter zaiq
 # Passing --url without --provider auto-selects openrouter (OpenAI-compatible HTTP mode).
 # Override endpoint/model:
 zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --model local --odd odd/tasks/c11-agent-harness.md --verbose
-# REPL commands: /goal <obj>  /continue  /compact  /thinking  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /provider <name>  /resume  /help  /quit
+# REPL commands: /goal <obj>  /continue  /compact  /thinking  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model [id]  /effort [lvl]  /provider <name>  /resume  /help  /quit
 
 # Autonomous long-running goal loop (clean <=5K working-memory roll between iterations)
 zaiq goal "Implement and verify feature X" \

@@ -176,16 +176,18 @@ void agy_close(AgySession *as) {
     as->err_len = 0;
 }
 
-bool agy_ensure_started(AgySession *as, const char *model, const char *cwd,
-                        char *err_out, size_t err_cap) {
+bool agy_ensure_started(AgySession *as, const char *model, const char *effort,
+                        const char *cwd, char *err_out, size_t err_cap) {
     if (!as) return false;
     const char *m = (model && model[0]) ? model : AGY_DEFAULT_MODEL;
+    const char *ef = (effort && effort[0]) ? effort : "";
     const char *c = (cwd && cwd[0]) ? cwd : "";
 
     if (agy_is_alive(as)) {
         int st = 0;
         pid_t r = waitpid(as->pid, &st, WNOHANG);
-        if (r == 0 && strcmp(as->model, m) == 0 && strcmp(as->cwd, c) == 0) {
+        if (r == 0 && strcmp(as->model, m) == 0 &&
+            strcmp(as->effort, ef) == 0 && strcmp(as->cwd, c) == 0) {
             return true; /* Reuse warm persistent process. */
         }
         if (r == as->pid) as->pid = -1;
@@ -222,15 +224,22 @@ bool agy_ensure_started(AgySession *as, const char *model, const char *cwd,
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
         if (c[0] && chdir(c) != 0) _exit(126);
-        char *argv[] = {
-            as->bin,
-            "--input-format", "stream-json",
-            "--output-format", "stream-json",
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-            "--model", (char *)m,
-            NULL
-        };
+        char *argv[16];
+        int ai = 0;
+        argv[ai++] = as->bin;
+        argv[ai++] = "--input-format";
+        argv[ai++] = "stream-json";
+        argv[ai++] = "--output-format";
+        argv[ai++] = "stream-json";
+        argv[ai++] = "--disable-slash-commands";
+        argv[ai++] = "--dangerously-skip-permissions";
+        argv[ai++] = "--model";
+        argv[ai++] = (char *)m;
+        if (ef[0]) {
+            argv[ai++] = "--effort";
+            argv[ai++] = (char *)ef;
+        }
+        argv[ai] = NULL;
         execvp(as->bin, argv);
         _exit(127);
     }
@@ -247,6 +256,7 @@ bool agy_ensure_started(AgySession *as, const char *model, const char *cwd,
     as->out_fd = out_p[0];
     as->err_fd = err_p[0];
     copy_single_line_utf8(as->model, sizeof(as->model), m, strlen(m));
+    copy_single_line_utf8(as->effort, sizeof(as->effort), ef, strlen(ef));
     copy_single_line_utf8(as->cwd, sizeof(as->cwd), c, strlen(c));
     as->conv_id[0] = '\0';
     as->seeded = false;

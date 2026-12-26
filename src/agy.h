@@ -18,6 +18,7 @@ typedef struct {
     int      err_fd;
     char     bin[256];
     char     model[256];
+    char     effort[16];
     char     cwd[512];
     char     conv_id[128];
     bool     seeded;
@@ -56,8 +57,8 @@ typedef struct {
 void agy_init(AgySession *as);
 void agy_close(AgySession *as);
 bool agy_is_alive(const AgySession *as);
-bool agy_ensure_started(AgySession *as, const char *model, const char *cwd,
-                        char *err_out, size_t err_cap);
+bool agy_ensure_started(AgySession *as, const char *model, const char *effort,
+                        const char *cwd, char *err_out, size_t err_cap);
 bool agy_send_turn(AgySession *as, const char *prompt, int timeout_sec,
                    volatile sig_atomic_t *cancel_flag,
                    const AgyCallbacks *cb, AgyTurnResult *out, Buf *resp_out);

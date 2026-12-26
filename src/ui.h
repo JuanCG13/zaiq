@@ -94,6 +94,12 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
                 char hist[][512], size_t *hist_len,
                 volatile sig_atomic_t *cancel_flag);
 
+/* Interactive arrow-key selector menu (returns chosen index, -1 cancel, -2 SIGINT). */
+int ui_select_menu(const UiState *ui, const char *title,
+                   const char *const *labels, const char *const *descs,
+                   size_t count, size_t initial_idx,
+                   volatile sig_atomic_t *cancel_flag);
+
 /* Read active git branch or short detached HEAD directly from .git/HEAD (no subprocess). */
 void ui_detect_git_branch(const char *cwd, char *dst, size_t dst_cap);
 
