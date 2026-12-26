@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 static const char *DEFAULT_SYSTEM =
-    "You are a concise, disciplined coding agent running inside the C11 harn harness.\n"
+    "You are a concise, disciplined coding agent running inside the C11 ZaiQ harness.\n"
     "Rules:\n"
     "- Memory is pointer-indexed: do not ask for dumps. Use mem_find / mem_get(id) for details.\n"
     "- Large tool outputs are externalized to B<id>; use blob_get(id, offset, max_bytes) to inspect slices.\n"
@@ -38,12 +38,12 @@ typedef struct {
 
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
-    const char *env_url = getenv("HARN_URL");
-    const char *env_mod = getenv("HARN_MODEL");
+    const char *env_url = getenv("ZAIQ_URL");
+    const char *env_mod = getenv("ZAIQ_MODEL");
     o->url         = (env_url && env_url[0]) ? env_url : "http://127.0.0.1:8004/v1/chat/completions";
     o->model       = (env_mod && env_mod[0]) ? env_mod : "local";
-    o->key_env     = "HARN_API_KEY";
-    o->dir         = ".harness";
+    o->key_env     = "ZAIQ_API_KEY";
+    o->dir         = ".zaiq";
     o->odd_path    = NULL;
     o->prompt      = NULL;
     o->max_ctx     = HARN_MAX_CONTEXT_CEIL;
@@ -57,26 +57,26 @@ static void opts_init(CliOpts *o) {
 
 static void print_usage(void) {
     puts(
-        "harn — zero-dependency C11 agent harness\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness\n"
         "\n"
         "Usage:\n"
-        "  harn [chat] [options]                  Interactive REPL or one-shot (-p)\n"
-        "  harn mem put --title T --body B [opts] Save a pointer-indexed memory\n"
-        "  harn mem get <id> [--dir D]            O(1) pread lookup of M<id>\n"
-        "  harn mem find <query> [--limit N] [--all] [--dir D]\n"
-        "  harn mem list [--dir D]                List active memory pointers\n"
-        "  harn mem catalog [--max-tokens N] [--pinned] [--dir D]\n"
-        "  harn mem rebuild [--dir D]             Rebuild mem.idx and blobs.idx\n"
-        "  harn blob get <id> [--offset N] [--len N] [--dir D]\n"
-        "  harn compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
-        "  harn bench [--n 10000]                 Measure store/index/compact latency\n"
+        "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
+        "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
+        "  zaiq mem get <id> [--dir D]            O(1) pread lookup of M<id>\n"
+        "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
+        "  zaiq mem list [--dir D]                List active memory pointers\n"
+        "  zaiq mem catalog [--max-tokens N] [--pinned] [--dir D]\n"
+        "  zaiq mem rebuild [--dir D]             Rebuild mem.idx and blobs.idx\n"
+        "  zaiq blob get <id> [--offset N] [--len N] [--dir D]\n"
+        "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
+        "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
         "\n"
         "Chat options:\n"
         "  -p, --prompt <text>     Run one prompt and exit\n"
-        "  --url <url>             OpenAI-compatible /v1/chat/completions URL (env: HARN_URL)\n"
-        "  --model <name>          Model name (env: HARN_MODEL, default: local)\n"
-        "  --key-env <VAR>         Env var with API key (default: HARN_API_KEY)\n"
-        "  --dir <path>            Store directory (default: .harness)\n"
+        "  --url <url>             OpenAI-compatible /v1/chat/completions URL (env: ZAIQ_URL)\n"
+        "  --model <name>          Model name (env: ZAIQ_MODEL, default: local)\n"
+        "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY)\n"
+        "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
         "  --max-ctx <tokens>      Context cap (hard-clamped <= 131072)\n"
         "  --max-workmem <tokens>  Working memory cap (hard-clamped <= 5000)\n"
@@ -145,7 +145,7 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
 
         if (opts->verbose) {
             fprintf(stderr,
-                    "[harn] step=%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu turns=%zu res=%zu) "
+                    "[zaiq] step=%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu turns=%zu res=%zu) "
                     "kept=%zu dropped=%zu mem=%u blobs=%u bpt=%.2f\n",
                     step + 1, st.total_tokens, st.max_ctx_tokens,
                     st.sys_tokens, st.workmem_tokens, st.catalog_tokens,
@@ -218,7 +218,7 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
         size_t n_tc = json_arr_len(tc_arr);
 
         if (opts->verbose) {
-            fprintf(stderr, "[harn] llm=%llums prompt_tok=%lld tool_calls=%zu\n",
+            fprintf(stderr, "[zaiq] llm=%llums prompt_tok=%lld tool_calls=%zu\n",
                     (unsigned long long)dt_ms, (long long)ptok, n_tc);
         }
 
@@ -270,7 +270,7 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
                          turns->next_id, tname, is_err ? "err" : "ok",
                          tout.len, (unsigned long long)tus);
             }
-            if (opts->verbose) fprintf(stderr, "[harn] tool %s\n", tsum);
+            if (opts->verbose) fprintf(stderr, "[zaiq] tool %s\n", tsum);
 
             turns_push(turns, TURN_TOOL, tout.data ? tout.data : "", tsum,
                        false, bid, call_id, tname, NULL);
@@ -355,14 +355,14 @@ static int cmd_chat(int argc, char **argv) {
             rc = 1;
         }
     } else {
-        fprintf(stderr, "harn REPL (ctx<=%zu, workmem<=%zu, store=%s, model=%s). Commands: /wm /stats /mem <q> /pin <text> /quit\n",
+        fprintf(stderr, "ZaiQ REPL (ctx<=%zu, workmem<=%zu, store=%s, model=%s). Commands: /wm /stats /mem <q> /pin <text> /quit\n",
                 cfg.max_ctx_tokens, cfg.max_workmem_tokens, opts.dir, opts.model);
         char objective[512];
         objective[0] = '\0';
         char *line = NULL;
         size_t lcap = 0;
         for (;;) {
-            fputs("harn> ", stderr);
+            fputs("zaiq> ", stderr);
             fflush(stderr);
             ssize_t n = getline(&line, &lcap, stdin);
             if (n <= 0) break;
@@ -429,7 +429,7 @@ static int cmd_mem(int argc, char **argv) {
         return 2;
     }
     const char *sub = argv[0];
-    const char *dir = ".harness";
+    const char *dir = ".zaiq";
     const char *kind_s = "note", *key = "", *title = "", *body = "", *ref = "";
     bool pinned = false, include_stale = false, pinned_only = false;
     size_t limit = 20, max_tok = 2000;
@@ -525,13 +525,13 @@ static int cmd_mem(int argc, char **argv) {
 
 static int cmd_blob(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[0], "get") != 0) {
-        fprintf(stderr, "usage: harn blob get <id> [--offset N] [--len N] [--dir D]\n");
+        fprintf(stderr, "usage: zaiq blob get <id> [--offset N] [--len N] [--dir D]\n");
         return 2;
     }
     uint64_t id = strtoull(argv[1], NULL, 10);
     uint64_t off = 0;
     size_t max_b = 2048;
-    const char *dir = ".harness";
+    const char *dir = ".zaiq";
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) off = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--len") == 0 && i + 1 < argc) max_b = (size_t)strtoull(argv[++i], NULL, 10);
@@ -561,7 +561,7 @@ static int cmd_blob(int argc, char **argv) {
 }
 
 static int cmd_compact(int argc, char **argv) {
-    const char *dir = ".harness";
+    const char *dir = ".zaiq";
     const char *odd_path = NULL;
     const char *objective = "";
     size_t max_wm = HARN_MAX_WORKMEM_CEIL;
@@ -633,7 +633,7 @@ static int cmd_bench(int argc, char **argv) {
 
     uint64_t *lats = (uint64_t *)malloc(n * sizeof(uint64_t));
     uint64_t *ids  = (uint64_t *)malloc(n * sizeof(uint64_t));
-    printf("harn bench (tmpdir=%s, n=%zu)\n", tmpdir, n);
+    printf("zaiq bench (tmpdir=%s, n=%zu)\n", tmpdir, n);
 
     uint64_t tot0 = now_mono_ns();
     for (size_t i = 0; i < n; i++) {
@@ -730,8 +730,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "blob") == 0)    return cmd_blob(argc - 2, argv + 2);
     if (strcmp(cmd, "compact") == 0) return cmd_compact(argc - 2, argv + 2);
     if (strcmp(cmd, "bench") == 0)   return cmd_bench(argc - 2, argv + 2);
-    /* Allow bare flags like `harn -p "..." --url ...` */
+    /* Allow bare flags like `zaiq -p "..." --url ...` */
     if (cmd[0] == '-') return cmd_chat(argc - 1, argv + 1);
-    fprintf(stderr, "error: unknown command '%s' (try harn --help)\n", cmd);
+    fprintf(stderr, "error: unknown command '%s' (try zaiq --help)\n", cmd);
     return 2;
 }

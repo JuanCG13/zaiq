@@ -11,12 +11,12 @@ LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.
 
 .PHONY: all test asan bench clean
 
-all: $(BUILD)/harn
+all: $(BUILD)/zaiq
 
 $(BUILD):
 	@mkdir -p $(BUILD)
 
-$(BUILD)/harn: $(LIB_SRC) $(CLI_SRC) $(LIB_HDR) | $(BUILD)
+$(BUILD)/zaiq: $(LIB_SRC) $(CLI_SRC) $(LIB_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc $(LIB_SRC) $(CLI_SRC) -o $@
 
 $(BUILD)/test_harn: $(LIB_SRC) $(TST_SRC) $(LIB_HDR) | $(BUILD)
@@ -31,8 +31,8 @@ test: $(BUILD)/test_harn
 asan: $(BUILD)/test_harn_asan
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_harn_asan
 
-bench: $(BUILD)/harn
-	./$(BUILD)/harn bench --n 10000
+bench: $(BUILD)/zaiq
+	./$(BUILD)/zaiq bench --n 10000
 
 clean:
 	rm -rf $(BUILD)

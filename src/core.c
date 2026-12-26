@@ -339,7 +339,7 @@ bool atomic_write_file(const char *path, const void *data, size_t len) {
     }
 
     char tmpl[4096];
-    int n = snprintf(tmpl, sizeof(tmpl), "%s/.harn_tmp_XXXXXX", dir);
+    int n = snprintf(tmpl, sizeof(tmpl), "%s/.zaiq_tmp_XXXXXX", dir);
     if (n <= 0 || (size_t)n >= sizeof(tmpl)) return false;
 
     int fd = mkstemp(tmpl);

@@ -1,13 +1,13 @@
-# harn — Zero-Dependency C11 Agent Harness (v0.1)
+# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.1)
 
-Minimal C11 CLI agent harness built for fast pointer-indexed file I/O (`mmap` + `pread`),
+Part of the **InzaiQ** philosophy (*Innovation, Intelligence, Quality*): a minimal C11 CLI agent harness built for fast pointer-indexed file I/O (`mmap` + `pread`),
 repo-durable ODD documentation, a hard **128K** context cap, and deterministic **≤5K**
 working-memory compaction — compiling in under a second with zero external libraries.
 
 ## Build, Test, and Benchmark
 
 ```bash
-make -C harness          # builds harness/build/harn (-std=c11 -O3 -march=native)
+make -C harness          # builds harness/build/zaiq (-std=c11 -O3 -march=native)
 make -C harness test     # unit + loopback HTTP end-to-end tool loop tests
 make -C harness asan     # AddressSanitizer + UBSan + LeakSanitizer run
 make -C harness bench    # measures mem_put, mem_get, mem_find, rebuild, compact
@@ -15,14 +15,14 @@ make -C harness bench    # measures mem_put, mem_get, mem_find, rebuild, compact
 
 ## Storage & Pointer Index
 
-Inside `--dir` (default `.harness/`):
+Inside `--dir` (default `.zaiq/`):
 
 - `mem.jsonl` — append-only UTF-8 JSONL source of truth (git-friendly).
 - `blobs.log` — append-only store for externalized large tool outputs (`> 2048` bytes).
 - `mem.idx` / `blobs.idx` — fixed-size binary pointer tables mapped with `mmap(MAP_SHARED)`.
   - `mem_get(id)` does an O(1) index lookup + single `pread()` of exact line bytes.
   - Same non-empty `key` supersedes prior records (`MEM_FLAG_STALE`).
-  - Deleting either `.idx` file triggers automatic rebuild on next open (or via `harn mem rebuild`).
+  - Deleting either `.idx` file triggers automatic rebuild on next open (or via `zaiq mem rebuild`).
 
 ## Context & Compaction Invariants
 
@@ -43,21 +43,21 @@ Inside `--dir` (default `.harness/`):
 
 ```bash
 # Memory CLI
-./harness/build/harn mem put --kind decision --key index-fmt --title "mmap fixed structs" \
+./harness/build/zaiq mem put --kind decision --key index-fmt --title "mmap fixed structs" \
   --body "Use 192-byte entries over mem.jsonl" --pinned --ref odd/tasks/c11-agent-harness.md
-./harness/build/harn mem find index
-./harness/build/harn mem get 1
-./harness/build/harn compact --odd odd/tasks/c11-agent-harness.md
+./harness/build/zaiq mem find index
+./harness/build/zaiq mem get 1
+./harness/build/zaiq compact --odd odd/tasks/c11-agent-harness.md
 
 # One-shot against an OpenAI-compatible local server (e.g. qwengine/vLLM/llama.cpp)
-./harness/build/harn -p "Inspect README.md and save a short fact memory" \
+./harness/build/zaiq -p "Inspect README.md and save a short fact memory" \
   --url http://127.0.0.1:8004/v1/chat/completions \
   --model local \
   --odd odd/tasks/c11-agent-harness.md \
   --verbose
 
 # Interactive REPL
-./harness/build/harn chat --url http://127.0.0.1:8004/v1/chat/completions --odd odd/tasks/c11-agent-harness.md
+./harness/build/zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --odd odd/tasks/c11-agent-harness.md
 # REPL commands: /wm  /stats  /mem <query>  /pin <text>  /quit
 ```
 

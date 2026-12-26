@@ -387,7 +387,7 @@ static bool post_https_curl(const char *url, const char *api_key,
             "curl", "-sS", "--max-time", to_buf,
             "-X", "POST", "-K", cfg_fd_path,
             "--data-binary", "@-",
-            "-w", "\n__HARN_HTTP_STATUS:%{http_code}",
+            "-w", "\n__ZAIQ_HTTP_STATUS:%{http_code}",
             (char *)url, NULL
         };
         execvp("curl", argv);
@@ -491,7 +491,7 @@ static bool post_https_curl(const char *url, const char *api_key,
         return false;
     }
 
-    const char *marker = "\n__HARN_HTTP_STATUS:";
+    const char *marker = "\n__ZAIQ_HTTP_STATUS:";
     const char *found = raw.data ? find_last_substr(raw.data, raw.len, marker) : NULL;
     if (found) {
         resp->status = atoi(found + strlen(marker));
