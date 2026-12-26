@@ -832,14 +832,40 @@ static size_t utf8_cols(const char *s, size_t nbytes) {
     return cols;
 }
 
+static size_t term_cols_now(const UiState *ui) {
+    struct winsize ws;
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 16u) {
+        return (size_t)ws.ws_col;
+    }
+    return (ui && ui->width >= 16) ? (size_t)ui->width : 80u;
+}
+
 static void draw_input_and_menu(const UiState *ui, const char *buf, size_t cursor,
                                 bool menu_open, const size_t *matches, size_t nmatch,
-                                size_t sel) {
+                                size_t sel, size_t *prev_cur_row_io, size_t *prev_end_row_io) {
     bool c = ui->color_err;
-    fprintf(stderr, "\r\x1b[2K%s%szaiq%s %s❯%s %s",
+    size_t cols = term_cols_now(ui);
+    if (prev_cur_row_io && *prev_cur_row_io > 0) {
+        fprintf(stderr, "\x1b[%zuA", *prev_cur_row_io);
+    }
+    /* Clear from prompt start row down through all previously wrapped lines and menu rows. */
+    fprintf(stderr, "\r\x1b[J%s%szaiq%s %s❯%s %s",
             col(c, C_BOLD), col(c, C_BLUE), col(c, C_RESET),
             col(c, C_ICE), col(c, C_RESET), buf);
-    fputs("\x1b[J", stderr);
+
+    const size_t prompt_cols = 7u; /* "zaiq ❯ " = 7 display columns */
+    size_t total_cols = prompt_cols + utf8_cols(buf, strlen(buf));
+    size_t end_row = (total_cols > 0u) ? ((total_cols - 1u) / cols) : 0u;
+    size_t cur_abs = prompt_cols + utf8_cols(buf, cursor);
+    size_t cur_row, cur_col;
+    if (cur_abs > 0u && cur_abs == total_cols && (total_cols % cols) == 0u) {
+        /* Exact right-margin deferred wrap keeps the cursor on end_row at the last column. */
+        cur_row = end_row;
+        cur_col = cols - 1u;
+    } else {
+        cur_row = cur_abs / cols;
+        cur_col = cur_abs % cols;
+    }
 
     size_t shown = 0;
     if (menu_open && nmatch > 0) {
@@ -860,12 +886,17 @@ static void draw_input_and_menu(const UiState *ui, const char *buf, size_t curso
         }
     }
 
-    if (shown > 0) {
-        fprintf(stderr, "\x1b[%zuA", shown);
+    size_t up = shown + (end_row > cur_row ? (end_row - cur_row) : 0u);
+    if (up > 0u) {
+        fprintf(stderr, "\x1b[%zuA", up);
     }
-    size_t target_col = 7u + utf8_cols(buf, cursor); /* "zaiq ❯ " = 7 columns */
-    fprintf(stderr, "\r\x1b[%zuC", target_col);
+    fputc('\r', stderr);
+    if (cur_col > 0u) {
+        fprintf(stderr, "\x1b[%zuC", cur_col);
+    }
     fflush(stderr);
+    if (prev_cur_row_io) *prev_cur_row_io = cur_row;
+    if (prev_end_row_io) *prev_end_row_io = end_row;
 }
 
 static void set_buf_str(char *buf, size_t cap, const char *src, size_t *len, size_t *cursor) {
@@ -978,11 +1009,13 @@ int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
     size_t h_idx = hist_len ? *hist_len : 0;
     bool menu_dismissed = false;
     size_t sel = 0;
+    size_t prev_cur_row = 0, prev_end_row = 0;
     size_t matches[ZAIQ_CMD_COUNT] = {0};
     size_t nmatch = ui_filter_cmds(out, matches, ZAIQ_CMD_COUNT);
     int rc = 0;
 
-    draw_input_and_menu(ui, out, cursor, nmatch > 0, matches, nmatch, sel);
+    draw_input_and_menu(ui, out, cursor, nmatch > 0, matches, nmatch, sel,
+                        &prev_cur_row, &prev_end_row);
 
     for (;;) {
         unsigned char ch = 0;
@@ -1018,7 +1051,8 @@ int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
                     snprintf(tmp, sizeof(tmp), "%s ", picked->cmd);
                     set_buf_str(out, out_cap, tmp, &len, &cursor);
                     nmatch = 0;
-                    draw_input_and_menu(ui, out, cursor, false, matches, 0, 0);
+                    draw_input_and_menu(ui, out, cursor, false, matches, 0, 0,
+                                        &prev_cur_row, &prev_end_row);
                     continue;
                 }
                 if (!exact) {
@@ -1154,7 +1188,8 @@ int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
 
         nmatch = menu_dismissed ? 0 : ui_filter_cmds(out, matches, ZAIQ_CMD_COUNT);
         if (sel >= nmatch || sel >= 8u) sel = 0;
-        draw_input_and_menu(ui, out, cursor, !menu_dismissed && nmatch > 0, matches, nmatch, sel);
+        draw_input_and_menu(ui, out, cursor, !menu_dismissed && nmatch > 0, matches, nmatch, sel,
+                            &prev_cur_row, &prev_end_row);
     }
 
     /* Clear any open menu rows and advance cleanly unless returning to redraw paste. */
@@ -1163,9 +1198,13 @@ int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
         g_bracket_paste = false;
     }
     if (rc == UI_READ_PASTE_IMG || rc == UI_READ_PASTED_PATH) {
-        fputs("\x1b[J\r", stderr);
+        if (prev_cur_row > 0u) fprintf(stderr, "\x1b[%zuA", prev_cur_row);
+        fputs("\r\x1b[J", stderr);
     } else {
-        fputs("\x1b[J\r\n", stderr);
+        if (prev_end_row > prev_cur_row) {
+            fprintf(stderr, "\x1b[%zuB", prev_end_row - prev_cur_row);
+        }
+        fputs("\r\n\x1b[J", stderr);
     }
     fflush(stderr);
     tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
