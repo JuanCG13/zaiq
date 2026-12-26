@@ -25,6 +25,7 @@ typedef struct {
     uint64_t prev_in_tok;
     uint64_t prev_out_tok;
     uint64_t prev_cache_tok;
+    uint64_t prev_think_tok;
     size_t   last_ctx_used;
     Buf      line_buf;
     char     err_tail[512];
@@ -39,8 +40,10 @@ typedef struct {
     uint64_t in_tok;
     uint64_t out_tok;
     uint64_t cache_tok;
+    uint64_t think_tok;
     uint64_t step_in_sum;
     uint64_t step_out_sum;
+    uint64_t step_think_sum;
     uint64_t dt_ms;
     size_t   ctx_used;
     int      tool_count;
@@ -51,6 +54,8 @@ typedef struct {
 typedef struct {
     void *ctx;
     void (*on_text_delta)(void *ctx, const char *delta, size_t len);
+    void (*on_agent_step_done)(void *ctx, uint64_t llm_ms, uint64_t in_tok,
+                               uint64_t out_tok, uint64_t think_tok, size_t ctx_used);
     void (*on_tool_start)(void *ctx, const char *name, const char *preview);
     void (*on_tool_done)(void *ctx, const char *name, const char *preview,
                          bool is_err, uint64_t us, const char *out);

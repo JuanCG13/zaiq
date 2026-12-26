@@ -35,6 +35,7 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/mem",      "/mem <query>",      "Search mmap pointer memory index",           true  },
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd <path>",       "Attach active ODD markdown spec",            true  },
+    { "/image",    "/image [path|cmd]", "Attach clipboard/file image (rm|clear|list)", false },
     { "/model",    "/model [id]",       "Pick model interactively or set by id",      false },
     { "/effort",   "/effort [level]",   "Set agy thinking effort (low..xhigh/max)",   false },
     { "/provider", "/provider <name>",  "Switch backend: agy (default) or openrouter", true },
@@ -47,6 +48,7 @@ static const UiCmd ZAIQ_CMDS[] = {
 static struct termios g_orig_termios;
 static bool g_termios_saved = false;
 static bool g_cursor_hidden = false;
+static volatile sig_atomic_t g_bracket_paste = 0;
 static bool g_atexit_reg    = false;
 static bool g_termsig_reg   = false;
 
@@ -56,6 +58,11 @@ static const char *col(bool on, const char *code) {
 
 static void ui_restore_all(void) {
     ssize_t w;
+    if (g_bracket_paste) {
+        w = write(STDERR_FILENO, "\x1b[?2004l", 8);
+        (void)w;
+        g_bracket_paste = false;
+    }
     if (g_cursor_hidden) {
         w = write(STDERR_FILENO, "\x1b[?25h", 6);
         (void)w;
@@ -707,6 +714,114 @@ void ui_step_line(const UiState *ui, int step, int max_steps, uint64_t llm_ms,
     fputc('\n', stderr);
 }
 
+void ui_agy_step_meta(const UiState *ui, uint64_t llm_ms, uint64_t in_tok,
+                      uint64_t out_tok, uint64_t think_tok,
+                      size_t ctx_used, size_t max_ctx) {
+    if (!ui->tty_err) return;
+    bool c = ui->color_err;
+    char dbuf[24], ibuf[16], obuf[16], tbuf[16], cu[16], cm[16];
+    ui_fmt_dur(llm_ms, dbuf, sizeof(dbuf));
+    ui_fmt_tok(in_tok, ibuf, sizeof(ibuf));
+    ui_fmt_tok(out_tok, obuf, sizeof(obuf));
+    ui_fmt_tok(think_tok, tbuf, sizeof(tbuf));
+    ui_fmt_tok(ctx_used, cu, sizeof(cu));
+    ui_fmt_tok(max_ctx, cm, sizeof(cm));
+    size_t pct = (max_ctx > 0) ? (ctx_used * 100u) / max_ctx : 0u;
+    if (pct > 100u) pct = 100u;
+    const char *pcol = (pct >= 90u) ? C_ERR : (pct >= 75u ? C_WARN : C_MUTED);
+
+    fprintf(stderr, "  %s·%s %sllm %s · %s in / %s out",
+            col(c, C_SOFT), col(c, C_RESET),
+            col(c, C_MUTED), dbuf, ibuf, obuf);
+    if (think_tok > 0) {
+        fprintf(stderr, " · %s%sthink %s%s%s",
+                col(c, C_RESET), col(c, C_SOFT), tbuf, col(c, C_RESET), col(c, C_MUTED));
+    }
+    if (ctx_used > 0 && max_ctx > 0) {
+        fprintf(stderr, " · %s%sctx %s/%s (%zu%%)%s",
+                col(c, C_RESET), col(c, pcol), cu, cm, pct, col(c, C_RESET));
+    } else {
+        fputs(col(c, C_RESET), stderr);
+    }
+    fputc('\n', stderr);
+}
+
+static void fmt_img_bytes(size_t bytes, char *dst, size_t dst_cap) {
+    if (bytes >= 1024u * 1024u) snprintf(dst, dst_cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    else if (bytes >= 1024u) snprintf(dst, dst_cap, "%.1f KB", (double)bytes / 1024.0);
+    else snprintf(dst, dst_cap, "%zu B", bytes);
+}
+
+void ui_images_card(const UiState *ui, const UiImageLine *items, size_t count,
+                    const char *model_label, int vision_state,
+                    const char *vision_reason, bool interactive) {
+    if (!items || count == 0) return;
+    bool c = ui->color_err;
+    const char *vmark = (vision_state == 1) ? "vision ✓" :
+                        (vision_state == 2) ? "vision ✗" : "vision ?";
+    const char *vcol = (vision_state == 1) ? C_OK :
+                       (vision_state == 2) ? C_ERR : C_WARN;
+    const char *bcol = (vision_state == 2) ? C_ERR : C_SOFT;
+    char mtrim[64];
+    copy_single_line_utf8(mtrim, sizeof(mtrim),
+                          (model_label && model_label[0]) ? model_label : "?",
+                          (model_label && model_label[0]) ? strlen(model_label) : 1u);
+
+    fprintf(stderr, "  %s╭─%s %s%zu %s attached%s  %s·%s  %s%s%s %s(%s%s%s)%s\n",
+            col(c, bcol), col(c, C_RESET),
+            col(c, C_ICE), count, count == 1u ? "image" : "images", col(c, C_RESET),
+            col(c, C_SOFT), col(c, C_RESET),
+            col(c, vcol), vmark, col(c, C_RESET),
+            col(c, C_MUTED), mtrim,
+            (vision_reason && vision_reason[0]) ? " · " : "",
+            (vision_reason && vision_reason[0]) ? vision_reason : "",
+            col(c, C_RESET));
+
+    for (size_t i = 0; i < count; i++) {
+        const UiImageLine *it = &items[i];
+        char sz[24], dims[32], ntrim[28], ptrim[52];
+        fmt_img_bytes(it->bytes, sz, sizeof(sz));
+        snprintf(dims, sizeof(dims), "%ux%u", it->width, it->height);
+        copy_single_line_utf8(ntrim, sizeof(ntrim), it->name, strlen(it->name));
+        size_t plen = strlen(it->path);
+        if (plen > 48u) {
+            const char *tail = it->path + (plen - 45u);
+            while (*tail && ((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
+            snprintf(ptrim, sizeof(ptrim), "…%s", tail);
+        } else {
+            copy_single_line_utf8(ptrim, sizeof(ptrim), it->path, plen);
+        }
+        if (vision_state == 2) {
+            fprintf(stderr, "  %s│%s  %s%-3s%s %s%-4s%s  %-10s  %-8s  %s%-20s%s  %s%s%s\n",
+                    col(c, bcol), col(c, C_RESET),
+                    col(c, C_ERR), it->id, col(c, C_RESET),
+                    col(c, C_ICE), it->format, col(c, C_RESET),
+                    dims, sz,
+                    col(c, C_ICE), ntrim, col(c, C_RESET),
+                    col(c, C_ERR), "unsupported by model", col(c, C_RESET));
+        } else {
+            fprintf(stderr, "  %s│%s  %s%-3s%s %s%-4s%s  %-10s  %-8s  %s%-20s%s  %s%s%s\n",
+                    col(c, bcol), col(c, C_RESET),
+                    col(c, C_BLUE), it->id, col(c, C_RESET),
+                    col(c, C_ICE), it->format, col(c, C_RESET),
+                    dims, sz,
+                    col(c, C_ICE), ntrim, col(c, C_RESET),
+                    col(c, C_MUTED), ptrim, col(c, C_RESET));
+        }
+    }
+    if (interactive) {
+        if (vision_state == 2) {
+            fprintf(stderr, "  %s╰─%s %sswitch to a vision model (/model) or /image clear%s\n",
+                    col(c, bcol), col(c, C_RESET), col(c, C_ERR), col(c, C_RESET));
+        } else {
+            fprintf(stderr, "  %s╰─%s %sCtrl+V paste · /image rm <n> · /image clear%s\n",
+                    col(c, bcol), col(c, C_RESET), col(c, C_MUTED), col(c, C_RESET));
+        }
+    } else {
+        fprintf(stderr, "  %s╰%s\n", col(c, bcol), col(c, C_RESET));
+    }
+}
+
 /* ---- Interactive termios line editor with live '/' dropdown ---- */
 
 static size_t utf8_cols(const char *s, size_t nbytes) {
@@ -762,11 +877,68 @@ static void set_buf_str(char *buf, size_t cap, const char *src, size_t *len, siz
     *cursor = n;
 }
 
-int ui_readline(const UiState *ui, char *out, size_t out_cap,
-                const char *initial,
-                char hist[][512], size_t *hist_len,
-                volatile sig_atomic_t *cancel_flag) {
+static int read_bracketed_paste(char *dst, size_t cap, volatile sig_atomic_t *cancel_flag) {
+    if (dst && cap > 0) dst[0] = '\0';
+    size_t len = 0;
+    static const unsigned char END_SEQ[6] = { 0x1b, '[', '2', '0', '1', '~' };
+    size_t matched = 0;
+    uint64_t idle_deadline = now_mono_ns() + 2000000000ULL; /* 2s idle gap cap */
+    int rc = 0;
+    for (;;) {
+        if (cancel_flag && *cancel_flag) { rc = -2; break; }
+        uint64_t now = now_mono_ns();
+        if (now >= idle_deadline) break;
+        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (cancel_flag && *cancel_flag) { rc = -2; break; }
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) continue;
+        unsigned char c = 0;
+        ssize_t r = read(STDIN_FILENO, &c, 1);
+        if (r < 0) {
+            if (errno == EINTR) {
+                if (cancel_flag && *cancel_flag) { rc = -2; break; }
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        if (r == 0) break;
+        idle_deadline = now_mono_ns() + 2000000000ULL;
+        if (c == END_SEQ[matched]) {
+            matched++;
+            if (matched == 6u) { rc = 1; break; }
+            continue;
+        }
+        if (matched > 0) {
+            if (dst && cap > 0) {
+                for (size_t i = 0; i < matched && len + 1u < cap; i++) {
+                    dst[len++] = (char)END_SEQ[i];
+                }
+            }
+            matched = (c == END_SEQ[0]) ? 1u : 0u;
+            if (matched > 0) continue;
+        }
+        if (dst && len + 1u < cap) {
+            dst[len++] = (char)c;
+        }
+    }
+    if (dst && cap > 0) dst[len] = '\0';
+    return rc;
+}
+
+int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
+                   const char *initial,
+                   char *paste_out, size_t paste_cap,
+                   char hist[][512], size_t *hist_len,
+                   volatile sig_atomic_t *cancel_flag) {
     if (!out || out_cap == 0) return -1;
+    if (paste_out && paste_cap > 0) paste_out[0] = '\0';
     if (!ui->tty_in || !ui->tty_err) {
         fputs("zaiq> ", stderr);
         fflush(stderr);
@@ -794,6 +966,9 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
     raw.c_cc[VMIN]  = 1;
     raw.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
+    g_bracket_paste = 1;
+    fputs("\x1b[?2004h", stderr);
+    fflush(stderr);
 
     out[0] = '\0';
     size_t len = 0, cursor = 0;
@@ -829,6 +1004,10 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
         if (ch == 4) { /* Ctrl+D */
             if (len == 0) { rc = -1; break; }
             continue;
+        }
+        if (ch == 22) { /* Ctrl+V: clipboard image paste */
+            rc = UI_READ_PASTE_IMG;
+            break;
         }
         if (ch == '\r' || ch == '\n') {
             if (!menu_dismissed && nmatch > 0) {
@@ -928,6 +1107,35 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
                             memmove(out + cursor, out + end, len - end + 1u);
                             len -= (end - cursor);
                         }
+                    } else if (s2 == '2') { /* Bracketed paste (\x1b[200~...\x1b[201~) */
+                        unsigned char p0 = 0, p1 = 0, p2 = 0;
+                        if (read(STDIN_FILENO, &p0, 1) == 1 && p0 == '0' &&
+                            read(STDIN_FILENO, &p1, 1) == 1 && p1 == '0' &&
+                            read(STDIN_FILENO, &p2, 1) == 1 && p2 == '~') {
+                            char ptmp[4096];
+                            char *pdst = (paste_out && paste_cap > 0) ? paste_out : ptmp;
+                            size_t pcap = (paste_out && paste_cap > 0) ? paste_cap : sizeof(ptmp);
+                            memset(pdst, 0, pcap);
+                            int prc = read_bracketed_paste(pdst, pcap, cancel_flag);
+                            if (prc == -2) {
+                                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                                rc = -2;
+                                break;
+                            }
+                            if (paste_out && paste_cap > 0) {
+                                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                                rc = UI_READ_PASTED_PATH;
+                                break;
+                            }
+                            for (size_t pi = 0; pdst[pi] && len + 1u < out_cap; pi++) {
+                                char pch = (pdst[pi] == '\r' || pdst[pi] == '\n') ? ' ' : pdst[pi];
+                                if ((unsigned char)pch >= 0x20u) {
+                                    memmove(out + cursor + 1u, out + cursor, len - cursor + 1u);
+                                    out[cursor++] = pch;
+                                    len++;
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -949,8 +1157,16 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
         draw_input_and_menu(ui, out, cursor, !menu_dismissed && nmatch > 0, matches, nmatch, sel);
     }
 
-    /* Clear any open menu rows and advance to the next clean line. */
-    fputs("\x1b[J\r\n", stderr);
+    /* Clear any open menu rows and advance cleanly unless returning to redraw paste. */
+    if (g_bracket_paste) {
+        fputs("\x1b[?2004l", stderr);
+        g_bracket_paste = false;
+    }
+    if (rc == UI_READ_PASTE_IMG || rc == UI_READ_PASTED_PATH) {
+        fputs("\x1b[J\r", stderr);
+    } else {
+        fputs("\x1b[J\r\n", stderr);
+    }
     fflush(stderr);
     tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
     g_termios_saved = false;
@@ -967,6 +1183,13 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
         }
     }
     return rc;
+}
+
+int ui_readline(const UiState *ui, char *out, size_t out_cap,
+                const char *initial,
+                char hist[][512], size_t *hist_len,
+                volatile sig_atomic_t *cancel_flag) {
+    return ui_readline_ex(ui, out, out_cap, initial, NULL, 0u, hist, hist_len, cancel_flag);
 }
 
 static void draw_select_menu(const UiState *ui, const char *title,
@@ -1201,8 +1424,8 @@ void ui_banner(const UiState *ui, const char *provider, const char *model,
 
     const char *prov = (provider && provider[0]) ? provider : "agy";
     char l1_vis[128], l1_sty[256];
-    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.7   %s · yolo · live steer", prov);
-    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.7%s   %s%s%s %s· yolo · live steer%s",
+    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.8   %s · yolo · live steer", prov);
+    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.8%s   %s%s%s %s· yolo · live steer%s",
              col(c, C_BOLD), col(c, C_ICE), col(c, C_RESET),
              col(c, C_BLUE), col(c, C_RESET),
              col(c, C_ICE), prov, col(c, C_RESET),
@@ -1273,7 +1496,7 @@ void ui_banner(const UiState *ui, const char *provider, const char *model,
     }
     print_rule(ui, "╰", "─", "╯");
 
-    fprintf(stderr, "  %stype %s/%s%s for commands · type mid-run to steer · Ctrl+C cancel%s\n",
+    fprintf(stderr, "  %stype %s/%s%s for commands · Ctrl+V paste image · type mid-run to steer · Ctrl+C cancel%s\n",
             col(c, C_MUTED), col(c, C_BLUE), col(c, C_RESET),
             col(c, C_MUTED), col(c, C_RESET));
     if (has_prior_session) {
@@ -1497,23 +1720,34 @@ void ui_tool_detail(const UiState *ui, const char *tool_name,
             col(c, is_err ? C_ERR : C_MUTED), detail, col(c, C_RESET));
 }
 
-void ui_turn_footer(const UiState *ui, uint64_t dt_ms, uint64_t in_tok,
-                    uint64_t out_tok, int tool_count,
-                    size_t ctx_used, size_t max_ctx, bool is_warn) {
+void ui_turn_footer_ex(const UiState *ui, uint64_t dt_ms, uint64_t in_tok,
+                       uint64_t out_tok, uint64_t think_tok, int tool_count,
+                       size_t ctx_used, size_t max_ctx, bool is_warn) {
     if (!ui->tty_err) return;
     bool c = ui->color_err;
-    char dbuf[24], ibuf[16], obuf[16], cu[16], cm[16];
+    char dbuf[24], ibuf[16], obuf[16], tbuf[16], cu[16], cm[16];
     ui_fmt_dur(dt_ms, dbuf, sizeof(dbuf));
     ui_fmt_tok(in_tok, ibuf, sizeof(ibuf));
     ui_fmt_tok(out_tok, obuf, sizeof(obuf));
+    ui_fmt_tok(think_tok, tbuf, sizeof(tbuf));
     ui_fmt_tok(ctx_used, cu, sizeof(cu));
     ui_fmt_tok(max_ctx, cm, sizeof(cm));
 
-    fprintf(stderr, "  %s%s%s %s%s · %s in / %s out · %d %s · ctx %s/%s%s\n\n",
+    fprintf(stderr, "  %s%s%s %s%s · %s in / %s out",
             col(c, is_warn ? C_WARN : C_BLUE), is_warn ? "!" : "✓", col(c, C_RESET),
-            col(c, C_MUTED), dbuf, ibuf, obuf,
+            col(c, C_MUTED), dbuf, ibuf, obuf);
+    if (think_tok > 0) {
+        fprintf(stderr, " · think %s", tbuf);
+    }
+    fprintf(stderr, " · %d %s · ctx %s/%s%s\n\n",
             tool_count, tool_count == 1 ? "tool" : "tools",
             cu, cm, col(c, C_RESET));
+}
+
+void ui_turn_footer(const UiState *ui, uint64_t dt_ms, uint64_t in_tok,
+                    uint64_t out_tok, int tool_count,
+                    size_t ctx_used, size_t max_ctx, bool is_warn) {
+    ui_turn_footer_ex(ui, dt_ms, in_tok, out_tok, 0u, tool_count, ctx_used, max_ctx, is_warn);
 }
 
 void ui_step_limit_card(const UiState *ui, int steps, uint64_t dt_ms,

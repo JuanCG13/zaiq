@@ -2,6 +2,7 @@
 #include "compact.h"
 #include "core.h"
 #include "http.h"
+#include "image.h"
 #include "json.h"
 #include "session.h"
 #include "store.h"
@@ -948,12 +949,34 @@ static void test_ui_helpers(void) {
 typedef struct {
     int  tool_starts;
     int  tool_dones;
+    int  step_dones;
     bool tool_err;
     bool roll_on_ctx;
     size_t last_ctx;
+    uint64_t last_step_think;
+    char text_seen[256];
     char last_tool[32];
     char last_preview[64];
 } AgyCbRec;
+
+static void mock_on_text_delta(void *ctx, const char *delta, size_t len) {
+    AgyCbRec *r = (AgyCbRec *)ctx;
+    size_t cur = strlen(r->text_seen);
+    size_t avail = sizeof(r->text_seen) - 1u - cur;
+    size_t cp = len < avail ? len : avail;
+    if (cp > 0) {
+        memcpy(r->text_seen + cur, delta, cp);
+        r->text_seen[cur + cp] = '\0';
+    }
+}
+
+static void mock_on_agent_step_done(void *ctx, uint64_t llm_ms, uint64_t in_tok,
+                                    uint64_t out_tok, uint64_t think_tok, size_t ctx_used) {
+    (void)llm_ms; (void)in_tok; (void)out_tok; (void)ctx_used;
+    AgyCbRec *r = (AgyCbRec *)ctx;
+    r->step_dones++;
+    r->last_step_think = think_tok;
+}
 
 static void mock_on_tool_start(void *ctx, const char *name, const char *preview) {
     AgyCbRec *r = (AgyCbRec *)ctx;
@@ -994,7 +1017,7 @@ static void test_agy_provider(void) {
         "pid = os.getpid()\n"
         "print(json.dumps({'event':'init','conversation_id':'conv1','init':{'model':model}}), flush=True)\n"
         "turn = 0\n"
-        "cum_in = 0; cum_out = 0; cum_cache = 0\n"
+        "cum_in = 0; cum_out = 0; cum_cache = 0; cum_think = 0\n"
         "for line in sys.stdin:\n"
         "    obj = json.loads(line)\n"
         "    txt = obj['message']['content'][0]['text']\n"
@@ -1015,7 +1038,7 @@ static void test_agy_provider(void) {
         "        print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':'IDLE_OK','usage':{'input_tokens':cum_in+100,'output_tokens':cum_out+10,'cache_read_tokens':cum_cache}}}), flush=True)\n"
         "        cum_in += 100; cum_out += 10; continue\n"
         "    if 'MID_ROLL' in txt:\n"
-        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.1,'usage':{'input_tokens':120000,'output_tokens':77,'cache_read_tokens':0}}}), flush=True)\n"
+        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.1,'usage':{'input_tokens':120000,'output_tokens':77,'thinking_tokens':33,'cache_read_tokens':0}}}), flush=True)\n"
         "        time.sleep(5)\n"
         "        continue\n"
         "    if 'NO_NL' in txt:\n"
@@ -1031,9 +1054,11 @@ static void test_agy_provider(void) {
         "        print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'DONE','tool_name':'run_command','duration_seconds':0.05,'tool_info':{'parameters':{'CommandLine':'echo hi'},'output':'Command exited with code 2\\nfail'}}}), flush=True)\n"
         "    step_in = 40000 if turn == 1 else 2000\n"
         "    step_cache = 0 if turn == 1 else 38000\n"
-        "    cum_in += step_in; cum_out += 50; cum_cache += step_cache\n"
-        "    print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.2,'usage':{'input_tokens':step_in,'output_tokens':50,'cache_read_tokens':step_cache}}}), flush=True)\n"
-        "    print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':f'PID={pid} T={turn} M={model} E={eff}','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}), flush=True)\n";
+        "    step_think = 120 if turn == 1 else 15\n"
+        "    cum_in += step_in; cum_out += 50; cum_cache += step_cache; cum_think += step_think\n"
+        "    print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'ACTIVE','text_delta':'Note: '}}), flush=True)\n"
+        "    print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','text_delta':'ok','duration_seconds':0.2,'usage':{'input_tokens':step_in,'output_tokens':50,'thinking_tokens':step_think,'cache_read_tokens':step_cache}}}), flush=True)\n"
+        "    print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':f'PID={pid} T={turn} M={model} E={eff}','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'thinking_tokens':cum_think,'cache_read_tokens':cum_cache}}}), flush=True)\n";
     CHECK(atomic_write_file(script, py, strlen(py)), "write mock agy");
     CHECK(chmod(script, 0755) == 0, "chmod mock agy");
 
@@ -1046,14 +1071,19 @@ static void test_agy_provider(void) {
 
     AgyCbRec rec;
     memset(&rec, 0, sizeof(rec));
-    AgyCallbacks cb = { .ctx = &rec, .on_tool_start = mock_on_tool_start,
+    AgyCallbacks cb = { .ctx = &rec, .on_text_delta = mock_on_text_delta,
+                        .on_agent_step_done = mock_on_agent_step_done,
+                        .on_tool_start = mock_on_tool_start,
                         .on_tool_done = mock_on_tool_done, .on_ctx_update = mock_on_ctx };
     Buf resp; buf_init(&resp);
     AgyTurnResult r1, r2, r3, rcanc, rfail;
     volatile sig_atomic_t cancel = 0;
 
     CHECK(agy_send_turn(&as, "TOOL first", 5, &cancel, &cb, &r1, &resp), "agy turn1 ok");
-    CHECK(r1.in_tok == 40000 && r1.out_tok == 50 && r1.cache_tok == 0 && r1.ctx_used == 40000, "agy turn1 deltas");
+    CHECK(r1.in_tok == 40000 && r1.out_tok == 50 && r1.think_tok == 120 &&
+          r1.cache_tok == 0 && r1.ctx_used == 40000, "agy turn1 deltas + think_tok");
+    CHECK(rec.step_dones == 1 && rec.last_step_think == 120 &&
+          strcmp(rec.text_seen, "Note: ok") == 0, "agy text_delta + step_done callbacks");
     CHECK(rec.tool_starts == 1 && rec.tool_dones == 1 && rec.tool_err &&
           strcmp(rec.last_tool, "run_command") == 0 && strcmp(rec.last_preview, "echo hi") == 0,
           "agy tool callbacks");
@@ -1061,8 +1091,9 @@ static void test_agy_provider(void) {
     /* Warm turn 2 must reuse SAME PID and subtract cumulative usage. */
     CHECK(agy_send_turn(&as, "second", 5, &cancel, &cb, &r2, &resp), "agy turn2 ok");
     CHECK(as.pid == pid1, "agy reused warm pid");
-    CHECK(r2.in_tok == 2000 && r2.out_tok == 50 && r2.cache_tok == 38000 && r2.ctx_used == 40000,
-          "agy turn2 usage delta");
+    CHECK(r2.in_tok == 2000 && r2.out_tok == 50 && r2.think_tok == 15 &&
+          r2.cache_tok == 38000 && r2.ctx_used == 40000,
+          "agy turn2 usage + think delta");
     CHECK(strstr(resp.data, "T=2 M=m1") != NULL, "agy turn2 resp");
 
     /* Switching model must restart worker with new PID. */
@@ -1106,8 +1137,9 @@ static void test_agy_provider(void) {
     /* Mid-turn roll aborts cleanly, closes process, and surfaces step token totals. */
     rec.roll_on_ctx = true;
     CHECK(agy_send_turn(&as, "MID_ROLL", 5, &cancel, &cb, &rroll, &resp), "agy midturn roll ok");
-    CHECK(rroll.rolled_midturn && rroll.in_tok == 120000 && rroll.out_tok == 77 && !agy_is_alive(&as),
-          "agy midturn roll killed worker and captured step tokens");
+    CHECK(rroll.rolled_midturn && rroll.in_tok == 120000 && rroll.out_tok == 77 &&
+          rroll.think_tok == 33 && !agy_is_alive(&as),
+          "agy midturn roll killed worker and captured step + think tokens");
     rec.roll_on_ctx = false;
 
     /* Cancel flag kills hanging process promptly. */
@@ -1126,11 +1158,128 @@ static void test_agy_provider(void) {
     g_pass++;
 }
 
+static void test_images_and_vision(void) {
+    char dir[] = "/tmp/zaiq_img_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp img test");
+
+    /* Minimal valid PNG header (IHDR 320x240). */
+    static const unsigned char png_hdr[24] = {
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x01, 0x40, /* width 320 */
+        0x00, 0x00, 0x00, 0xF0  /* height 240 */
+    };
+    static const unsigned char gif_hdr[10] = {
+        'G', 'I', 'F', '8', '9', 'a', 0x40, 0x00, 0x20, 0x00 /* 64x32 */
+    };
+    static const unsigned char jpg_hdr[] = {
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11, 0x00 /* 640x480 */
+    };
+    static const unsigned char webp_vp8x[30] = {
+        'R', 'I', 'F', 'F', 0x16, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'X', 0x0A, 0x00, 0x00, 0x00, 0, 0, 0, 0,
+        0xFF, 0x00, 0x00, /* width 256 */
+        0x7F, 0x00, 0x00  /* height 128 */
+    };
+    static const unsigned char webp_vp8l[25] = {
+        'R', 'I', 'F', 'F', 0x11, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'L', 0x05, 0x00, 0x00, 0x00, 0x2F,
+        0x09, 0x40, 0x02, 0x00 /* (10-1)=9, (10-1)<<14 = 0x24000 -> 10x10 */
+    };
+    static const unsigned char bad_hdr[8] = { 'n', 'o', 't', 'i', 'm', 'g', '!', '!' };
+
+    char fmt[8], mime[32], ext[8], err[128];
+    uint32_t w = 0, h = 0;
+    CHECK(image_inspect_bytes(png_hdr, sizeof(png_hdr), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)) &&
+          strcmp(fmt, "PNG") == 0 && strcmp(mime, "image/png") == 0 && w == 320 && h == 240, "png inspect");
+    CHECK(image_inspect_bytes(gif_hdr, sizeof(gif_hdr), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)) &&
+          strcmp(fmt, "GIF") == 0 && w == 64 && h == 32, "gif inspect");
+    CHECK(image_inspect_bytes(jpg_hdr, sizeof(jpg_hdr), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)) &&
+          strcmp(fmt, "JPEG") == 0 && w == 640 && h == 480, "jpeg inspect");
+    CHECK(image_inspect_bytes(webp_vp8x, sizeof(webp_vp8x), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)) &&
+          strcmp(fmt, "WEBP") == 0 && w == 256 && h == 128, "webp vp8x inspect");
+    CHECK(image_inspect_bytes(webp_vp8l, sizeof(webp_vp8l), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)) &&
+          strcmp(fmt, "WEBP") == 0 && w == 10 && h == 10, "webp vp8l inspect");
+    CHECK(!image_inspect_bytes(bad_hdr, sizeof(bad_hdr), fmt, sizeof(fmt), mime, sizeof(mime), ext, sizeof(ext), &w, &h, err, sizeof(err)), "reject bad image");
+
+    /* Path/URI heuristics. */
+    CHECK(image_looks_like_path_or_uri("'/tmp/my shot.png'"), "quoted png path");
+    CHECK(image_looks_like_path_or_uri("file:///tmp/my%20shot.WEBP\r\n"), "file uri webp");
+    CHECK(!image_looks_like_path_or_uri("hello world.txt"), "reject txt");
+    CHECK(!image_looks_like_path_or_uri("line1\nline2.png"), "reject multiline");
+
+    /* Attach via file:// URI with %20 space, attach again via quoted path, test remove & base64. */
+    char img_src[512];
+    snprintf(img_src, sizeof(img_src), "%s/my shot.png", dir);
+    CHECK(atomic_write_file(img_src, png_hdr, sizeof(png_hdr)), "write png src");
+    char uri[600];
+    snprintf(uri, sizeof(uri), "file://%s/my%%20shot.png\n", dir);
+    char quoted[600];
+    snprintf(quoted, sizeof(quoted), "'%s'", img_src);
+
+    HarnImageList list;
+    image_list_init(&list);
+    CHECK(image_attach_file(&list, dir, uri, "paste", err, sizeof(err)) && list.count == 1 &&
+          strcmp(list.items[0].id, "I1") == 0 && list.items[0].width == 320 && list.items[0].height == 240,
+          "attach file:// uri");
+    CHECK(image_attach_file(&list, dir, quoted, "command", err, sizeof(err)) && list.count == 2 &&
+          strcmp(list.items[0].path, list.items[1].path) == 0, "attach quoted + hash dedupe");
+    CHECK(image_list_remove(&list, 1) && list.count == 1 && strcmp(list.items[0].id, "I1") == 0,
+          "remove renumbers I1");
+
+    Buf b64; buf_init(&b64);
+    CHECK(image_append_base64(&b64, (const unsigned char *)"Man", 3) && strcmp(b64.data, "TWFu") == 0, "b64 Man");
+    buf_clear(&b64);
+    CHECK(image_append_base64(&b64, (const unsigned char *)"Ma", 2) && strcmp(b64.data, "TWE=") == 0, "b64 Ma");
+    buf_free(&b64);
+
+    Buf meta, mm; buf_init(&meta); buf_init(&mm);
+    image_append_metadata_text(&list, true, &meta);
+    CHECK(strstr(meta.data, "read_file") != NULL && strstr(meta.data, "320x240") != NULL, "agy meta text");
+    CHECK(image_build_openrouter_parts(&list, "check this", &mm, err, sizeof(err)) &&
+          strstr(mm.data, "\"image_url\"") != NULL && strstr(mm.data, "data:image/png;base64,") != NULL,
+          "openrouter multimodal parts");
+    buf_free(&meta);
+    buf_free(&mm);
+
+    /* Vision capability detection (agy static + pre-seeded OpenRouter cache). */
+    char reason[128];
+    CHECK(image_check_vision(dir, true, "gemini-4-neon-medium", reason, sizeof(reason)) == VISION_YES, "agy gemini vision");
+    CHECK(image_check_vision(dir, true, "claude-sonnet-5-5-medium", reason, sizeof(reason)) == VISION_YES, "agy claude vision");
+    CHECK(image_check_vision(dir, true, "custom-text-bot", reason, sizeof(reason)) == VISION_UNKNOWN, "agy unknown vision");
+
+    char cache_p[512];
+    snprintf(cache_p, sizeof(cache_p), "%s/models_vision.cache", dir);
+    const char *seed = "deepseek/deepseek-v4.1-flash-1214\t1\nacme/text-only\t0\n";
+    CHECK(atomic_write_file(cache_p, seed, strlen(seed)), "seed vision cache");
+    CHECK(image_check_vision(dir, false, "deepseek/deepseek-v4.1-flash-1214", reason, sizeof(reason)) == VISION_YES, "cache vision yes");
+    CHECK(image_check_vision(dir, false, "acme/text-only", reason, sizeof(reason)) == VISION_NO, "cache vision no");
+    CHECK(image_check_vision(dir, false, "acme/turbo4-text", reason, sizeof(reason)) == VISION_UNKNOWN, "no o4 false positive");
+    CHECK(image_check_vision(dir, false, "acme/llama-pro3", reason, sizeof(reason)) == VISION_UNKNOWN, "no o3 false positive");
+    CHECK(image_check_vision(dir, false, "evil\nacme/text-only\t1", reason, sizeof(reason)) == VISION_UNKNOWN, "reject ctrl chars in model id");
+
+    /* /image appears in live slash menu filter. */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/im", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/image") == 0, "/image slash cmd");
+
+    /* Clean temp store recursively. */
+    char img_dir[512];
+    snprintf(img_dir, sizeof(img_dir), "%s/images", dir);
+    unlink(list.items[0].path);
+    rmdir(img_dir);
+    unlink(img_src);
+    unlink(cache_p);
+    rmdir(dir);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
     test_ui_helpers();
     test_agy_provider();
+    test_images_and_vision();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

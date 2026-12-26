@@ -189,6 +189,7 @@ void agy_close(AgySession *as) {
     as->prev_in_tok = 0;
     as->prev_out_tok = 0;
     as->prev_cache_tok = 0;
+    as->prev_think_tok = 0;
     as->last_ctx_used = 0;
     as->err_tail[0] = '\0';
     as->err_len = 0;
@@ -281,6 +282,7 @@ bool agy_ensure_started(AgySession *as, const char *model, const char *effort,
     as->prev_in_tok = 0;
     as->prev_out_tok = 0;
     as->prev_cache_tok = 0;
+    as->prev_think_tok = 0;
     as->last_ctx_used = 0;
     as->err_tail[0] = '\0';
     as->err_len = 0;
@@ -322,8 +324,10 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
                 int64_t ui = json_get_i64(u, "input_tokens", 0);
                 int64_t uo = json_get_i64(u, "output_tokens", 0);
                 int64_t uc = json_get_i64(u, "cache_read_tokens", 0);
+                int64_t ut = json_get_i64(u, "thinking_tokens", 0);
                 if (ui > 0) out->step_in_sum += (uint64_t)ui;
                 if (uo > 0) out->step_out_sum += (uint64_t)uo;
+                if (ut > 0) out->step_think_sum += (uint64_t)ut;
                 double dur_s = agy_json_num(su, "duration_seconds", 0.0);
                 size_t ctx = 0;
                 if (ui > 0) ctx += (size_t)ui;
@@ -331,11 +335,19 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
                 if (ctx > 0) as->last_ctx_used = ctx;
                 out->ctx_used = as->last_ctx_used;
                 uint64_t llm_ms = dur_s > 0.0 ? (uint64_t)(dur_s * 1000.0) : 0u;
+                if (cb && cb->on_agent_step_done) {
+                    cb->on_agent_step_done(cb->ctx, llm_ms,
+                                           ui > 0 ? (uint64_t)ui : 0u,
+                                           uo > 0 ? (uint64_t)uo : 0u,
+                                           ut > 0 ? (uint64_t)ut : 0u,
+                                           as->last_ctx_used);
+                }
                 if (cb && cb->on_ctx_update &&
                     cb->on_ctx_update(cb->ctx, as->last_ctx_used, llm_ms, false)) {
                     out->rolled_midturn = true;
                     out->in_tok = out->step_in_sum;
                     out->out_tok = out->step_out_sum;
+                    out->think_tok = out->step_think_sum;
                     *done_io = true;
                 }
             }
@@ -380,16 +392,26 @@ static bool handle_agy_line(AgySession *as, const char *line, size_t len,
             int64_t ci = json_get_i64(u, "input_tokens", 0);
             int64_t co = json_get_i64(u, "output_tokens", 0);
             int64_t cc = json_get_i64(u, "cache_read_tokens", 0);
+            int64_t ct = json_get_i64(u, "thinking_tokens", 0);
             uint64_t uci = ci > 0 ? (uint64_t)ci : 0u;
             uint64_t uco = co > 0 ? (uint64_t)co : 0u;
             uint64_t ucc = cc > 0 ? (uint64_t)cc : 0u;
+            uint64_t uct = ct > 0 ? (uint64_t)ct : 0u;
 
             out->in_tok    = (uci >= as->prev_in_tok)    ? (uci - as->prev_in_tok)    : uci;
             out->out_tok   = (uco >= as->prev_out_tok)   ? (uco - as->prev_out_tok)   : uco;
             out->cache_tok = (ucc >= as->prev_cache_tok) ? (ucc - as->prev_cache_tok) : ucc;
+            if (json_get(u, "thinking_tokens")) {
+                out->think_tok = (uct >= as->prev_think_tok) ? (uct - as->prev_think_tok) : uct;
+                as->prev_think_tok = uct;
+            } else if (out->step_think_sum > 0u) {
+                out->think_tok = out->step_think_sum;
+            }
             as->prev_in_tok    = uci;
             as->prev_out_tok   = uco;
             as->prev_cache_tok = ucc;
+        } else if (out->step_think_sum > 0u) {
+            out->think_tok = out->step_think_sum;
         }
         out->ctx_used = as->last_ctx_used;
 

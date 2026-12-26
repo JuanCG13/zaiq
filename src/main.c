@@ -2,6 +2,7 @@
 #include "compact.h"
 #include "core.h"
 #include "http.h"
+#include "image.h"
 #include "json.h"
 #include "session.h"
 #include "store.h"
@@ -200,6 +201,7 @@ typedef struct {
     bool         thinking;
     bool         dirty_session;
     bool         recovered_interrupted;
+    HarnImageList images;
 } RuntimeState;
 
 typedef enum {
@@ -258,7 +260,7 @@ static void opts_finalize(CliOpts *o) {
 
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.7)\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.8)\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
@@ -313,6 +315,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     rt->provider = opts->provider;
     ui_init(&rt->ui);
     ui_steer_init(&rt->steer);
+    image_list_init(&rt->images);
     rt->thinking = opts->thinking;
     copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
     if (opts->effort && opts->effort[0]) {
@@ -369,6 +372,7 @@ static void rt_close(RuntimeState *rt) {
                             rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     }
     agy_close(&rt->agy);
+    image_list_clear(&rt->images);
     turns_free(&rt->turns);
     ui_steer_destroy(&rt->steer);
     session_close(&rt->sess);
@@ -573,11 +577,56 @@ typedef struct {
     char          recent_tools[8][120];
     int           recent_n;
     int           recent_head;
+    Buf           step_text;
+    Buf           pending_text;
+    Buf           streamed_commentary;
+    bool          has_pending_meta;
+    bool          printed_commentary;
+    uint64_t      pending_ms;
+    uint64_t      pending_in;
+    uint64_t      pending_out;
+    uint64_t      pending_think;
+    size_t        pending_ctx;
 } AgyUiCtx;
 
 static void agy_cb_stop_spinners(AgyUiCtx *c) {
     if (c->tool_active) { ui_spinner_stop(&c->tool_sp); c->tool_active = false; }
     if (c->llm_active)  { ui_spinner_stop(&c->llm_sp);  c->llm_active = false;  }
+}
+
+static void agy_flush_pending_commentary(AgyUiCtx *c) {
+    if (c->pending_text.data && !text_is_blank(c->pending_text.data)) {
+        ui_commentary(&c->rt->ui, c->pending_text.data);
+        (void)buf_append(&c->streamed_commentary, c->pending_text.data, c->pending_text.len);
+        c->printed_commentary = true;
+        buf_clear(&c->pending_text);
+    }
+    if (c->has_pending_meta && (c->pending_think > 0 || c->pending_ms > 0)) {
+        ui_agy_step_meta(&c->rt->ui, c->pending_ms, c->pending_in, c->pending_out,
+                         c->pending_think, c->pending_ctx, c->live.max_ctx);
+        c->has_pending_meta = false;
+    }
+}
+
+static void agy_cb_text_delta(void *ctx, const char *delta, size_t len) {
+    AgyUiCtx *c = (AgyUiCtx *)ctx;
+    if (delta && len > 0) (void)buf_append(&c->step_text, delta, len);
+}
+
+static void agy_cb_agent_step_done(void *ctx, uint64_t llm_ms, uint64_t in_tok,
+                                   uint64_t out_tok, uint64_t think_tok, size_t ctx_used) {
+    AgyUiCtx *c = (AgyUiCtx *)ctx;
+    buf_clear(&c->pending_text);
+    if (c->step_text.len > 0) {
+        (void)buf_append(&c->pending_text, c->step_text.data, c->step_text.len);
+        buf_clear(&c->step_text);
+    }
+    c->pending_ms = llm_ms;
+    c->pending_in = in_tok;
+    c->pending_out = out_tok;
+    c->pending_think = think_tok;
+    c->pending_ctx = ctx_used;
+    c->has_pending_meta = true;
 }
 
 static void agy_cb_start_llm(AgyUiCtx *c) {
@@ -594,6 +643,7 @@ static void agy_cb_start_llm(AgyUiCtx *c) {
 static void agy_cb_tool_start(void *ctx, const char *name, const char *preview) {
     AgyUiCtx *c = (AgyUiCtx *)ctx;
     agy_cb_stop_spinners(c);
+    agy_flush_pending_commentary(c);
     c->live.tools = c->tool_count;
     c->live.mem_count = store_mem_count(&c->rt->store);
     c->live.blob_count = store_blob_count(&c->rt->store);
@@ -626,6 +676,8 @@ static bool agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool 
     if (ctx_used > 0) c->live.ctx_used = ctx_used;
     if (llm_ms > 0) c->live.last_llm_ms = llm_ms;
     if (!is_tool_done && c->roll_ctx > 0 && c->live.ctx_used >= c->roll_ctx) {
+        agy_cb_stop_spinners(c);
+        agy_flush_pending_commentary(c);
         return true; /* Trigger immediate mid-turn auto-roll. */
     }
     if (!is_tool_done && !c->warned_ctx85 && c->live.max_ctx > 0 &&
@@ -645,25 +697,73 @@ static bool agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool 
     return false;
 }
 
+static void build_ui_image_lines(const RuntimeState *rt, UiImageLine *out, size_t max_out) {
+    size_t clen = rt->ui.cwd[0] ? strlen(rt->ui.cwd) : 0u;
+    size_t n = rt->images.count < max_out ? rt->images.count : max_out;
+    for (size_t i = 0; i < n; i++) {
+        const HarnImage *src = &rt->images.items[i];
+        UiImageLine *dst = &out[i];
+        memset(dst, 0, sizeof(*dst));
+        copy_single_line_utf8(dst->id, sizeof(dst->id), src->id, strlen(src->id));
+        copy_single_line_utf8(dst->format, sizeof(dst->format), src->format, strlen(src->format));
+        copy_single_line_utf8(dst->name, sizeof(dst->name), src->name, strlen(src->name));
+        copy_single_line_utf8(dst->source, sizeof(dst->source), src->source, strlen(src->source));
+        const char *p = src->path;
+        size_t plen = strlen(p);
+        if (clen > 0 && plen > clen && strncmp(p, rt->ui.cwd, clen) == 0 && p[clen] == '/') {
+            p += clen + 1u;
+            plen -= clen + 1u;
+        }
+        copy_single_line_utf8(dst->path, sizeof(dst->path), p, plen);
+        dst->width = src->width;
+        dst->height = src->height;
+        dst->bytes = src->bytes;
+    }
+}
+
+static VisionCap show_image_card(const RuntimeState *rt, const char *store_dir, bool interactive) {
+    if (rt->images.count == 0) return VISION_UNKNOWN;
+    char reason[128];
+    reason[0] = '\0';
+    VisionCap vc = image_check_vision(store_dir, rt->provider == PROVIDER_AGY,
+                                      rt->model_buf, reason, sizeof(reason));
+    UiImageLine lines[HARN_IMG_MAX_ATTACH];
+    build_ui_image_lines(rt, lines, HARN_IMG_MAX_ATTACH);
+    char mlabel[300];
+    snprintf(mlabel, sizeof(mlabel), "%s/%s", provider_name(rt->provider), rt->model_buf);
+    ui_images_card(&rt->ui, lines, rt->images.count, mlabel, (int)vc, reason, interactive);
+    return vc;
+}
+
 static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
-                                    const char *user_prompt, bool goal_mode,
+                                    const char *user_prompt, const HarnImageList *imgs,
+                                    bool goal_mode,
                                     Buf *sig_text_out, Buf *last_assistant_out) {
     if (g_cancel) return PROMPT_CANCELLED;
     if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
         return PROMPT_BUDGET;
     }
 
+    Buf stored_prompt;
+    buf_init(&stored_prompt);
+    buf_append_str(&stored_prompt, user_prompt);
+    if (imgs && imgs->count > 0) {
+        buf_append_str(&stored_prompt, "\n\n");
+        image_append_metadata_text(imgs, true, &stored_prompt);
+    }
+    const char *eff_prompt = stored_prompt.data ? stored_prompt.data : user_prompt;
+
     char usum[180], ushort[120];
-    copy_single_line_utf8(ushort, sizeof(ushort), user_prompt, strlen(user_prompt));
+    copy_single_line_utf8(ushort, sizeof(ushort), eff_prompt, strlen(eff_prompt));
     snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
-    rt_push_turn(rt, TURN_USER, user_prompt, usum, false, 0, NULL, NULL, NULL);
+    rt_push_turn(rt, TURN_USER, eff_prompt, usum, false, 0, NULL, NULL, NULL);
 
     PromptOutcome outcome = PROMPT_OK;
     int turn_idx = 0;
     int midturn_rolls = 0;
     Buf cur_prompt;
     buf_init(&cur_prompt);
-    buf_append_str(&cur_prompt, user_prompt);
+    buf_append_str(&cur_prompt, eff_prompt);
 
     for (;;) {
         if (g_cancel) { outcome = PROMPT_CANCELLED; break; }
@@ -724,10 +824,14 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         actx.live.max_steps = opts->max_steps;
         actx.live.has_stats = true;
         actx.roll_ctx = (rt->cfg.max_ctx_tokens * HARN_AUTO_ROLL_PCT) / 100u;
+        buf_init(&actx.step_text);
+        buf_init(&actx.pending_text);
+        buf_init(&actx.streamed_commentary);
 
         AgyCallbacks cbs = {
             .ctx = &actx,
-            .on_text_delta = NULL,
+            .on_text_delta = agy_cb_text_delta,
+            .on_agent_step_done = agy_cb_agent_step_done,
             .on_tool_start = agy_cb_tool_start,
             .on_tool_done = agy_cb_tool_done,
             .on_ctx_update = agy_cb_ctx_update,
@@ -742,6 +846,9 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         buf_free(&wire);
 
         if (res.cancelled || g_cancel) {
+            buf_free(&actx.step_text);
+            buf_free(&actx.pending_text);
+            buf_free(&actx.streamed_commentary);
             buf_free(&resp);
             outcome = PROMPT_CANCELLED;
             break;
@@ -753,12 +860,18 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
 
         if (!ok) {
             ui_err(&rt->ui, res.err[0] ? res.err : "agy turn failed");
+            buf_free(&actx.step_text);
+            buf_free(&actx.pending_text);
+            buf_free(&actx.streamed_commentary);
             buf_free(&resp);
             outcome = PROMPT_ERR;
             break;
         }
 
         if (res.rolled_midturn) {
+            buf_free(&actx.step_text);
+            buf_free(&actx.pending_text);
+            buf_free(&actx.streamed_commentary);
             buf_free(&resp);
             size_t pct = rt->cfg.max_ctx_tokens > 0
                 ? (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens : 0u;
@@ -806,7 +919,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                          "Auto-rolled mid-turn at %zu%% context to stay within %zu tokens. "
                          "Continue and finish the task concisely without repeating completed work.\n"
                          "Original request: %s\n",
-                         pct, rt->cfg.max_ctx_tokens, user_prompt);
+                         pct, rt->cfg.max_ctx_tokens, eff_prompt);
             if (actx.recent_n > 0) {
                 buf_append_str(&cont, "Recent completed tool actions before roll:\n");
                 int start = (actx.recent_n < 8) ? 0 : actx.recent_head;
@@ -832,7 +945,33 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         }
         midturn_rolls = 0;
 
+        /* Trim trailing newlines from buffered step text when commentary was already streamed live. */
+        while (actx.pending_text.len > 0 &&
+               (actx.pending_text.data[actx.pending_text.len - 1u] == '\n' ||
+                actx.pending_text.data[actx.pending_text.len - 1u] == '\r')) {
+            actx.pending_text.data[--actx.pending_text.len] = '\0';
+        }
+        while (actx.step_text.len > 0 &&
+               (actx.step_text.data[actx.step_text.len - 1u] == '\n' ||
+                actx.step_text.data[actx.step_text.len - 1u] == '\r')) {
+            actx.step_text.data[--actx.step_text.len] = '\0';
+        }
         const char *content = resp.data ? resp.data : "";
+        const char *display_content = content;
+        if (actx.printed_commentary) {
+            if (actx.pending_text.data && !text_is_blank(actx.pending_text.data)) {
+                display_content = actx.pending_text.data;
+            } else if (actx.step_text.data && !text_is_blank(actx.step_text.data)) {
+                display_content = actx.step_text.data;
+            } else if (actx.streamed_commentary.len > 0 &&
+                       strncmp(content, actx.streamed_commentary.data, actx.streamed_commentary.len) == 0) {
+                const char *rem = content + actx.streamed_commentary.len;
+                while (*rem == '\r' || *rem == '\n') rem++;
+                display_content = text_is_blank(rem) ? "" : rem;
+            } else {
+                display_content = content;
+            }
+        }
         if (!text_is_blank(content)) {
             char asum[180], ashort[120];
             copy_single_line_utf8(ashort, sizeof(ashort), content, strlen(content));
@@ -842,19 +981,25 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                 buf_clear(last_assistant_out);
                 buf_append_str(last_assistant_out, content);
             }
-            ui_print_assistant(&rt->ui, content);
+            if (!text_is_blank(display_content)) {
+                ui_print_assistant(&rt->ui, display_content);
+            }
         } else {
             ui_warn(&rt->ui, "agy returned empty response");
         }
+        buf_free(&actx.step_text);
+        buf_free(&actx.pending_text);
+        buf_free(&actx.streamed_commentary);
 
-        ui_turn_footer(&rt->ui, res.dt_ms, res.in_tok, res.out_tok, res.tool_count,
-                       rt->last_stats.total_tokens, rt->cfg.max_ctx_tokens,
-                       text_is_blank(content));
+        ui_turn_footer_ex(&rt->ui, res.dt_ms, res.in_tok, res.out_tok, res.think_tok, res.tool_count,
+                          rt->last_stats.total_tokens, rt->cfg.max_ctx_tokens,
+                          text_is_blank(content));
         if (opts->verbose) {
-            fprintf(stderr, "[zaiq] agy conv=%s in=%llu out=%llu cache=%llu ctx=%zu/%zu tools=%d dt=%llums\n",
+            fprintf(stderr, "[zaiq] agy conv=%s in=%llu out=%llu think=%llu cache=%llu ctx=%zu/%zu tools=%d dt=%llums\n",
                     rt->agy.conv_id[0] ? rt->agy.conv_id : "-",
                     (unsigned long long)res.in_tok,
                     (unsigned long long)res.out_tok,
+                    (unsigned long long)res.think_tok,
                     (unsigned long long)res.cache_tok,
                     res.ctx_used, rt->cfg.max_ctx_tokens,
                     res.tool_count, (unsigned long long)res.dt_ms);
@@ -951,26 +1096,36 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
     }
 
     buf_free(&cur_prompt);
+    buf_free(&stored_prompt);
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     return outcome;
 }
 
-static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
-                                      const char *user_prompt, bool goal_mode,
-                                      Buf *sig_text_out, Buf *last_assistant_out) {
+static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
+                                         const char *user_prompt, const HarnImageList *imgs,
+                                         bool goal_mode,
+                                         Buf *sig_text_out, Buf *last_assistant_out) {
     if (rt->provider == PROVIDER_AGY) {
-        return run_agy_prompt(rt, opts, user_prompt, goal_mode, sig_text_out, last_assistant_out);
+        return run_agy_prompt(rt, opts, user_prompt, imgs, goal_mode, sig_text_out, last_assistant_out);
     }
     if (g_cancel) return PROMPT_CANCELLED;
     if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
         return PROMPT_BUDGET;
     }
 
+    Buf stored_prompt;
+    buf_init(&stored_prompt);
+    buf_append_str(&stored_prompt, user_prompt);
+    if (imgs && imgs->count > 0) {
+        image_append_metadata_text(imgs, false, &stored_prompt);
+    }
+    const char *eff_prompt = stored_prompt.data ? stored_prompt.data : user_prompt;
+
     char usum[180], ushort[120];
-    copy_single_line_utf8(ushort, sizeof(ushort), user_prompt, strlen(user_prompt));
+    copy_single_line_utf8(ushort, sizeof(ushort), eff_prompt, strlen(eff_prompt));
     snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
-    rt_push_turn(rt, TURN_USER, user_prompt, usum, false, 0, NULL, NULL, NULL);
+    rt_push_turn(rt, TURN_USER, eff_prompt, usum, false, 0, NULL, NULL, NULL);
 
     const char *api_key = (opts->key_env && opts->key_env[0]) ? getenv(opts->key_env) : NULL;
     Buf tools_json;
@@ -1000,10 +1155,16 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         buf_init(&req_body);
         size_t prompt_bytes = 0;
         size_t tools_tok = calib_est_tokens(&rt->calib, tools_json.len);
+        bool mm_step = (step == 0 && imgs && imgs->count > 0);
+        size_t img_est_tok = mm_step ? (imgs->count * HARN_IMG_EST_TOKENS) : 0u;
+        size_t saved_turns_len = rt->turns.len;
+        if (mm_step && rt->turns.len > 0) rt->turns.len--;
         CompactStats st;
-        if (!compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
-                                          rt->objective, DEFAULT_SYSTEM, tools_tok,
-                                          &msgs_json, &prompt_bytes, &st)) {
+        bool asm_ok = compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
+                                                   rt->objective, DEFAULT_SYSTEM, tools_tok + img_est_tok,
+                                                   &msgs_json, &prompt_bytes, &st);
+        rt->turns.len = saved_turns_len;
+        if (!asm_ok) {
             ui_err(&rt->ui, "context cannot fit inside max_ctx");
             buf_free(&msgs_json);
             buf_free(&req_body);
@@ -1023,9 +1184,13 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
             if (rt_roll_keep_recent(rt, rt->goal_iters, rsum, 6u, &kept_n, false)) {
                 buf_clear(&msgs_json);
                 prompt_bytes = 0;
-                if (!compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
-                                                  rt->objective, DEFAULT_SYSTEM, tools_tok,
-                                                  &msgs_json, &prompt_bytes, &st)) {
+                saved_turns_len = rt->turns.len;
+                if (mm_step && rt->turns.len > 0) rt->turns.len--;
+                asm_ok = compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
+                                                      rt->objective, DEFAULT_SYSTEM, tools_tok + img_est_tok,
+                                                      &msgs_json, &prompt_bytes, &st);
+                rt->turns.len = saved_turns_len;
+                if (!asm_ok) {
                     ui_err(&rt->ui, "context cannot fit inside max_ctx after auto-roll");
                     buf_free(&msgs_json);
                     buf_free(&req_body);
@@ -1043,6 +1208,26 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
                 warned_drop = false;
                 warned_ctx85 = false;
             }
+        }
+        if (mm_step) {
+            Buf mm_parts;
+            buf_init(&mm_parts);
+            char img_err[256];
+            img_err[0] = '\0';
+            if (!image_build_openrouter_parts(imgs, eff_prompt, &mm_parts, img_err, sizeof(img_err)) ||
+                msgs_json.len == 0 || msgs_json.data[msgs_json.len - 1u] != ']') {
+                ui_err(&rt->ui, img_err[0] ? img_err : "failed building multimodal payload");
+                buf_free(&mm_parts);
+                buf_free(&msgs_json);
+                buf_free(&req_body);
+                outcome = PROMPT_ERR;
+                break;
+            }
+            msgs_json.data[--msgs_json.len] = '\0';
+            buf_append_str(&msgs_json, ",{\"role\":\"user\",\"content\":");
+            buf_append(&msgs_json, mm_parts.data, mm_parts.len);
+            buf_append_str(&msgs_json, "}]");
+            buf_free(&mm_parts);
         }
         rt->last_stats = st;
 
@@ -1174,7 +1359,9 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         if (ptok > 0) {
             rt->total_in_tok += (uint64_t)ptok;
             turn_in_tok += (uint64_t)ptok;
-            calib_update(&rt->calib, prompt_bytes + tools_json.len, (size_t)ptok);
+            if (!mm_step) {
+                calib_update(&rt->calib, prompt_bytes + tools_json.len, (size_t)ptok);
+            }
         }
         if (ctok > 0) {
             rt->total_out_tok += (uint64_t)ctok;
@@ -1422,8 +1609,15 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
 
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    buf_free(&stored_prompt);
     buf_free(&tools_json);
     return outcome;
+}
+
+static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
+                                      const char *user_prompt, bool goal_mode,
+                                      Buf *sig_text_out, Buf *last_assistant_out) {
+    return run_agent_prompt_ex(rt, opts, user_prompt, NULL, goal_mode, sig_text_out, last_assistant_out);
 }
 
 static bool run_verify_cmd(RuntimeState *rt, const char *cmd, Buf *out, uint64_t *bid_out) {
@@ -1737,22 +1931,67 @@ static int cmd_chat(int argc, char **argv) {
         }
 
         char line[4096];
+        char next_draft[4096];
+        char paste_buf[4096];
+        next_draft[0] = '\0';
         char hist[64][512];
         size_t hist_len = 0;
         for (;;) {
             g_cancel = 0;
-            char draft[512];
-            ui_steer_take_draft(&rt.steer, draft, sizeof(draft));
+            char draft[4096];
+            if (next_draft[0]) {
+                copy_single_line_utf8(draft, sizeof(draft), next_draft, strlen(next_draft));
+                next_draft[0] = '\0';
+            } else {
+                ui_steer_take_draft(&rt.steer, draft, sizeof(draft));
+            }
+            if (rt.images.count > 0) {
+                (void)show_image_card(&rt, opts.dir, true);
+            }
             ui_prompt_status(&rt.ui, rt.last_stats.total_tokens, rt.cfg.max_ctx_tokens,
                              rt.last_stats.workmem_tokens, rt.cfg.max_workmem_tokens,
                              store_mem_count(&rt.store), rt.total_in_tok + rt.total_out_tok);
-            int n = ui_readline(&rt.ui, line, sizeof(line), draft, hist, &hist_len, &g_cancel);
+            int n = ui_readline_ex(&rt.ui, line, sizeof(line), draft,
+                                   paste_buf, sizeof(paste_buf), hist, &hist_len, &g_cancel);
+            if (n == UI_READ_PASTE_IMG) {
+                char ierr[256];
+                ierr[0] = '\0';
+                if (!image_attach_clipboard(&rt.images, opts.dir, ierr, sizeof(ierr))) {
+                    ui_err(&rt.ui, ierr[0] ? ierr : "no image in clipboard");
+                }
+                copy_single_line_utf8(next_draft, sizeof(next_draft), line, strlen(line));
+                continue;
+            }
+            if (n == UI_READ_PASTED_PATH) {
+                char ierr[256];
+                ierr[0] = '\0';
+                if (image_looks_like_path_or_uri(paste_buf) &&
+                    image_attach_file(&rt.images, opts.dir, paste_buf, "paste", ierr, sizeof(ierr))) {
+                    copy_single_line_utf8(next_draft, sizeof(next_draft), line, strlen(line));
+                    continue;
+                }
+                /* Not a valid image path: append pasted text cleanly onto current draft. */
+                size_t llen = strlen(line);
+                if (llen < sizeof(next_draft) - 1u) {
+                    memcpy(next_draft, line, llen);
+                } else {
+                    llen = sizeof(next_draft) - 1u;
+                    memcpy(next_draft, line, llen);
+                }
+                size_t di = llen;
+                for (size_t pi = 0; paste_buf[pi] && di + 1u < sizeof(next_draft); pi++) {
+                    char pch = (paste_buf[pi] == '\r' || paste_buf[pi] == '\n') ? ' ' : paste_buf[pi];
+                    if ((unsigned char)pch >= 0x20u) next_draft[di++] = pch;
+                }
+                next_draft[di] = '\0';
+                continue;
+            }
             if (n == -2) {
                 fputc('\n', stderr);
                 continue;
             }
             if (n < 0) break;
-            if (n == 0) continue;
+            if (n == 0 && rt.images.count == 0) continue;
             if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
                 ui_info(&rt.ui, "session saved. bye.");
                 break;
@@ -1794,13 +2033,56 @@ static int cmd_chat(int argc, char **argv) {
                                  rt.objective, sizeof(rt.objective),
                                  rt.odd_buf, sizeof(rt.odd_buf),
                                  &rt.calib, &rt.total_in_tok, &rt.total_out_tok, &rt.goal_iters)) {
+                    const char *dm = provider_default_model(rt.provider);
+                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
+                    rt.effort_buf[0] = '\0';
                     if (rt.odd_buf[0]) rt.cfg.odd_path = rt.odd_buf;
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "resumed · turns=%zu tok=%llu iters=%u",
-                             rt.turns.len, (unsigned long long)(rt.total_in_tok + rt.total_out_tok), rt.goal_iters);
+                    char msg[320];
+                    snprintf(msg, sizeof(msg), "resumed · turns=%zu tok=%llu iters=%u model=%s",
+                             rt.turns.len, (unsigned long long)(rt.total_in_tok + rt.total_out_tok),
+                             rt.goal_iters, rt.model_buf);
                     ui_info(&rt.ui, msg);
                 } else {
                     ui_err(&rt.ui, "failed to load session.jsonl");
+                }
+                continue;
+            }
+            if (strcmp(line, "/image") == 0 || strcmp(line, "/img") == 0 ||
+                strcmp(line, "/image paste") == 0 || strcmp(line, "/img paste") == 0) {
+                char ierr[256];
+                ierr[0] = '\0';
+                if (!image_attach_clipboard(&rt.images, opts.dir, ierr, sizeof(ierr))) {
+                    ui_err(&rt.ui, ierr[0] ? ierr : "no image in clipboard");
+                }
+                continue;
+            }
+            if (strcmp(line, "/image list") == 0 || strcmp(line, "/img list") == 0) {
+                if (rt.images.count == 0) ui_info(&rt.ui, "no images attached (press Ctrl+V or use /image <path>)");
+                continue;
+            }
+            if (strcmp(line, "/image clear") == 0 || strcmp(line, "/img clear") == 0) {
+                image_list_clear(&rt.images);
+                ui_info(&rt.ui, "cleared attached images");
+                continue;
+            }
+            if (strncmp(line, "/image rm ", 10) == 0 || strncmp(line, "/img rm ", 8) == 0) {
+                const char *arg = (line[2] == 'm' && line[3] == 'a') ? (line + 10) : (line + 8);
+                int idx = atoi(arg);
+                if (idx > 0 && image_list_remove(&rt.images, (size_t)idx)) {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "removed image I%d", idx);
+                    ui_info(&rt.ui, msg);
+                } else {
+                    ui_err(&rt.ui, "usage: /image rm <1..N>");
+                }
+                continue;
+            }
+            if (strncmp(line, "/image ", 7) == 0 || strncmp(line, "/img ", 5) == 0) {
+                const char *arg = (line[2] == 'm' && line[3] == 'a') ? (line + 7) : (line + 5);
+                char ierr[256];
+                ierr[0] = '\0';
+                if (!image_attach_file(&rt.images, opts.dir, arg, "command", ierr, sizeof(ierr))) {
+                    ui_err(&rt.ui, ierr[0] ? ierr : "failed attaching image");
                 }
                 continue;
             }
@@ -1950,12 +2232,41 @@ static int cmd_chat(int argc, char **argv) {
                 (void)drain_steer(&rt);
                 continue;
             }
+            if (rt.images.count > 0) {
+                char vreason[128];
+                vreason[0] = '\0';
+                VisionCap vc = image_check_vision(opts.dir, rt.provider == PROVIDER_AGY,
+                                                  rt.model_buf, vreason, sizeof(vreason));
+                if (vc == VISION_NO) {
+                    char emsg[512];
+                    snprintf(emsg, sizeof(emsg),
+                             "model '%s' does not support images (%s) — switch via /model or run /image clear",
+                             rt.model_buf, vreason[0] ? vreason : "text-only");
+                    ui_err(&rt.ui, emsg);
+                    copy_single_line_utf8(next_draft, sizeof(next_draft), line, strlen(line));
+                    continue;
+                }
+                if (vc == VISION_UNKNOWN) {
+                    char wmsg[480];
+                    snprintf(wmsg, sizeof(wmsg),
+                             "vision capability unverified for '%s' (%s) — attempting send",
+                             rt.model_buf, vreason[0] ? vreason : "unknown");
+                    ui_warn(&rt.ui, wmsg);
+                }
+                (void)show_image_card(&rt, opts.dir, false);
+            }
             if (rt.objective[0] == '\0' ||
                 (is_trivial_objective(rt.objective) && !is_trivial_objective(line))) {
-                copy_single_line_utf8(rt.objective, sizeof(rt.objective), line, (size_t)n);
-                rt.recovered_interrupted = false;
+                if (n > 0) {
+                    copy_single_line_utf8(rt.objective, sizeof(rt.objective), line, (size_t)n);
+                    rt.recovered_interrupted = false;
+                }
             }
-            PromptOutcome po = run_agent_prompt(&rt, &opts, line, false, NULL, NULL);
+            const char *send_text = (n > 0) ? line : "Please analyze the attached image(s).";
+            PromptOutcome po = run_agent_prompt_ex(&rt, &opts, send_text,
+                                                   rt.images.count > 0 ? &rt.images : NULL,
+                                                   false, NULL, NULL);
+            image_list_clear(&rt.images);
             if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
             else if (po == PROMPT_BUDGET) ui_warn(&rt.ui, "token budget reached");
         }

@@ -88,7 +88,26 @@ bool ui_steer_pop(UiSteer *st, char *dst, size_t dst_cap);
 size_t ui_steer_count(UiSteer *st);
 size_t ui_steer_take_draft(UiSteer *st, char *dst, size_t dst_cap);
 
-/* Interactive line editor with history and live '/' dropdown (falls back to getline when non-TTY). */
+#define UI_READ_PASTE_IMG   (-3)
+#define UI_READ_PASTED_PATH (-4)
+
+typedef struct {
+    char     id[24];
+    char     format[8];
+    char     name[128];
+    char     source[24];
+    char     path[512];
+    uint32_t width;
+    uint32_t height;
+    size_t   bytes;
+} UiImageLine;
+
+/* Interactive line editor with history, live '/' dropdown, Ctrl+V & bracketed paste. */
+int ui_readline_ex(const UiState *ui, char *out, size_t out_cap,
+                   const char *initial,
+                   char *paste_out, size_t paste_cap,
+                   char hist[][512], size_t *hist_len,
+                   volatile sig_atomic_t *cancel_flag);
 int ui_readline(const UiState *ui, char *out, size_t out_cap,
                 const char *initial,
                 char hist[][512], size_t *hist_len,
@@ -112,6 +131,12 @@ void ui_queued_line(const UiState *ui, const char *msg);
 void ui_step_line(const UiState *ui, int step, int max_steps, uint64_t llm_ms,
                   int64_t in_tok, int64_t out_tok, size_t n_tc,
                   size_t ctx_used, size_t max_ctx, size_t dropped_turns);
+void ui_agy_step_meta(const UiState *ui, uint64_t llm_ms, uint64_t in_tok,
+                      uint64_t out_tok, uint64_t think_tok,
+                      size_t ctx_used, size_t max_ctx);
+void ui_images_card(const UiState *ui, const UiImageLine *items, size_t count,
+                    const char *model_label, int vision_state,
+                    const char *vision_reason, bool interactive);
 
 /* Extract a concise cwd-relative preview (path/command/key/query/id) from tool args JSON. */
 void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
@@ -138,6 +163,9 @@ void ui_tool_line(const UiState *ui, const char *name, const char *preview,
 void ui_tool_detail(const UiState *ui, const char *tool_name,
                     const char *tool_out, bool is_err);
 
+void ui_turn_footer_ex(const UiState *ui, uint64_t dt_ms, uint64_t in_tok,
+                       uint64_t out_tok, uint64_t think_tok, int tool_count,
+                       size_t ctx_used, size_t max_ctx, bool is_warn);
 void ui_turn_footer(const UiState *ui, uint64_t dt_ms, uint64_t in_tok,
                     uint64_t out_tok, int tool_count,
                     size_t ctx_used, size_t max_ctx, bool is_warn);
