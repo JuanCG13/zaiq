@@ -112,9 +112,9 @@ void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
                          const char *args_json, size_t args_len,
                          char *dst, size_t dst_cap);
 
-void ui_banner(const UiState *ui, const char *model, const char *store_dir,
-               size_t max_ctx, size_t max_wm, int max_steps,
-               const char *odd_path, bool has_prior_session);
+void ui_banner(const UiState *ui, const char *provider, const char *model,
+               const char *store_dir, size_t max_ctx, size_t max_wm,
+               int max_steps, const char *odd_path, bool has_prior_session);
 
 void ui_help(const UiState *ui);
 

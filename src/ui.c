@@ -36,6 +36,7 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd <path>",       "Attach active ODD markdown spec",            true  },
     { "/model",    "/model <id>",       "Switch model for next requests",             true  },
+    { "/provider", "/provider <name>",  "Switch backend: agy (default) or openrouter", true },
     { "/resume",   "/resume",           "Reload .zaiq/session.jsonl",                 false },
     { "/help",     "/help",             "Show this command list",                     false },
     { "/quit",     "/quit",             "Save session metadata and exit",             false },
@@ -1081,19 +1082,21 @@ static void print_box_line(const UiState *ui, const char *text_visible, const ch
             col(c, C_SOFT), col(c, C_RESET));
 }
 
-void ui_banner(const UiState *ui, const char *model, const char *store_dir,
-               size_t max_ctx, size_t max_wm, int max_steps,
-               const char *odd_path, bool has_prior_session) {
+void ui_banner(const UiState *ui, const char *provider, const char *model,
+               const char *store_dir, size_t max_ctx, size_t max_wm,
+               int max_steps, const char *odd_path, bool has_prior_session) {
     bool c = ui->color_err;
     char cbuf[16], wbuf[16];
     ui_fmt_tok(max_ctx, cbuf, sizeof(cbuf));
     ui_fmt_tok(max_wm, wbuf, sizeof(wbuf));
 
+    const char *prov = (provider && provider[0]) ? provider : "agy";
     char l1_vis[128], l1_sty[256];
-    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.6   yolo · live steer");
-    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.6%s   %syolo · live steer%s",
+    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.7   %s · yolo · live steer", prov);
+    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.7%s   %s%s%s %s· yolo · live steer%s",
              col(c, C_BOLD), col(c, C_ICE), col(c, C_RESET),
              col(c, C_BLUE), col(c, C_RESET),
+             col(c, C_ICE), prov, col(c, C_RESET),
              col(c, C_MUTED), col(c, C_RESET));
 
     char mtrim[52];

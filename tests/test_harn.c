@@ -1,3 +1,4 @@
+#include "agy.h"
 #include "compact.h"
 #include "core.h"
 #include "http.h"
@@ -890,10 +891,161 @@ static void test_ui_helpers(void) {
     g_pass++;
 }
 
+typedef struct {
+    int  tool_starts;
+    int  tool_dones;
+    bool tool_err;
+    size_t last_ctx;
+    char last_tool[32];
+    char last_preview[64];
+} AgyCbRec;
+
+static void mock_on_tool_start(void *ctx, const char *name, const char *preview) {
+    AgyCbRec *r = (AgyCbRec *)ctx;
+    r->tool_starts++;
+    snprintf(r->last_tool, sizeof(r->last_tool), "%s", name ? name : "");
+    snprintf(r->last_preview, sizeof(r->last_preview), "%s", preview ? preview : "");
+}
+
+static void mock_on_tool_done(void *ctx, const char *name, const char *preview,
+                              bool is_err, uint64_t us, const char *out) {
+    (void)name; (void)preview; (void)us; (void)out;
+    AgyCbRec *r = (AgyCbRec *)ctx;
+    r->tool_dones++;
+    r->tool_err = is_err;
+}
+
+static void mock_on_ctx(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
+    (void)llm_ms; (void)is_tool_done;
+    AgyCbRec *r = (AgyCbRec *)ctx;
+    if (ctx_used > 0) r->last_ctx = ctx_used;
+}
+
+static void test_agy_provider(void) {
+    char dir[] = "/tmp/zaiq_agy_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp agy test");
+    char script[256];
+    snprintf(script, sizeof(script), "%s/mock_agy.py", dir);
+    const char *py =
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "model = ''\n"
+        "if '--model' in sys.argv:\n"
+        "    model = sys.argv[sys.argv.index('--model') + 1]\n"
+        "pid = os.getpid()\n"
+        "print(json.dumps({'event':'init','conversation_id':'conv1','init':{'model':model}}), flush=True)\n"
+        "turn = 0\n"
+        "cum_in = 0; cum_out = 0; cum_cache = 0\n"
+        "for line in sys.stdin:\n"
+        "    obj = json.loads(line)\n"
+        "    txt = obj['message']['content'][0]['text']\n"
+        "    turn += 1\n"
+        "    if 'HANG' in txt:\n"
+        "        time.sleep(10)\n"
+        "    if 'FAIL_LONG' in txt:\n"
+        "        sys.stderr.write('X' * 700 + 'REAL_TAIL_ERR\\n'); sys.stderr.flush()\n"
+        "        sys.exit(3)\n"
+        "    if 'FAIL' in txt:\n"
+        "        sys.stderr.write('boom stderr\\n'); sys.stderr.flush()\n"
+        "        sys.exit(3)\n"
+        "    if 'NO_NL' in txt:\n"
+        "        sys.stdout.write(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':'NO_NL_OK','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}))\n"
+        "        sys.stdout.flush(); sys.stdout.close(); time.sleep(2); sys.exit(0)\n"
+        "    if 'ERR_NO_USAGE' in txt:\n"
+        "        print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'ERROR','error':'transient'}}), flush=True)\n"
+        "        continue\n"
+        "    if 'TOOL_NULL_ERR' in txt:\n"
+        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'DONE','error':None,'tool_name':'ls','duration_seconds':0.01,'tool_info':{'parameters':{'Path':'.'},'output':'ok'}}}), flush=True)\n"
+        "    if 'TOOL' in txt and 'TOOL_NULL_ERR' not in txt:\n"
+        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'ACTIVE','tool_name':'run_command','tool_info':{'parameters':{'CommandLine':'echo hi'}}}}), flush=True)\n"
+        "        print(json.dumps({'event':'step_update','step_update':{'step_type':'tool','state':'DONE','tool_name':'run_command','duration_seconds':0.05,'tool_info':{'parameters':{'CommandLine':'echo hi'},'output':'Command exited with code 2\\nfail'}}}), flush=True)\n"
+        "    step_in = 40000 if turn == 1 else 2000\n"
+        "    step_cache = 0 if turn == 1 else 38000\n"
+        "    cum_in += step_in; cum_out += 50; cum_cache += step_cache\n"
+        "    print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','duration_seconds':0.2,'usage':{'input_tokens':step_in,'output_tokens':50,'cache_read_tokens':step_cache}}}), flush=True)\n"
+        "    print(json.dumps({'event':'result','result':{'conversation_id':'conv1','status':'SUCCESS','response':f'PID={pid} T={turn} M={model}','usage':{'input_tokens':cum_in,'output_tokens':cum_out,'cache_read_tokens':cum_cache}}}), flush=True)\n";
+    CHECK(atomic_write_file(script, py, strlen(py)), "write mock agy");
+    CHECK(chmod(script, 0755) == 0, "chmod mock agy");
+
+    CHECK(setenv("ZAIQ_AGY_BIN", script, 1) == 0, "setenv ZAIQ_AGY_BIN");
+    AgySession as;
+    agy_init(&as);
+    char err[256];
+    CHECK(agy_ensure_started(&as, "m1", dir, err, sizeof(err)), "agy start m1");
+    pid_t pid1 = as.pid;
+
+    AgyCbRec rec;
+    memset(&rec, 0, sizeof(rec));
+    AgyCallbacks cb = { .ctx = &rec, .on_tool_start = mock_on_tool_start,
+                        .on_tool_done = mock_on_tool_done, .on_ctx_update = mock_on_ctx };
+    Buf resp; buf_init(&resp);
+    AgyTurnResult r1, r2, r3, rcanc, rfail;
+    volatile sig_atomic_t cancel = 0;
+
+    CHECK(agy_send_turn(&as, "TOOL first", 5, &cancel, &cb, &r1, &resp), "agy turn1 ok");
+    CHECK(r1.in_tok == 40000 && r1.out_tok == 50 && r1.cache_tok == 0 && r1.ctx_used == 40000, "agy turn1 deltas");
+    CHECK(rec.tool_starts == 1 && rec.tool_dones == 1 && rec.tool_err &&
+          strcmp(rec.last_tool, "run_command") == 0 && strcmp(rec.last_preview, "echo hi") == 0,
+          "agy tool callbacks");
+
+    /* Warm turn 2 must reuse SAME PID and subtract cumulative usage. */
+    CHECK(agy_send_turn(&as, "second", 5, &cancel, &cb, &r2, &resp), "agy turn2 ok");
+    CHECK(as.pid == pid1, "agy reused warm pid");
+    CHECK(r2.in_tok == 2000 && r2.out_tok == 50 && r2.cache_tok == 38000 && r2.ctx_used == 40000,
+          "agy turn2 usage delta");
+    CHECK(strstr(resp.data, "T=2 M=m1") != NULL, "agy turn2 resp");
+
+    /* Switching model must restart worker with new PID. */
+    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart m2");
+    CHECK(as.pid != pid1, "agy new pid on model change");
+    CHECK(agy_send_turn(&as, "third", 5, &cancel, &cb, &r3, &resp), "agy turn3 ok");
+    CHECK(r3.in_tok == 40000 && strstr(resp.data, "T=1 M=m2") != NULL, "agy model switch reset");
+
+    /* Non-zero exit captures stderr tail cleanly. */
+    CHECK(!agy_send_turn(&as, "FAIL", 5, &cancel, &cb, &rfail, &resp), "agy fail returns false");
+    CHECK(strstr(rfail.err, "boom stderr") != NULL, "agy stderr tail captured");
+
+    /* Non-zero exit captures >512B stderr tail cleanly. */
+    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart for fail_long");
+    CHECK(!agy_send_turn(&as, "FAIL_LONG", 5, &cancel, &cb, &rfail, &resp), "agy fail_long false");
+    CHECK(strstr(rfail.err, "REAL_TAIL_ERR") != NULL, "agy long stderr tail captured");
+
+    /* Missing result.usage must NOT reset cumulative baseline. */
+    CHECK(agy_ensure_started(&as, "m3", dir, err, sizeof(err)), "agy start m3");
+    AgyTurnResult ra, rb, rc2;
+    CHECK(agy_send_turn(&as, "first", 5, &cancel, &cb, &ra, &resp) && ra.in_tok == 40000 && ra.out_tok == 50,
+          "agy m3 turn1");
+    CHECK(!agy_send_turn(&as, "ERR_NO_USAGE", 5, &cancel, &cb, &rb, &resp), "agy error no usage");
+    CHECK(agy_send_turn(&as, "TOOL_NULL_ERR", 5, &cancel, &cb, &rc2, &resp), "agy m3 turn3");
+    CHECK(rc2.in_tok == 2000 && rc2.out_tok == 50 && !rec.tool_err,
+          "agy missing usage preserves baseline and error:null is ok");
+
+    /* Unterminated final result at EOF must close the dead session. */
+    CHECK(agy_send_turn(&as, "NO_NL", 5, &cancel, &cb, &ra, &resp) && strcmp(resp.data, "NO_NL_OK") == 0,
+          "agy unterminated final result ok");
+    CHECK(!agy_is_alive(&as), "agy dead session closed after EOF result");
+
+    /* Cancel flag kills hanging process promptly. */
+    CHECK(agy_ensure_started(&as, "m2", dir, err, sizeof(err)), "agy restart for cancel");
+    cancel = 1;
+    uint64_t ct0 = now_mono_ns();
+    CHECK(!agy_send_turn(&as, "HANG", 5, &cancel, &cb, &rcanc, &resp), "agy cancel false");
+    uint64_t cdt = (now_mono_ns() - ct0) / 1000000ULL;
+    CHECK(rcanc.cancelled && !agy_is_alive(&as) && cdt < 1000u, "agy cancel fast cleanup");
+
+    buf_free(&resp);
+    agy_close(&as);
+    unsetenv("ZAIQ_AGY_BIN");
+    unlink(script);
+    rmdir(dir);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
     test_ui_helpers();
+    test_agy_provider();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

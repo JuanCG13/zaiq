@@ -1,3 +1,4 @@
+#include "agy.h"
 #include "compact.h"
 #include "core.h"
 #include "http.h"
@@ -38,31 +39,66 @@ static const char *DEFAULT_SYSTEM =
     "- Record durable milestones in the repo ODD file using odd_log or write_atomic.\n"
     "- Prefer read_range over reading huge files whole.";
 
+#define OPENROUTER_DEFAULT_MODEL "deepseek/deepseek-v4.1-flash-1214"
+#define OPENROUTER_DEFAULT_URL   "https://openrouter.ai/api/v1/chat/completions"
+
+typedef enum {
+    PROVIDER_AGY = 0,
+    PROVIDER_OPENROUTER
+} ProviderKind;
+
+static const char *provider_name(ProviderKind p) {
+    return p == PROVIDER_OPENROUTER ? "openrouter" : "agy";
+}
+
+static bool parse_provider(const char *s, ProviderKind *out) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, "agy") == 0 || strcmp(s, "antigravity") == 0) {
+        *out = PROVIDER_AGY;
+        return true;
+    }
+    if (strcmp(s, "openrouter") == 0 || strcmp(s, "openai") == 0 || strcmp(s, "http") == 0) {
+        *out = PROVIDER_OPENROUTER;
+        return true;
+    }
+    return false;
+}
+
+static const char *provider_default_model(ProviderKind p) {
+    return p == PROVIDER_OPENROUTER ? OPENROUTER_DEFAULT_MODEL : AGY_DEFAULT_MODEL;
+}
+
 typedef struct {
-    const char *url;
-    const char *model;
-    const char *key_env;
-    const char *dir;
-    const char *odd_path;
-    const char *prompt;
-    const char *verify_cmd;
-    size_t      max_ctx;
-    size_t      max_workmem;
-    size_t      reserve_out;
-    size_t      blob_thresh;
-    uint64_t    max_tokens;
-    int         max_steps;
-    int         max_iters;
-    int         max_retries;
-    int         timeout_sec;
-    bool        resume;
-    bool        thinking;
-    bool        verbose;
+    ProviderKind provider;
+    bool         provider_explicit;
+    bool         url_explicit;
+    bool         model_explicit;
+    const char  *url;
+    const char  *model;
+    const char  *key_env;
+    const char  *dir;
+    const char  *odd_path;
+    const char  *prompt;
+    const char  *verify_cmd;
+    size_t       max_ctx;
+    size_t       max_workmem;
+    size_t       reserve_out;
+    size_t       blob_thresh;
+    uint64_t     max_tokens;
+    int          max_steps;
+    int          max_iters;
+    int          max_retries;
+    int          timeout_sec;
+    bool         resume;
+    bool         thinking;
+    bool         verbose;
 } CliOpts;
 
 typedef struct {
     Store        store;
     Session      sess;
+    AgySession   agy;
+    ProviderKind provider;
     UiState      ui;
     UiSteer      steer;
     CompactCfg   cfg;
@@ -89,12 +125,25 @@ typedef enum {
 
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
+    const char *env_prov = getenv("ZAIQ_PROVIDER");
     const char *env_url  = getenv("ZAIQ_URL");
     const char *env_mod  = getenv("ZAIQ_MODEL");
     const char *zaiq_key = getenv("ZAIQ_API_KEY");
     const char *or_key   = getenv("OPENROUTER_API_KEY");
-    o->url         = (env_url && env_url[0]) ? env_url : "https://openrouter.ai/api/v1/chat/completions";
-    o->model       = (env_mod && env_mod[0]) ? env_mod : "deepseek/deepseek-v4.1-flash-1214";
+    o->provider = PROVIDER_AGY;
+    if (env_prov && env_prov[0]) {
+        ProviderKind pk;
+        if (!parse_provider(env_prov, &pk)) {
+            fprintf(stderr, "error: invalid ZAIQ_PROVIDER '%s' (use agy or openrouter)\n", env_prov);
+            exit(2);
+        }
+        o->provider = pk;
+        o->provider_explicit = true;
+    } else if (env_url && env_url[0]) {
+        o->provider = PROVIDER_OPENROUTER;
+    }
+    o->url         = (env_url && env_url[0]) ? env_url : OPENROUTER_DEFAULT_URL;
+    o->model       = (env_mod && env_mod[0]) ? env_mod : NULL;
     o->key_env     = (zaiq_key && zaiq_key[0]) ? "ZAIQ_API_KEY"
                    : (or_key && or_key[0])     ? "OPENROUTER_API_KEY"
                                                : "ZAIQ_API_KEY";
@@ -110,9 +159,18 @@ static void opts_init(CliOpts *o) {
     o->timeout_sec = 120;
 }
 
+static void opts_finalize(CliOpts *o) {
+    if (o->url_explicit && !o->provider_explicit) {
+        o->provider = PROVIDER_OPENROUTER;
+    }
+    if (!o->model || !o->model[0]) {
+        o->model = provider_default_model(o->provider);
+    }
+}
+
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.6)\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.7)\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
@@ -129,8 +187,9 @@ static void print_usage(void) {
         "\n"
         "Chat / goal options:\n"
         "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
-        "  --url <url>             OpenAI-compatible chat completions URL (env: ZAIQ_URL)\n"
-        "  --model <name>          Model name (env: ZAIQ_MODEL, default: deepseek/deepseek-v4.1-flash-1214)\n"
+        "  --provider <name>       agy (default, env: ZAIQ_PROVIDER) or openrouter\n"
+        "  --url <url>             OpenAI-compatible URL (implies openrouter if no --provider)\n"
+        "  --model <name>          Model name (env: ZAIQ_MODEL; default depends on provider)\n"
         "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY, fallback: OPENROUTER_API_KEY)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
@@ -145,7 +204,7 @@ static void print_usage(void) {
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
-        "  --timeout <sec>         HTTP timeout seconds (default: 120)\n"
+        "  --timeout <sec>         HTTP/agy timeout seconds (default: 120)\n"
         "  --verbose               Log token budget, retries, and tool timings to stderr"
     );
 }
@@ -161,6 +220,8 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
 
     calib_init(&rt->calib);
     turns_init(&rt->turns);
+    agy_init(&rt->agy);
+    rt->provider = opts->provider;
     ui_init(&rt->ui);
     ui_steer_init(&rt->steer);
     rt->thinking = opts->thinking;
@@ -206,6 +267,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
 static void rt_close(RuntimeState *rt) {
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    agy_close(&rt->agy);
     turns_free(&rt->turns);
     ui_steer_destroy(&rt->steer);
     session_close(&rt->sess);
@@ -249,6 +311,7 @@ static size_t drain_steer_to_feedback(RuntimeState *rt, Buf *feedback) {
 }
 
 static void rt_roll(RuntimeState *rt, uint32_t iter_num, const char *summary) {
+    agy_close(&rt->agy); /* Next prompt starts a fresh warm agy seeded with <=5K working memory. */
     turns_retain_pinned(&rt->turns);
     session_append_roll(&rt->sess, iter_num, summary);
     if (summary && summary[0]) {
@@ -274,8 +337,8 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
     if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
     const char *cwd_bn = strrchr(rt->ui.cwd, '/');
     cwd_bn = (cwd_bn && cwd_bn[1]) ? cwd_bn + 1 : (rt->ui.cwd[0] ? rt->ui.cwd : ".");
-    printf(" iters=%u bpt=%.2f model=%s cwd=%s git=%s odd=%s\n",
-           rt->goal_iters, rt->calib.bytes_per_tok, rt->model_buf,
+    printf(" iters=%u bpt=%.2f provider=%s model=%s cwd=%s git=%s odd=%s\n",
+           rt->goal_iters, rt->calib.bytes_per_tok, provider_name(rt->provider), rt->model_buf,
            cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
 }
@@ -311,9 +374,283 @@ static void serialize_tool_calls(const JsonVal *tc_arr, Buf *out) {
     buf_append_ch(out, ']');
 }
 
+typedef struct {
+    RuntimeState *rt;
+    UiSteer      *live_steer;
+    UiSpinner     llm_sp;
+    UiSpinner     tool_sp;
+    UiLiveStats   live;
+    bool          llm_active;
+    bool          tool_active;
+    bool          warned_ctx85;
+    int           tool_count;
+} AgyUiCtx;
+
+static void agy_cb_stop_spinners(AgyUiCtx *c) {
+    if (c->tool_active) { ui_spinner_stop(&c->tool_sp); c->tool_active = false; }
+    if (c->llm_active)  { ui_spinner_stop(&c->llm_sp);  c->llm_active = false;  }
+}
+
+static void agy_cb_start_llm(AgyUiCtx *c) {
+    agy_cb_stop_spinners(c);
+    c->live.tools = c->tool_count;
+    c->live.mem_count = store_mem_count(&c->rt->store);
+    c->live.blob_count = store_blob_count(&c->rt->store);
+    c->live.tok_tot = c->rt->total_in_tok + c->rt->total_out_tok;
+    ui_spinner_start(&c->llm_sp, &c->rt->ui, c->live_steer, false, NULL, "thinking…",
+                     c->live.step, c->live.max_steps, &c->live);
+    c->llm_active = true;
+}
+
+static void agy_cb_tool_start(void *ctx, const char *name, const char *preview) {
+    AgyUiCtx *c = (AgyUiCtx *)ctx;
+    agy_cb_stop_spinners(c);
+    c->live.tools = c->tool_count;
+    c->live.mem_count = store_mem_count(&c->rt->store);
+    c->live.blob_count = store_blob_count(&c->rt->store);
+    c->live.tok_tot = c->rt->total_in_tok + c->rt->total_out_tok;
+    ui_spinner_start(&c->tool_sp, &c->rt->ui, c->live_steer, true, name, preview, 0, 0, &c->live);
+    c->tool_active = true;
+}
+
+static void agy_cb_tool_done(void *ctx, const char *name, const char *preview,
+                             bool is_err, uint64_t us, const char *out) {
+    AgyUiCtx *c = (AgyUiCtx *)ctx;
+    agy_cb_stop_spinners(c);
+    ui_tool_line(&c->rt->ui, name, preview, is_err, us, 0u);
+    ui_tool_detail(&c->rt->ui, name, out ? out : "", is_err);
+    c->tool_count++;
+    agy_cb_start_llm(c);
+}
+
+static void agy_cb_ctx_update(void *ctx, size_t ctx_used, uint64_t llm_ms, bool is_tool_done) {
+    AgyUiCtx *c = (AgyUiCtx *)ctx;
+    if (ctx_used > 0) c->live.ctx_used = ctx_used;
+    if (llm_ms > 0) c->live.last_llm_ms = llm_ms;
+    if (!is_tool_done && !c->warned_ctx85 && c->live.max_ctx > 0 &&
+        (c->live.ctx_used * 100u) / c->live.max_ctx >= 85u) {
+        agy_cb_stop_spinners(c);
+        char cu[16], cm[16], wmsg[160];
+        ui_fmt_tok(c->live.ctx_used, cu, sizeof(cu));
+        ui_fmt_tok(c->live.max_ctx, cm, sizeof(cm));
+        snprintf(wmsg, sizeof(wmsg),
+                 "context at %zu%% (%s/%s) — will auto-roll agy session at max_ctx",
+                 (c->live.ctx_used * 100u) / c->live.max_ctx, cu, cm);
+        ui_warn(&c->rt->ui, wmsg);
+        c->warned_ctx85 = true;
+        agy_cb_start_llm(c);
+    }
+}
+
+static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
+                                    const char *user_prompt, bool goal_mode,
+                                    Buf *sig_text_out, Buf *last_assistant_out) {
+    if (g_cancel) return PROMPT_CANCELLED;
+    if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+        return PROMPT_BUDGET;
+    }
+
+    char usum[180], ushort[120];
+    copy_single_line_utf8(ushort, sizeof(ushort), user_prompt, strlen(user_prompt));
+    snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
+    rt_push_turn(rt, TURN_USER, user_prompt, usum, false, 0, NULL, NULL, NULL);
+
+    PromptOutcome outcome = PROMPT_OK;
+    int turn_idx = 0;
+    Buf cur_prompt;
+    buf_init(&cur_prompt);
+    buf_append_str(&cur_prompt, user_prompt);
+
+    for (;;) {
+        if (g_cancel) { outcome = PROMPT_CANCELLED; break; }
+        if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+            outcome = PROMPT_BUDGET;
+            break;
+        }
+        turn_idx++;
+
+        char start_err[256];
+        start_err[0] = '\0';
+        if (!agy_ensure_started(&rt->agy, rt->model_buf, rt->ui.cwd, start_err, sizeof(start_err))) {
+            ui_err(&rt->ui, start_err[0] ? start_err : "failed to start agy");
+            outcome = PROMPT_ERR;
+            break;
+        }
+
+        Buf wire;
+        buf_init(&wire);
+        if (!rt->agy.seeded) {
+            Buf wm;
+            buf_init(&wm);
+            compact_build_workmem(&rt->store, &rt->cfg, &rt->calib, &rt->turns, rt->objective, &wm);
+            rt->last_stats.workmem_tokens = calib_est_tokens(&rt->calib, wm.len);
+            buf_append_f(&wire,
+                         "[ZAIQ MEMORY CONTRACT]\n"
+                         "Store dir: %s (pointer-indexed via `zaiq mem put|get|find` and `zaiq blob get`).\n"
+                         "Save key discoveries/decisions with `zaiq mem put` and durable progress in the repo ODD file.\n"
+                         "Working memory (<=5K deterministic):\n%s\n",
+                         opts->dir, wm.data ? wm.data : "");
+            if (goal_mode) {
+                buf_append_str(&wire,
+                               "Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
+                               "or `[GOAL_BLOCKED] <reason>` if stuck.\n");
+            }
+            buf_append_str(&wire, "\n[USER]\n");
+            buf_free(&wm);
+            rt->agy.seeded = true;
+        } else if (goal_mode) {
+            buf_append_str(&wire,
+                           "[Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
+                           "or `[GOAL_BLOCKED] <reason>` if stuck.]\n");
+        }
+        buf_append(&wire, cur_prompt.data ? cur_prompt.data : "", cur_prompt.len);
+
+        AgyUiCtx actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.rt = rt;
+        actx.live_steer = (rt->ui.tty_in && rt->ui.tty_err) ? &rt->steer : NULL;
+        actx.live.ctx_used = rt->agy.last_ctx_used;
+        actx.live.max_ctx = rt->cfg.max_ctx_tokens;
+        actx.live.wm_used = rt->last_stats.workmem_tokens;
+        actx.live.max_wm = rt->cfg.max_workmem_tokens;
+        actx.live.step = turn_idx;
+        actx.live.max_steps = opts->max_steps;
+        actx.live.has_stats = true;
+
+        AgyCallbacks cbs = {
+            .ctx = &actx,
+            .on_text_delta = NULL,
+            .on_tool_start = agy_cb_tool_start,
+            .on_tool_done = agy_cb_tool_done,
+            .on_ctx_update = agy_cb_ctx_update,
+        };
+
+        Buf resp;
+        buf_init(&resp);
+        AgyTurnResult res;
+        agy_cb_start_llm(&actx);
+        bool ok = agy_send_turn(&rt->agy, wire.data, opts->timeout_sec, &g_cancel, &cbs, &res, &resp);
+        agy_cb_stop_spinners(&actx);
+        buf_free(&wire);
+
+        if (res.cancelled || g_cancel) {
+            buf_free(&resp);
+            outcome = PROMPT_CANCELLED;
+            break;
+        }
+
+        rt->total_in_tok += res.in_tok;
+        rt->total_out_tok += res.out_tok;
+        if (res.ctx_used > 0) rt->last_stats.total_tokens = res.ctx_used;
+
+        if (!ok) {
+            ui_err(&rt->ui, res.err[0] ? res.err : "agy turn failed");
+            buf_free(&resp);
+            outcome = PROMPT_ERR;
+            break;
+        }
+
+        const char *content = resp.data ? resp.data : "";
+        if (!text_is_blank(content)) {
+            char asum[180], ashort[120];
+            copy_single_line_utf8(ashort, sizeof(ashort), content, strlen(content));
+            snprintf(asum, sizeof(asum), "[T%u] assistant: %s", rt->turns.next_id, ashort);
+            rt_push_turn(rt, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, NULL);
+            if (last_assistant_out) {
+                buf_clear(last_assistant_out);
+                buf_append_str(last_assistant_out, content);
+            }
+            ui_print_assistant(&rt->ui, content);
+        } else {
+            ui_warn(&rt->ui, "agy returned empty response");
+        }
+
+        ui_turn_footer(&rt->ui, res.dt_ms, res.in_tok, res.out_tok, res.tool_count,
+                       rt->last_stats.total_tokens, rt->cfg.max_ctx_tokens,
+                       text_is_blank(content));
+        if (opts->verbose) {
+            fprintf(stderr, "[zaiq] agy conv=%s in=%llu out=%llu cache=%llu ctx=%zu/%zu tools=%d dt=%llums\n",
+                    rt->agy.conv_id[0] ? rt->agy.conv_id : "-",
+                    (unsigned long long)res.in_tok,
+                    (unsigned long long)res.out_tok,
+                    (unsigned long long)res.cache_tok,
+                    res.ctx_used, rt->cfg.max_ctx_tokens,
+                    res.tool_count, (unsigned long long)res.dt_ms);
+        }
+
+        if (goal_mode) {
+            /* Match [GOAL_DONE] / [GOAL_BLOCKED] only at the start of the final non-blank line. */
+            const char *end = content + strlen(content);
+            while (end > content && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+                end--;
+            }
+            const char *lstart = end;
+            while (lstart > content && lstart[-1] != '\n') lstart--;
+            while (lstart < end && (*lstart == ' ' || *lstart == '\t')) lstart++;
+            size_t llen = (size_t)(end - lstart);
+            if (llen >= 11u && strncmp(lstart, "[GOAL_DONE]", 11u) == 0 &&
+                (llen == 11u || lstart[11] == ' ' || lstart[11] == ':')) {
+                const char *s = lstart + 11;
+                while (s < end && (*s == ' ' || *s == ':')) s++;
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append(sig_text_out, s, (size_t)(end - s));
+                }
+                buf_free(&resp);
+                outcome = PROMPT_GOAL_DONE;
+                break;
+            }
+            if (llen >= 14u && strncmp(lstart, "[GOAL_BLOCKED]", 14u) == 0 &&
+                (llen == 14u || lstart[14] == ' ' || lstart[14] == ':')) {
+                const char *s = lstart + 14;
+                while (s < end && (*s == ' ' || *s == ':')) s++;
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append(sig_text_out, s, (size_t)(end - s));
+                }
+                buf_free(&resp);
+                outcome = PROMPT_GOAL_BLOCKED;
+                break;
+            }
+        }
+        buf_free(&resp);
+
+        if (res.ctx_used > 0 && res.ctx_used >= rt->cfg.max_ctx_tokens) {
+            ui_warn(&rt->ui, "agy context reached max_ctx — rolling to fresh <=5K session");
+            rt_roll(rt, rt->goal_iters, "[ROLL] agy context reached max_ctx");
+        }
+
+        if (!goal_mode) {
+            char smsg[UI_STEER_MSG_MAX];
+            buf_clear(&cur_prompt);
+            size_t st_n = 0;
+            while (ui_steer_pop(&rt->steer, smsg, sizeof(smsg))) {
+                char ssum[180], sshort[120];
+                copy_single_line_utf8(sshort, sizeof(sshort), smsg, strlen(smsg));
+                snprintf(ssum, sizeof(ssum), "[T%u] user (steer): %s", rt->turns.next_id, sshort);
+                rt_push_turn(rt, TURN_USER, smsg, ssum, false, 0, NULL, NULL, NULL);
+                ui_queued_line(&rt->ui, smsg);
+                if (cur_prompt.len > 0) buf_append_ch(&cur_prompt, '\n');
+                buf_append_str(&cur_prompt, smsg);
+                st_n++;
+            }
+            if (st_n > 0) continue;
+        }
+        break;
+    }
+
+    buf_free(&cur_prompt);
+    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    return outcome;
+}
+
 static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
                                       const char *user_prompt, bool goal_mode,
                                       Buf *sig_text_out, Buf *last_assistant_out) {
+    if (rt->provider == PROVIDER_AGY) {
+        return run_agy_prompt(rt, opts, user_prompt, goal_mode, sig_text_out, last_assistant_out);
+    }
     if (g_cancel) return PROMPT_CANCELLED;
     if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
         return PROMPT_BUDGET;
@@ -936,8 +1273,17 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if ((strcmp(a, "-p") == 0 || strcmp(a, "--prompt") == 0) && *i + 1 < argc) {
         opts->prompt = argv[++(*i)]; return true;
     }
-    if (strcmp(a, "--url") == 0 && *i + 1 < argc)        { opts->url = argv[++(*i)]; return true; }
-    if (strcmp(a, "--model") == 0 && *i + 1 < argc)      { opts->model = argv[++(*i)]; return true; }
+    if (strcmp(a, "--provider") == 0 && *i + 1 < argc) {
+        const char *pv = argv[++(*i)];
+        if (!parse_provider(pv, &opts->provider)) {
+            fprintf(stderr, "error: invalid --provider '%s' (use agy or openrouter)\n", pv);
+            exit(2);
+        }
+        opts->provider_explicit = true;
+        return true;
+    }
+    if (strcmp(a, "--url") == 0 && *i + 1 < argc)        { opts->url = argv[++(*i)]; opts->url_explicit = true; return true; }
+    if (strcmp(a, "--model") == 0 && *i + 1 < argc)      { opts->model = argv[++(*i)]; opts->model_explicit = true; return true; }
     if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; return true; }
     if (strcmp(a, "--dir") == 0 && *i + 1 < argc)        { opts->dir = argv[++(*i)]; return true; }
     if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
@@ -974,6 +1320,7 @@ static int cmd_goal(int argc, char **argv) {
         }
     }
 
+    opts_finalize(&opts);
     RuntimeState rt;
     if (!rt_open(&rt, &opts)) return 1;
     int rc = run_goal_loop(&rt, &opts, objective);
@@ -994,6 +1341,7 @@ static int cmd_chat(int argc, char **argv) {
             return 2;
         }
     }
+    opts_finalize(&opts);
 
     bool had_prior = !opts.resume && session_exists(opts.dir);
     RuntimeState rt;
@@ -1007,7 +1355,7 @@ static int cmd_chat(int argc, char **argv) {
         rc = (po == PROMPT_OK) ? 0 : (po == PROMPT_CANCELLED ? 130 : 1);
     } else {
         ui_enter_fullscreen(&rt.ui);
-        ui_banner(&rt.ui, rt.model_buf, opts.dir,
+        ui_banner(&rt.ui, provider_name(rt.provider), rt.model_buf, opts.dir,
                   rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
                   rt.odd_buf, had_prior);
 
@@ -1062,6 +1410,7 @@ static int cmd_chat(int argc, char **argv) {
                 continue;
             }
             if (strcmp(line, "/resume") == 0) {
+                agy_close(&rt.agy);
                 turns_free(&rt.turns);
                 turns_init(&rt.turns);
                 if (session_load(&rt.sess, &rt.turns,
@@ -1080,6 +1429,13 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strcmp(line, "/odd") == 0) { ui_info(&rt.ui, "usage: /odd <path>"); continue; }
             if (strcmp(line, "/model") == 0) { ui_info(&rt.ui, "usage: /model <id>"); continue; }
+            if (strcmp(line, "/provider") == 0) {
+                char msg[384];
+                snprintf(msg, sizeof(msg), "provider = %s (model = %s) · usage: /provider <agy|openrouter>",
+                         provider_name(rt.provider), rt.model_buf);
+                ui_info(&rt.ui, msg);
+                continue;
+            }
             if (strcmp(line, "/mem") == 0) { ui_info(&rt.ui, "usage: /mem <query>"); continue; }
             if (strcmp(line, "/pin") == 0) { ui_info(&rt.ui, "usage: /pin <constraint>"); continue; }
             if (strcmp(line, "/goal") == 0) { ui_info(&rt.ui, "usage: /goal <objective>"); continue; }
@@ -1105,6 +1461,22 @@ static int cmd_chat(int argc, char **argv) {
                 copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), line + 7, strlen(line + 7));
                 char msg[300];
                 snprintf(msg, sizeof(msg), "model = %.250s", rt.model_buf);
+                ui_info(&rt.ui, msg);
+                continue;
+            }
+            if (strncmp(line, "/provider ", 10) == 0) {
+                ProviderKind np;
+                if (!parse_provider(line + 10, &np)) {
+                    ui_err(&rt.ui, "usage: /provider <agy|openrouter>");
+                    continue;
+                }
+                agy_close(&rt.agy);
+                rt.provider = np;
+                const char *dm = provider_default_model(np);
+                copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
+                char msg[384];
+                snprintf(msg, sizeof(msg), "provider = %s · model = %s (override with /model <id>)",
+                         provider_name(np), rt.model_buf);
                 ui_info(&rt.ui, msg);
                 continue;
             }

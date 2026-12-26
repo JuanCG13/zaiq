@@ -1,4 +1,4 @@
-# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.6)
+# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.7)
 
 Part of the **InzaiQ** philosophy (*Innovation, Intelligence, Quality*): a minimal C11 CLI agent harness built for fast pointer-indexed file I/O (`mmap` + `pread`),
 repo-durable ODD documentation, a hard **128K** context cap, and deterministic **≤5K**
@@ -58,11 +58,16 @@ Inside `--dir` (default `.zaiq/`):
   --odd odd/tasks/c11-agent-harness.md \
   --verbose
 
-# Interactive REPL (defaults to OpenRouter + deepseek/deepseek-v4.1-flash-1214; uses ZAIQ_API_KEY or OPENROUTER_API_KEY)
+# Interactive REPL (defaults to official agy CLI via warm stream-json pipe; model: gemini-4-neon-medium)
 zaiq
-# Or override endpoint/model:
+# Switch to OpenRouter (pure C11 pread/mmap loop, ~1K base prompt; uses ZAIQ_API_KEY or OPENROUTER_API_KEY):
+zaiq --provider openrouter
+ZAIQ_PROVIDER=openrouter zaiq
+# Or switch live inside the REPL: /provider openrouter  |  /provider agy
+# Passing --url without --provider auto-selects openrouter (OpenAI-compatible HTTP mode).
+# Override endpoint/model:
 zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --model local --odd odd/tasks/c11-agent-harness.md --verbose
-# REPL commands: /goal <obj>  /continue  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /help  /quit
+# REPL commands: /goal <obj>  /continue  /compact  /thinking  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /provider <name>  /resume  /help  /quit
 
 # Autonomous long-running goal loop (clean <=5K working-memory roll between iterations)
 zaiq goal "Implement and verify feature X" \
