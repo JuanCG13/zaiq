@@ -58,19 +58,14 @@ Inside `--dir` (default `.zaiq/`):
   --odd odd/tasks/c11-agent-harness.md \
   --verbose
 
-# Interactive REPL against OpenRouter (or local server)
-export ZAIQ_API_KEY="sk-or-v1-..."
-./harness/build/zaiq chat \
-  --url https://openrouter.ai/api/v1/chat/completions \
-  --model openai/gpt-4o-mini \
-  --odd odd/tasks/c11-agent-harness.md \
-  --verbose
+# Interactive REPL (defaults to OpenRouter + deepseek/deepseek-v4.1-flash-1214; uses ZAIQ_API_KEY or OPENROUTER_API_KEY)
+zaiq
+# Or override endpoint/model:
+zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --model local --odd odd/tasks/c11-agent-harness.md --verbose
 # REPL commands: /goal <obj>  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /quit
 
 # Autonomous long-running goal loop (clean <=5K working-memory roll between iterations)
-./harness/build/zaiq goal "Implement and verify feature X" \
-  --url https://openrouter.ai/api/v1/chat/completions \
-  --model openai/gpt-4o-mini \
+zaiq goal "Implement and verify feature X" \
   --odd odd/tasks/c11-agent-harness.md \
   --verify-cmd "make -C harness test" \
   --max-iters 0 \

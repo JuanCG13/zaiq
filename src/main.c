@@ -84,11 +84,15 @@ typedef enum {
 
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
-    const char *env_url = getenv("ZAIQ_URL");
-    const char *env_mod = getenv("ZAIQ_MODEL");
-    o->url         = (env_url && env_url[0]) ? env_url : "http://127.0.0.1:8004/v1/chat/completions";
-    o->model       = (env_mod && env_mod[0]) ? env_mod : "local";
-    o->key_env     = "ZAIQ_API_KEY";
+    const char *env_url  = getenv("ZAIQ_URL");
+    const char *env_mod  = getenv("ZAIQ_MODEL");
+    const char *zaiq_key = getenv("ZAIQ_API_KEY");
+    const char *or_key   = getenv("OPENROUTER_API_KEY");
+    o->url         = (env_url && env_url[0]) ? env_url : "https://openrouter.ai/api/v1/chat/completions";
+    o->model       = (env_mod && env_mod[0]) ? env_mod : "deepseek/deepseek-v4.1-flash-1214";
+    o->key_env     = (zaiq_key && zaiq_key[0]) ? "ZAIQ_API_KEY"
+                   : (or_key && or_key[0])     ? "OPENROUTER_API_KEY"
+                                               : "ZAIQ_API_KEY";
     o->dir         = ".zaiq";
     o->max_ctx     = HARN_MAX_CONTEXT_CEIL;
     o->max_workmem = HARN_MAX_WORKMEM_CEIL;
@@ -121,8 +125,8 @@ static void print_usage(void) {
         "Chat / goal options:\n"
         "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
         "  --url <url>             OpenAI-compatible chat completions URL (env: ZAIQ_URL)\n"
-        "  --model <name>          Model name (env: ZAIQ_MODEL, default: local)\n"
-        "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY)\n"
+        "  --model <name>          Model name (env: ZAIQ_MODEL, default: deepseek/deepseek-v4.1-flash-1214)\n"
+        "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY, fallback: OPENROUTER_API_KEY)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
         "  --resume                Load prior session.jsonl (after latest roll)\n"
