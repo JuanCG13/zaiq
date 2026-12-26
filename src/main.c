@@ -691,10 +691,12 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
             rt->last_stats.workmem_tokens = calib_est_tokens(&rt->calib, wm.len);
             buf_append_f(&wire,
                          "[ZAIQ MEMORY CONTRACT]\n"
-                         "Store dir: %s (pointer-indexed via `zaiq mem put|get|find` and `zaiq blob get`).\n"
-                         "Save key discoveries/decisions with `zaiq mem put` and durable progress in the repo ODD file.\n"
+                         "Store dir: %s (pointer-indexed via `zaiq mem` / `zaiq blob`).\n"
+                         "On status questions, check `zaiq mem list --dir %s` and `zaiq mem get <id> --dir %s` first.\n"
+                         "Before finishing any non-trivial fix/feature or decision, save a short pointer:\n"
+                         "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
             if (goal_mode) {
                 buf_append_str(&wire,
                                "Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
@@ -761,6 +763,25 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
             size_t pct = rt->cfg.max_ctx_tokens > 0
                 ? (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens : 0u;
             uint64_t rt0 = now_mono_ns();
+            /* Save a deterministic superseding checkpoint pointer before rolling so mem.jsonl stays current. */
+            if (res.tool_count > 0) {
+                char ctitle[80], req_short[200];
+                copy_single_line_utf8(req_short, sizeof(req_short), user_prompt, strlen(user_prompt));
+                snprintf(ctitle, sizeof(ctitle), "Auto-roll checkpoint (%d tools, %zu%%)", res.tool_count, pct);
+                Buf cbody;
+                buf_init(&cbody);
+                buf_append_f(&cbody, "Request: %s", req_short);
+                if (actx.recent_n > 0) {
+                    buf_append_str(&cbody, "\nTools:");
+                    int rstart = (actx.recent_n < 8) ? 0 : actx.recent_head;
+                    for (int i = 0; i < actx.recent_n; i++) {
+                        buf_append_f(&cbody, "\n%s", actx.recent_tools[(rstart + i) % 8]);
+                    }
+                }
+                (void)store_mem_put(&rt->store, MEM_KIND_FACT, "roll/checkpoint",
+                                    ctitle, cbody.data ? cbody.data : "", rt->odd_buf, false);
+                buf_free(&cbody);
+            }
             size_t kept_n = 0;
             char rsum[180], imsg[220];
             snprintf(rsum, sizeof(rsum),
@@ -880,6 +901,25 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
             (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens >= HARN_AUTO_ROLL_PCT) {
             size_t pct = (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens;
             uint64_t rt0 = now_mono_ns();
+            /* Save a deterministic superseding checkpoint pointer before rolling so mem.jsonl stays current. */
+            if (res.tool_count > 0) {
+                char ctitle[80], req_short[200];
+                copy_single_line_utf8(req_short, sizeof(req_short), user_prompt, strlen(user_prompt));
+                snprintf(ctitle, sizeof(ctitle), "Auto-roll checkpoint (%d tools, %zu%%)", res.tool_count, pct);
+                Buf cbody;
+                buf_init(&cbody);
+                buf_append_f(&cbody, "Request: %s", req_short);
+                if (actx.recent_n > 0) {
+                    buf_append_str(&cbody, "\nTools:");
+                    int rstart = (actx.recent_n < 8) ? 0 : actx.recent_head;
+                    for (int i = 0; i < actx.recent_n; i++) {
+                        buf_append_f(&cbody, "\n%s", actx.recent_tools[(rstart + i) % 8]);
+                    }
+                }
+                (void)store_mem_put(&rt->store, MEM_KIND_FACT, "roll/checkpoint",
+                                    ctitle, cbody.data ? cbody.data : "", rt->odd_buf, false);
+                buf_free(&cbody);
+            }
             size_t kept_n = 0;
             char rsum[160], imsg[200];
             snprintf(rsum, sizeof(rsum), "[AUTO-ROLL] agy context hit %zu%% — rolled to <=5K wm", pct);
@@ -1644,6 +1684,22 @@ static int cmd_goal(int argc, char **argv) {
     return rc;
 }
 
+static bool is_trivial_objective(const char *s) {
+    if (!s || !s[0]) return true;
+    if (strncmp(s, "[Interrupted prior request]", 27u) == 0) return true;
+    size_t len = strlen(s);
+    if (len < 12u) return true;
+    if (len < 40u) {
+        if (s[len - 1u] == '?') return true;
+        if (str_contains_ci(s, "donde te qued") || str_contains_ci(s, "en que nos qued") ||
+            str_contains_ci(s, "hola") || str_contains_ci(s, "buenas") ||
+            str_contains_ci(s, "status") || str_contains_ci(s, "estado")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int cmd_chat(int argc, char **argv) {
     CliOpts opts;
     opts_init(&opts);
@@ -1894,8 +1950,10 @@ static int cmd_chat(int argc, char **argv) {
                 (void)drain_steer(&rt);
                 continue;
             }
-            if (rt.objective[0] == '\0') {
+            if (rt.objective[0] == '\0' ||
+                (is_trivial_objective(rt.objective) && !is_trivial_objective(line))) {
                 copy_single_line_utf8(rt.objective, sizeof(rt.objective), line, (size_t)n);
+                rt.recovered_interrupted = false;
             }
             PromptOutcome po = run_agent_prompt(&rt, &opts, line, false, NULL, NULL);
             if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
