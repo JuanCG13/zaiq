@@ -1,0 +1,67 @@
+#ifndef HARN_CORE_H
+#define HARN_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+/* ---- Arena bump allocator (per-turn/per-parse scratch) ---- */
+
+typedef struct ArenaChunk {
+    struct ArenaChunk *next;
+    size_t cap;
+    size_t used;
+    unsigned char data[];
+} ArenaChunk;
+
+typedef struct {
+    ArenaChunk *head;
+    size_t default_chunk;
+} Arena;
+
+void  arena_init(Arena *a, size_t default_chunk);
+void *arena_alloc(Arena *a, size_t size, size_t align);
+char *arena_strndup(Arena *a, const char *s, size_t len);
+char *arena_strdup(Arena *a, const char *s);
+void  arena_reset(Arena *a);
+void  arena_free(Arena *a);
+
+/* ---- Growable byte buffer ---- */
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+void buf_init(Buf *b);
+bool buf_reserve(Buf *b, size_t extra);
+bool buf_append(Buf *b, const void *src, size_t len);
+bool buf_append_str(Buf *b, const char *s);
+bool buf_append_ch(Buf *b, char c);
+bool buf_append_f(Buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+bool buf_append_json_str(Buf *b, const char *s, size_t len);
+void buf_clear(Buf *b);
+void buf_free(Buf *b);
+
+/* ---- Hashing & string helpers ---- */
+
+uint64_t fnv1a64(const void *data, size_t len);
+size_t   est_tokens_conservative(size_t bytes);
+bool     str_contains_ci(const char *haystack, const char *needle);
+size_t   copy_single_line_utf8(char *dst, size_t dst_cap, const char *src, size_t src_len);
+uint64_t now_unix_sec(void);
+uint64_t now_mono_ns(void);
+
+/* ---- Low-level POSIX I/O helpers ---- */
+
+bool    write_all_fd(int fd, const void *data, size_t len);
+ssize_t pread_all_fd(int fd, void *buf, size_t len, uint64_t off);
+bool    mkdir_p(const char *path);
+bool    path_join(char *dst, size_t dst_cap, const char *dir, const char *name);
+bool    atomic_write_file(const char *path, const void *data, size_t len);
+bool    read_file_all(const char *path, Buf *out, size_t max_bytes, bool *truncated_out);
+bool    read_file_range(const char *path, int start_line, int end_line, Buf *out, int *total_lines_out);
+
+#endif

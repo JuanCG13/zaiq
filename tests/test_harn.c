@@ -1,0 +1,648 @@
+#include "compact.h"
+#include "core.h"
+#include "http.h"
+#include "json.h"
+#include "store.h"
+#include "tools.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        g_fail++; \
+        return; \
+    } \
+} while (0)
+
+static void rm_store_dir(const char *dir) {
+    const char *names[] = {
+        "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx",
+        "sample.txt", "feature.md", "huge_odd.md"
+    };
+    char p[4096];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (path_join(p, sizeof(p), dir, names[i])) unlink(p);
+    }
+    rmdir(dir);
+}
+
+static void test_json_and_core(void) {
+    Arena a;
+    arena_init(&a, 4096u);
+    const char *src = "{\"s\":\"hi\\n\\u0041\\uD83D\\uDE00\",\"n\":42,\"b\":true,\"arr\":[1,null,{\"k\":\"v\"}]}";
+    const char *err = NULL;
+    const JsonVal *root = json_parse(src, strlen(src), &a, &err);
+    CHECK(root != NULL && err == NULL, "json_parse valid");
+    const char *s = json_get_str(root, "s", NULL);
+    CHECK(s != NULL && strcmp(s, "hi\nA\xF0\x9F\x98\x80") == 0, "json unicode + surrogate pair");
+    CHECK(json_get_i64(root, "n", -1) == 42, "json integer");
+    CHECK(json_get_bool(root, "b", false) == true, "json bool");
+    const JsonVal *arr = json_get(root, "arr");
+    CHECK(json_arr_len(arr) == 3, "json array len");
+    CHECK(strcmp(json_get_str(json_arr_get(arr, 2), "k", ""), "v") == 0, "json nested obj");
+
+    CHECK(json_parse("{\"bad\":", 7, &a, &err) == NULL, "json rejects truncated");
+    CHECK(json_parse("123 trailing", 12, &a, &err) == NULL, "json rejects trailing garbage");
+
+    /* Round-trip JSON escaping via Buf */
+    Buf esc;
+    buf_init(&esc);
+    buf_append_json_str(&esc, "a\"b\\c\nd\x01", 8);
+    CHECK(strcmp(esc.data, "\"a\\\"b\\\\c\\nd\\u0001\"") == 0, "buf_append_json_str escapes");
+    buf_free(&esc);
+    arena_free(&a);
+    g_pass++;
+}
+
+static void test_atomic_and_range(const char *dir) {
+    char p[4096];
+    CHECK(path_join(p, sizeof(p), dir, "sample.txt"), "path_join");
+    const char *v1 = "line1\nline2\nline3\nline4\n";
+    CHECK(atomic_write_file(p, v1, strlen(v1)), "atomic_write v1");
+    CHECK(chmod(p, 0600) == 0, "chmod 0600");
+    const char *v2 = "alpha\nbeta\ngamma\ndelta\n";
+    CHECK(atomic_write_file(p, v2, strlen(v2)), "atomic_write v2");
+
+    struct stat st;
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 0777u) == 0600u, "atomic_write preserves mode");
+
+    Buf out;
+    buf_init(&out);
+    int total = 0;
+    CHECK(read_file_range(p, 2, 3, &out, &total), "read_file_range");
+    CHECK(total == 4, "total lines == 4");
+    CHECK(strcmp(out.data, "2: beta\n3: gamma\n") == 0, "exact range output");
+    buf_free(&out);
+    g_pass++;
+}
+
+static void test_store_pointers_and_rebuild(const char *dir) {
+    Store s;
+    CHECK(store_open(&s, dir), "store_open");
+
+    uint64_t id1 = store_mem_put(&s, MEM_KIND_DECISION, "auth", "Old auth", "HS256", "ref1", true);
+    uint64_t id2 = store_mem_put(&s, MEM_KIND_BUGFIX, "io", "Fix pread", "Handle EINTR", "ref2", false);
+    uint64_t id3 = store_mem_put(&s, MEM_KIND_DECISION, "auth", "New auth", "RS256 rotation", "ref3", true);
+    CHECK(id1 == 1 && id2 == 2 && id3 == 3, "sequential ids");
+
+    const MemIdxEntry *e1 = store_mem_entry(&s, id1);
+    const MemIdxEntry *e3 = store_mem_entry(&s, id3);
+    CHECK(e1 && (e1->flags & MEM_FLAG_STALE) != 0, "superseded key marked stale");
+    CHECK(e3 && (e3->flags & MEM_FLAG_STALE) == 0 && (e3->flags & MEM_FLAG_PINNED) != 0, "latest active+pinned");
+
+    Buf raw;
+    buf_init(&raw);
+    CHECK(store_mem_get_raw(&s, id3, &raw), "mem_get_raw O(1)");
+    CHECK(strstr(raw.data, "RS256 rotation") != NULL, "mem_get_raw content");
+    buf_free(&raw);
+
+    uint64_t hits[8];
+    size_t nh = store_mem_find(&s, "auth", false, hits, 8);
+    CHECK(nh == 1 && hits[0] == id3, "mem_find skips stale");
+    nh = store_mem_find(&s, "auth", true, hits, 8);
+    CHECK(nh == 2 && hits[0] == id3 && hits[1] == id1, "mem_find includes stale newest-first");
+
+    /* Blob put + slice + rebuild */
+    char big[5000];
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = (char)('A' + (i % 26));
+    uint64_t bid = store_blob_put(&s, "big_shell", big, sizeof(big));
+    CHECK(bid == 1, "blob_put id 1");
+
+    Buf slice;
+    buf_init(&slice);
+    uint64_t btot = 0;
+    CHECK(store_blob_get(&s, bid, 100, 10, &slice, &btot), "blob_get slice");
+    CHECK(btot == sizeof(big) && slice.len == 10 && memcmp(slice.data, big + 100, 10) == 0, "blob slice exact");
+    buf_free(&slice);
+
+    /* Close, DELETE both binary indexes, reopen, verify full recovery */
+    char midx[4096], bidx[4096];
+    strcpy(midx, s.mem_idx_path);
+    strcpy(bidx, s.blob_idx_path);
+    store_close(&s);
+    CHECK(unlink(midx) == 0 && unlink(bidx) == 0, "delete idx files");
+
+    CHECK(store_open(&s, dir), "store reopen rebuilds idx");
+    CHECK(store_mem_count(&s) == 3 && store_blob_count(&s) == 1, "counts preserved after rebuild");
+    CHECK((store_mem_entry(&s, id1)->flags & MEM_FLAG_STALE) != 0, "stale flag preserved after rebuild");
+    CHECK((store_mem_entry(&s, id3)->flags & MEM_FLAG_PINNED) != 0, "pinned flag preserved after rebuild");
+    CHECK(store_mem_put(&s, MEM_KIND_NOTE, "after", "Next id check", "ok", "", false) == 4, "next_id preserved");
+
+    buf_init(&slice);
+    CHECK(store_blob_get(&s, bid, 4990, 10, &slice, &btot) &&
+          slice.len == 10 && memcmp(slice.data, big + 4990, 10) == 0, "blob slice after rebuild");
+    buf_free(&slice);
+
+    /* Corrupt blobs.log header overflow check (must not crash or overflow uint32/uint64) */
+    const char *bad_hdr = "@B99 18446744073709551615 0000000000000000 0 overflow\n";
+    CHECK(lseek(s.blob_log_fd, 0, SEEK_END) >= 0 &&
+          write_all_fd(s.blob_log_fd, bad_hdr, strlen(bad_hdr)), "append corrupt blob hdr");
+    store_close(&s);
+    FILE *bf = fopen(bidx, "wb");
+    if (bf) fclose(bf);
+    CHECK(store_open(&s, dir), "store reopen ignores overflowing blob hdr");
+    CHECK(store_blob_count(&s) == 1, "overflowing blob hdr skipped safely");
+
+    store_close(&s);
+    g_pass++;
+}
+
+static void test_compaction_invariants(const char *dir) {
+    CompactCfg cfg;
+    compact_cfg_init(&cfg);
+    cfg.max_ctx_tokens = 999999u;
+    cfg.max_workmem_tokens = 99999u;
+    compact_cfg_clamp(&cfg);
+    CHECK(cfg.max_ctx_tokens == HARN_MAX_CONTEXT_CEIL, "max_ctx clamped to 128K");
+    CHECK(cfg.max_workmem_tokens == HARN_MAX_WORKMEM_CEIL, "max_workmem clamped to 5K");
+
+    /* Write sample ODD doc */
+    char odd_path[4096];
+    CHECK(path_join(odd_path, sizeof(odd_path), dir, "feature.md"), "odd path");
+    const char *odd_doc =
+        "# Sample Feature\n\nObjective: Keep compaction deterministic.\n\n"
+        "## Specs\n- S1. Hard 5K cap.\n\n"
+        "## Tasks\n- T1 [S1] done\n- T2 [S1] in_progress\n\n"
+        "## Log\n- L1: init\n";
+    CHECK(atomic_write_file(odd_path, odd_doc, strlen(odd_doc)), "write odd doc");
+    cfg.odd_path = odd_path;
+
+    Store s;
+    CHECK(store_open(&s, dir), "store_open for compact");
+
+    /* Flood store with 300 memories (1 pinned critical invariant) */
+    uint64_t pin_id = store_mem_put(&s, MEM_KIND_SPEC, "invariant-x", "CRITICAL INVARIANT",
+                                    "never drop", "feature.md#S1", true);
+    for (int i = 0; i < 300; i++) {
+        char k[32], t[64], b[128];
+        snprintf(k, sizeof(k), "bulk-%d", i);
+        snprintf(t, sizeof(t), "Bulk memory entry number %d for eviction test", i);
+        snprintf(b, sizeof(b), "Body text %d repeated to ensure pressure.", i);
+        store_mem_put(&s, MEM_KIND_NOTE, k, t, b, "", false);
+    }
+
+    /* Externalization test */
+    char huge[6000];
+    memset(huge, 'Z', sizeof(huge));
+    memcpy(huge, "HEAD_MARK", 9);
+    memcpy(huge + sizeof(huge) - 9, "TAIL_MARK", 9);
+    uint64_t bid = 0;
+    Buf stub;
+    buf_init(&stub);
+    CHECK(compact_externalize(&s, 2048, "big_out", huge, sizeof(huge), &bid, &stub), "externalize");
+    CHECK(bid > 0 && stub.len < sizeof(huge), "stub smaller than original");
+    CHECK(strstr(stub.data, "HEAD_MARK") && strstr(stub.data, "TAIL_MARK") && strstr(stub.data, "blob_get"),
+          "stub keeps head+tail+pointer");
+    buf_free(&stub);
+
+    /* Flood turns with 120 episodic items + 1 pinned constraint */
+    TurnList turns;
+    turns_init(&turns);
+    turns_push(&turns, TURN_USER, "MUST NEVER USE IO_URING IN V0.1", "[T1] PIN: no io_uring",
+               true, 0, NULL, NULL, NULL);
+    for (int i = 0; i < 120; i++) {
+        char sum[96], content[512];
+        snprintf(sum, sizeof(sum), "[T%d] tool_step_%d ok -> B%d", i + 2, i, i + 1);
+        memset(content, 'x', 300);
+        content[300] = '\0';
+        turns_push(&turns, TURN_USER, content, sum, false, 0, NULL, NULL, NULL);
+    }
+
+    TokenCalib calib;
+    calib_init(&calib);
+    Buf wm;
+    buf_init(&wm);
+    CHECK(compact_build_workmem(&s, &cfg, &calib, &turns, "Verify deterministic <=5K cap", &wm), "build_workmem");
+    size_t wm_tok = calib_est_tokens(&calib, wm.len);
+    CHECK(wm_tok <= HARN_MAX_WORKMEM_CEIL, "workmem strictly <= 5000 tokens");
+    CHECK(strstr(wm.data, "Objective: Verify deterministic <=5K cap") != NULL, "objective survives");
+    CHECK(strstr(wm.data, "ODD:") != NULL && strstr(wm.data, "T2 [S1] in_progress") != NULL, "ODD open task survives");
+    CHECK(strstr(wm.data, "MUST NEVER USE IO_URING") != NULL, "pinned turn survives");
+    char pin_tag[32];
+    snprintf(pin_tag, sizeof(pin_tag), "[M%llu*]", (unsigned long long)pin_id);
+    CHECK(strstr(wm.data, pin_tag) != NULL, "pinned memory survives");
+    CHECK(strstr(wm.data, "tool_step_119") != NULL, "newest episodic entry survives");
+    buf_free(&wm);
+
+    /* Verify tool_call / tool pairing integrity under tight max_ctx */
+    TurnList paired;
+    turns_init(&paired);
+    turns_push(&paired, TURN_USER, "Old long prompt to force eviction", "[T1] old", false, 0, NULL, NULL, NULL);
+    char big_old[4000];
+    memset(big_old, 'q', sizeof(big_old) - 1);
+    big_old[sizeof(big_old) - 1] = '\0';
+    turns_push(&paired, TURN_USER, big_old, "[T2] big", false, 0, NULL, NULL, NULL);
+    turns_push(&paired, TURN_ASSISTANT, "", "[T3] call", false, 0, NULL, NULL,
+               "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"mem_get\",\"arguments\":\"{\\\"id\\\":1}\"}}]");
+    turns_push(&paired, TURN_TOOL, "result-1", "[T4] mem_get ok", false, 0, "c1", "mem_get", NULL);
+
+    CompactCfg tight = cfg;
+    tight.max_ctx_tokens = 1200;
+    tight.max_workmem_tokens = 250;
+    tight.reserve_out_tokens = 200;
+    tight.catalog_tokens = 100;
+    compact_cfg_clamp(&tight);
+
+    Buf msgs_json;
+    buf_init(&msgs_json);
+    CompactStats st;
+    CHECK(compact_assemble_messages(&s, &tight, &calib, &paired, "pair test", "sys", &msgs_json, NULL, &st),
+          "assemble tight ctx");
+    CHECK(st.total_tokens <= tight.max_ctx_tokens, "assembled total_tokens <= max_ctx");
+    CHECK(st.kept_turns == 2 && st.dropped_turns == 2, "kept complete assistant+tool pair");
+    CHECK(strstr(msgs_json.data, "\"tool_calls\"") && strstr(msgs_json.data, "\"tool_call_id\":\"c1\""),
+          "assistant tool_calls paired with tool response");
+
+    buf_free(&msgs_json);
+    turns_free(&paired);
+
+    /* Escape-expansion stress: 6x JSON escaping (\x01 -> \u0001) must still stay <= max_ctx or fail closed. */
+    TurnList esc_tl;
+    turns_init(&esc_tl);
+    char ctrl_buf[1800];
+    memset(ctrl_buf, 0x01, sizeof(ctrl_buf) - 1);
+    ctrl_buf[sizeof(ctrl_buf) - 1] = '\0';
+    turns_push(&esc_tl, TURN_USER, ctrl_buf, "[T1] ctrl", false, 0, NULL, NULL, NULL);
+    CompactCfg tiny = cfg;
+    tiny.max_ctx_tokens = 1200;
+    tiny.max_workmem_tokens = 200;
+    tiny.reserve_out_tokens = 200;
+    tiny.catalog_tokens = 0;
+    compact_cfg_clamp(&tiny);
+    buf_init(&msgs_json);
+    bool asm_ok = compact_assemble_messages(&s, &tiny, &calib, &esc_tl, "esc", "sys", &msgs_json, NULL, &st);
+    CHECK(!asm_ok || st.total_tokens <= tiny.max_ctx_tokens, "escape expansion never exceeds max_ctx");
+    buf_free(&msgs_json);
+    turns_free(&esc_tl);
+
+    /* Unclippable oversized tool_calls_json must fail closed (return false), not exceed max_ctx. */
+    TurnList huge_tc;
+    turns_init(&huge_tc);
+    size_t jcap = 6000;
+    char *tc_str = (char *)malloc(jcap);
+    CHECK(tc_str != NULL, "malloc huge tc");
+    strcpy(tc_str, "[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"x\",\"arguments\":\"");
+    size_t pref = strlen(tc_str);
+    memset(tc_str + pref, 'a', jcap - pref - 5);
+    strcpy(tc_str + jcap - 5, "\"}}]");
+    turns_push(&huge_tc, TURN_ASSISTANT, "", "[T1] huge", false, 0, NULL, NULL, tc_str);
+    buf_init(&msgs_json);
+    CHECK(!compact_assemble_messages(&s, &tiny, &calib, &huge_tc, "tc", "sys", &msgs_json, NULL, &st),
+          "unclippable tool_calls_json fails closed");
+    free(tc_str);
+    buf_free(&msgs_json);
+    turns_free(&huge_tc);
+
+    turns_free(&turns);
+    store_close(&s);
+    g_pass++;
+}
+
+static void test_tools_execute(const char *dir) {
+    Store s;
+    CHECK(store_open(&s, dir), "store_open tools");
+    CompactCfg cfg;
+    compact_cfg_init(&cfg);
+    cfg.blob_threshold_bytes = 512;
+
+    char fpath[4096], opath[4096];
+    CHECK(path_join(fpath, sizeof(fpath), dir, "sample.txt"), "fpath");
+    CHECK(path_join(opath, sizeof(opath), dir, "feature.md"), "opath");
+
+    Buf out;
+    uint64_t bid = 0;
+    bool err = false;
+
+    /* write_atomic + read_range */
+    char args[4200];
+    buf_init(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"content\":\"a\\nb\\nc\\n\"}", fpath);
+    tools_execute(&s, &cfg, "write_atomic", args, strlen(args), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "ok:"), "write_atomic tool");
+
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"start_line\":2,\"end_line\":3}", fpath);
+    tools_execute(&s, &cfg, "read_range", args, strlen(args), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "2: b\n3: c\n"), "read_range tool");
+
+    /* shell_exec auto-externalization + blob_get */
+    buf_clear(&out);
+    const char *sh_args = "{\"command\":\"printf 'START_'; head -c 1200 /dev/zero | tr '\\\\0' 'x'; printf '_END'\"}";
+    tools_execute(&s, &cfg, "shell_exec", sh_args, strlen(sh_args), &out, &bid, &err);
+    CHECK(!err && bid > 0 && strstr(out.data, "START_") && strstr(out.data, "_END"),
+          "shell_exec auto-externalized");
+
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"id\":%llu,\"offset\":0,\"max_bytes\":32}", (unsigned long long)bid);
+    tools_execute(&s, &cfg, "blob_get", args, strlen(args), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "START_"), "blob_get reads exact head");
+
+    /* mem_put / mem_find / mem_get */
+    buf_clear(&out);
+    const char *mp = "{\"kind\":\"fact\",\"key\":\"ktool\",\"title\":\"Tool test\",\"body\":\"works fast\",\"pinned\":true}";
+    tools_execute(&s, &cfg, "mem_put", mp, strlen(mp), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "[M1*]"), "mem_put tool");
+
+    buf_clear(&out);
+    const char *mf = "{\"query\":\"Tool test\"}";
+    tools_execute(&s, &cfg, "mem_find", mf, strlen(mf), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "[M1*]"), "mem_find tool");
+
+    buf_clear(&out);
+    const char *mg = "{\"id\":1}";
+    tools_execute(&s, &cfg, "mem_get", mg, strlen(mg), &out, &bid, &err);
+    CHECK(!err && strstr(out.data, "works fast"), "mem_get tool");
+
+    /* odd_log sequential numbering without overwriting existing sections */
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"entry\":\"first milestone\"}", opath);
+    tools_execute(&s, &cfg, "odd_log", args, strlen(args), &out, &bid, &err);
+    CHECK(!err, "odd_log L1");
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"entry\":\"second milestone\"}", opath);
+    tools_execute(&s, &cfg, "odd_log", args, strlen(args), &out, &bid, &err);
+    CHECK(!err, "odd_log L2");
+
+    Buf doc;
+    buf_init(&doc);
+    CHECK(read_file_all(opath, &doc, 65536, NULL), "read odd_log output");
+    CHECK(strstr(doc.data, "- L1 (") && strstr(doc.data, "first milestone") &&
+          strstr(doc.data, "- L2 (") && strstr(doc.data, "second milestone"),
+          "odd_log appended L1 and L2");
+    buf_free(&doc);
+
+    /* odd_log refuses to overwrite unreadable (directory) or >4 MiB truncated files */
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"entry\":\"should fail\"}", dir);
+    tools_execute(&s, &cfg, "odd_log", args, strlen(args), &out, &bid, &err);
+    CHECK(err, "odd_log rejects non-ENOENT error (directory)");
+
+    char huge_odd[4096];
+    CHECK(path_join(huge_odd, sizeof(huge_odd), dir, "huge_odd.md"), "huge_odd path");
+    size_t big_sz = 4u * 1024u * 1024u + 128u;
+    char *big_doc = (char *)malloc(big_sz);
+    CHECK(big_doc != NULL, "malloc big_doc");
+    memset(big_doc, 'A', big_sz);
+    CHECK(atomic_write_file(huge_odd, big_doc, big_sz), "write huge_odd");
+    free(big_doc);
+    buf_clear(&out);
+    snprintf(args, sizeof(args), "{\"path\":\"%s\",\"entry\":\"no truncate\"}", huge_odd);
+    tools_execute(&s, &cfg, "odd_log", args, strlen(args), &out, &bid, &err);
+    CHECK(err, "odd_log rejects >4 MiB file without overwriting");
+    struct stat hst;
+    CHECK(stat(huge_odd, &hst) == 0 && (size_t)hst.st_size == big_sz, "huge_odd size preserved");
+
+    buf_free(&out);
+    store_close(&s);
+    g_pass++;
+}
+
+static void send_all(int fd, const char *s, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = send(fd, s + off, n - off, MSG_NOSIGNAL);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+
+static void test_http_loopback_chunked_and_tool_loop(const char *dir) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0, "socket");
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0, "bind");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0, "getsockname");
+    CHECK(listen(srv, 4) == 0, "listen");
+    int port = ntohs(addr.sin_port);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork mock server");
+    if (pid == 0) {
+        /* Handle 2 requests: #1 chunked tool_call, #2 Content-Length final answer */
+        for (int req = 0; req < 2; req++) {
+            int cfd = accept(srv, NULL, NULL);
+            if (cfd < 0) _exit(1);
+            char reqbuf[16384];
+            size_t got = 0;
+            size_t need = 0;
+            const char *hdr_end = NULL;
+            while (got < sizeof(reqbuf) - 1) {
+                ssize_t r = recv(cfd, reqbuf + got, sizeof(reqbuf) - 1 - got, 0);
+                if (r <= 0) break;
+                got += (size_t)r;
+                reqbuf[got] = '\0';
+                if (!hdr_end) {
+                    hdr_end = strstr(reqbuf, "\r\n\r\n");
+                    if (hdr_end) {
+                        const char *cl = strcasestr(reqbuf, "Content-Length:");
+                        size_t blen = cl ? (size_t)strtoull(cl + 15, NULL, 10) : 0;
+                        need = (size_t)(hdr_end + 4 - reqbuf) + blen;
+                    }
+                }
+                if (hdr_end && got >= need) break;
+            }
+            if (req == 0) {
+                const char *j = "{\"usage\":{\"prompt_tokens\":100},"
+                                "\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\","
+                                "\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\","
+                                "\"function\":{\"name\":\"mem_put\","
+                                "\"arguments\":\"{\\\"kind\\\":\\\"fact\\\",\\\"key\\\":\\\"e2e\\\",\\\"title\\\":\\\"Loop OK\\\",\\\"body\\\":\\\"verified\\\"}\"}}]}}]}";
+                size_t jlen = strlen(j);
+                char hdr[256];
+                int hlen = snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\n"
+                                    "Content-Type: application/json\r\n"
+                                    "Transfer-Encoding: chunked\r\n\r\n"
+                                    "%zx\r\n", jlen);
+                send_all(cfd, hdr, (size_t)hlen);
+                send_all(cfd, j, jlen);
+                send_all(cfd, "\r\n0\r\n\r\n", 7);
+            } else {
+                const char *j = "{\"usage\":{\"prompt_tokens\":140},"
+                                "\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"E2E DONE\"}}]}";
+                char hdr[256];
+                int hlen = snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\n"
+                                    "Content-Type: application/json\r\n"
+                                    "Content-Length: %zu\r\n\r\n", strlen(j));
+                send_all(cfd, hdr, (size_t)hlen);
+                send_all(cfd, j, strlen(j));
+            }
+            close(cfd);
+        }
+        close(srv);
+        _exit(0);
+    }
+    close(srv);
+
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/chat/completions", port);
+
+    Store s;
+    CHECK(store_open(&s, dir), "store_open http test");
+    CompactCfg cfg;
+    compact_cfg_init(&cfg);
+    TokenCalib calib;
+    calib_init(&calib);
+    TurnList turns;
+    turns_init(&turns);
+    turns_push(&turns, TURN_USER, "save e2e fact", "[T1] user: save e2e fact", false, 0, NULL, NULL, NULL);
+
+    /* Step 1: chunked tool_call response -> execute mem_put */
+    Buf msgs, req;
+    buf_init(&msgs); buf_init(&req);
+    size_t pb = 0;
+    CompactStats st;
+    CHECK(compact_assemble_messages(&s, &cfg, &calib, &turns, "e2e", "sys", &msgs, &pb, &st), "assemble 1");
+    buf_append_str(&req, "{\"model\":\"mock\",\"messages\":");
+    buf_append(&req, msgs.data, msgs.len);
+    buf_append_ch(&req, '}');
+
+    HttpResp resp;
+    http_resp_init(&resp);
+    if (!http_post_json(url, "secret-token", req.data, req.len, 5, &resp)) {
+        fprintf(stderr, "http POST 1 err: %s\n", resp.err);
+        http_resp_free(&resp);
+        buf_free(&msgs); buf_free(&req);
+        turns_free(&turns); store_close(&s);
+        g_fail++;
+        return;
+    }
+    CHECK(resp.status == 200, "http status 200 (chunked)");
+
+    Arena a;
+    arena_init(&a, 8192u);
+    const JsonVal *root = json_parse(resp.body.data, resp.body.len, &a, NULL);
+    const JsonVal *tc0 = json_arr_get(json_get(json_get(json_arr_get(json_get(root, "choices"), 0), "message"), "tool_calls"), 0);
+    CHECK(tc0 != NULL, "parsed tool_call from chunked response");
+    const JsonVal *fn = json_get(tc0, "function");
+    size_t alen2 = 0;
+    const char *targs = json_get_str_len(fn, "arguments", &alen2);
+    Buf tout;
+    buf_init(&tout);
+    uint64_t bid = 0;
+    bool terr = false;
+    tools_execute(&s, &cfg, json_get_str(fn, "name", ""), targs, alen2, &tout, &bid, &terr);
+    CHECK(!terr && store_mem_count(&s) == 1, "mock tool_call wrote M1 to store");
+    buf_free(&tout);
+    arena_free(&a);
+    http_resp_free(&resp);
+    buf_free(&msgs); buf_free(&req);
+
+    /* Step 2: Content-Length final response */
+    http_resp_init(&resp);
+    CHECK(http_post_json(url, "secret-token", "{}", 2, 5, &resp), "http POST 2");
+    CHECK(resp.status == 200 && strstr(resp.body.data, "E2E DONE") != NULL, "http status 200 (content-length)");
+    http_resp_free(&resp);
+
+    int wst = 0;
+    waitpid(pid, &wst, 0);
+    CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "mock server exited cleanly");
+
+    /* Header injection & invalid chunked regression checks */
+    HttpResp bad;
+    http_resp_init(&bad);
+    CHECK(!http_post_json("http://127.0.0.1:1/x", "ok\r\nX-Inject: 1", "{}", 2, 1, &bad),
+          "http rejects CRLF in api_key");
+    http_resp_free(&bad);
+    http_resp_init(&bad);
+    CHECK(!http_post_json("https://127.0.0.1:1/x", "ok\" --next", "{}", 2, 1, &bad),
+          "https rejects whitespace/quote in api_key");
+    http_resp_free(&bad);
+    http_resp_init(&bad);
+    CHECK(!http_post_json("http://127.0.0.1:1/x\r\nX-Bad: 1", NULL, "{}", 2, 1, &bad),
+          "http rejects CRLF in url");
+    http_resp_free(&bad);
+
+    /* Loopback server returning overflowing hex chunk size must be rejected cleanly */
+    int bad_srv = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(bad_srv >= 0, "bad_srv socket");
+    int yes2 = 1;
+    setsockopt(bad_srv, SOL_SOCKET, SO_REUSEADDR, &yes2, sizeof(yes2));
+    struct sockaddr_in baddr;
+    memset(&baddr, 0, sizeof(baddr));
+    baddr.sin_family = AF_INET;
+    baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    baddr.sin_port = 0;
+    CHECK(bind(bad_srv, (struct sockaddr *)&baddr, sizeof(baddr)) == 0, "bad_srv bind");
+    socklen_t balen = sizeof(baddr);
+    CHECK(getsockname(bad_srv, (struct sockaddr *)&baddr, &balen) == 0, "bad_srv getsockname");
+    CHECK(listen(bad_srv, 1) == 0, "bad_srv listen");
+    pid_t bpid = fork();
+    CHECK(bpid >= 0, "fork bad_srv");
+    if (bpid == 0) {
+        int cfd = accept(bad_srv, NULL, NULL);
+        if (cfd >= 0) {
+            char tmp[1024];
+            (void)recv(cfd, tmp, sizeof(tmp), 0);
+            const char *ovf = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\nX\r\n0\r\n\r\n";
+            send_all(cfd, ovf, strlen(ovf));
+            close(cfd);
+        }
+        close(bad_srv);
+        _exit(0);
+    }
+    close(bad_srv);
+    char burl[128];
+    snprintf(burl, sizeof(burl), "http://127.0.0.1:%d/", ntohs(baddr.sin_port));
+    http_resp_init(&bad);
+    CHECK(!http_post_json(burl, NULL, "{}", 2, 2, &bad), "chunked uint64 overflow rejected");
+    http_resp_free(&bad);
+    int bwst = 0;
+    waitpid(bpid, &bwst, 0);
+
+    turns_free(&turns);
+    store_close(&s);
+    g_pass++;
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    test_json_and_core();
+
+    char d1[] = "/tmp/harn_t1_XXXXXX";
+    char d2[] = "/tmp/harn_t2_XXXXXX";
+    char d3[] = "/tmp/harn_t3_XXXXXX";
+    char d4[] = "/tmp/harn_t4_XXXXXX";
+    char d5[] = "/tmp/harn_t5_XXXXXX";
+    if (!mkdtemp(d1) || !mkdtemp(d2) || !mkdtemp(d3) || !mkdtemp(d4) || !mkdtemp(d5)) {
+        fprintf(stderr, "mkdtemp failed\n");
+        return 1;
+    }
+
+    test_atomic_and_range(d1);
+    test_store_pointers_and_rebuild(d2);
+    test_compaction_invariants(d3);
+    test_tools_execute(d4);
+    test_http_loopback_chunked_and_tool_loop(d5);
+
+    rm_store_dir(d1);
+    rm_store_dir(d2);
+    rm_store_dir(d3);
+    rm_store_dir(d4);
+    rm_store_dir(d5);
+
+    printf("tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

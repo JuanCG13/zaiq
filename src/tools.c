@@ -1,0 +1,392 @@
+#include "tools.h"
+#include "json.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SHELL_MAX_CAPTURE (1024u * 1024u)
+
+void tools_schema_json(Buf *out) {
+    buf_append_str(out,
+        "["
+        "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
+        "\"description\":\"Read a 1-based inclusive line range from a file.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},"
+        "\"start_line\":{\"type\":\"integer\"},"
+        "\"end_line\":{\"type\":\"integer\"}"
+        "},\"required\":[\"path\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"write_atomic\","
+        "\"description\":\"Atomically write full file contents (mkstemp + fsync + rename).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},"
+        "\"content\":{\"type\":\"string\"}"
+        "},\"required\":[\"path\",\"content\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"shell_exec\","
+        "\"description\":\"Execute a shell command and capture stdout+stderr (auto-externalized above threshold).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{\"type\":\"string\"},"
+        "\"timeout_sec\":{\"type\":\"integer\"}"
+        "},\"required\":[\"command\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"mem_put\","
+        "\"description\":\"Save a durable memory entry and update the mmap pointer index.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"kind\":{\"type\":\"string\",\"enum\":[\"decision\",\"bugfix\",\"discovery\",\"spec\",\"note\",\"fact\"]},"
+        "\"key\":{\"type\":\"string\"},"
+        "\"title\":{\"type\":\"string\"},"
+        "\"body\":{\"type\":\"string\"},"
+        "\"pinned\":{\"type\":\"boolean\"},"
+        "\"ref\":{\"type\":\"string\"}"
+        "},\"required\":[\"title\",\"body\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"mem_get\","
+        "\"description\":\"Read one full memory record by pointer ID via O(1) pread.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"id\":{\"type\":\"integer\"}"
+        "},\"required\":[\"id\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"mem_find\","
+        "\"description\":\"Search the mmap memory pointer index by substring (key, title, or kind).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"limit\":{\"type\":\"integer\"}"
+        "},\"required\":[\"query\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"blob_get\","
+        "\"description\":\"Read a byte slice from an externalized tool output blob B<id>.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"id\":{\"type\":\"integer\"},"
+        "\"offset\":{\"type\":\"integer\"},"
+        "\"max_bytes\":{\"type\":\"integer\"}"
+        "},\"required\":[\"id\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"odd_log\","
+        "\"description\":\"Append a timestamped log entry under ## Log in an ODD markdown file atomically.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},"
+        "\"entry\":{\"type\":\"string\"}"
+        "},\"required\":[\"path\",\"entry\"]}}}"
+        "]"
+    );
+}
+
+static bool run_shell_capture(const char *cmd, int timeout_sec, Buf *raw_out, int *exit_code_out, bool *timed_out) {
+    if (timeout_sec <= 0) timeout_sec = 30;
+    if (timeout_sec > 120) timeout_sec = 120;
+    *timed_out = false;
+    *exit_code_out = -1;
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    setpgid(pid, pid); /* close race with kill(-pid, SIGKILL) */
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    uint64_t deadline = now_mono_ns() + (uint64_t)timeout_sec * 1000000000ULL;
+    char chunk[8192];
+    bool truncated = false;
+
+    for (;;) {
+        uint64_t now = now_mono_ns();
+        if (now >= deadline) {
+            *timed_out = true;
+            kill(-pid, SIGKILL);
+            break;
+        }
+        int rem_ms = (int)((deadline - now) / 1000000ULL);
+        if (rem_ms > 200) rem_ms = 200;
+
+        struct pollfd f = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&f, 1, rem_ms);
+        if (pr > 0 && (f.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(pfd[0], chunk, sizeof(chunk));
+            if (n > 0) {
+                if (raw_out->len + (size_t)n <= SHELL_MAX_CAPTURE) {
+                    buf_append(raw_out, chunk, (size_t)n);
+                } else {
+                    truncated = true;
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                break;
+            }
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (truncated) buf_append_str(raw_out, "\n[capture truncated at 1 MiB]\n");
+    if (!*timed_out) {
+        *exit_code_out = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+    }
+    return true;
+}
+
+static bool append_odd_log_entry(const char *path, const char *entry) {
+    Buf doc;
+    buf_init(&doc);
+    bool truncated = false;
+    errno = 0;
+    bool exists = read_file_all(path, &doc, 4u * 1024u * 1024u, &truncated);
+    if (!exists) {
+        if (errno != ENOENT) {
+            buf_free(&doc);
+            return false;
+        }
+        buf_append_str(&doc, "# ODD Feature Log\n\n## Log\n\n");
+    } else if (truncated) {
+        buf_free(&doc);
+        return false;
+    }
+
+    int max_l = 0;
+    const char *log_hdr = doc.data ? strstr(doc.data, "\n## Log") : NULL;
+    if (!log_hdr && doc.data && strncmp(doc.data, "## Log", 6) == 0) log_hdr = doc.data;
+    if (!log_hdr) {
+        if (doc.len > 0 && doc.data[doc.len - 1u] != '\n') buf_append_ch(&doc, '\n');
+        buf_append_str(&doc, "\n## Log\n\n");
+        log_hdr = doc.data + doc.len;
+    }
+
+    /* Find highest existing - L<num> marker to continue numbering cleanly. */
+    const char *p = log_hdr;
+    while (p && *p) {
+        const char *hit = strstr(p, "- L");
+        if (!hit) break;
+        if (isdigit((unsigned char)hit[3])) {
+            int num = atoi(hit + 3);
+            if (num > max_l) max_l = num;
+        }
+        p = hit + 3;
+    }
+
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char datebuf[16];
+    strftime(datebuf, sizeof(datebuf), "%Y-%m-%d", &tmv);
+
+    char clean[2048];
+    copy_single_line_utf8(clean, sizeof(clean), entry, strlen(entry));
+
+    if (doc.len > 0 && doc.data[doc.len - 1u] != '\n') buf_append_ch(&doc, '\n');
+    bool ok = buf_append_f(&doc, "- L%d (%s): %s\n", max_l + 1, datebuf, clean) &&
+              atomic_write_file(path, doc.data, doc.len);
+    buf_free(&doc);
+    return ok;
+}
+
+bool tools_execute(Store *s, const CompactCfg *cfg,
+                   const char *name, const char *args_json, size_t args_len,
+                   Buf *out, uint64_t *blob_id_out, bool *is_err_out) {
+    if (blob_id_out) *blob_id_out = 0;
+    if (is_err_out) *is_err_out = false;
+
+    Arena a;
+    arena_init(&a, 16384u);
+    const char *jerr = NULL;
+    const JsonVal *args = json_parse(args_json && args_len ? args_json : "{}",
+                                     args_json && args_len ? args_len : 2u,
+                                     &a, &jerr);
+    if (!args || args->type != JSON_OBJ) {
+        buf_append_f(out, "error: invalid tool args JSON (%s)", jerr ? jerr : "expected object");
+        if (is_err_out) *is_err_out = true;
+        arena_free(&a);
+        return true;
+    }
+
+    size_t thresh = cfg ? cfg->blob_threshold_bytes : HARN_DEFAULT_BLOB_THRESHOLD;
+
+    if (strcmp(name, "read_range") == 0) {
+        const char *path = json_get_str(args, "path", NULL);
+        int start = (int)json_get_i64(args, "start_line", 1);
+        int def_end = (start > 0 && start <= INT_MAX - 199) ? (start + 199) : INT_MAX;
+        int end   = (int)json_get_i64(args, "end_line", def_end);
+        if (!path || !path[0]) {
+            buf_append_str(out, "error: missing path");
+            *is_err_out = true;
+        } else {
+            Buf raw;
+            buf_init(&raw);
+            int total = 0;
+            if (!read_file_range(path, start, end, &raw, &total)) {
+                buf_append_f(out, "error: cannot read %s", path);
+                *is_err_out = true;
+            } else {
+                Buf headered;
+                buf_init(&headered);
+                buf_append_f(&headered, "%s (lines %d-%d of %d)\n", path, start, end, total);
+                buf_append(&headered, raw.data ? raw.data : "", raw.len);
+                compact_externalize(s, thresh, path, headered.data, headered.len, blob_id_out, out);
+                buf_free(&headered);
+            }
+            buf_free(&raw);
+        }
+    } else if (strcmp(name, "write_atomic") == 0) {
+        const char *path = json_get_str(args, "path", NULL);
+        size_t clen = 0;
+        const char *content = json_get_str_len(args, "content", &clen);
+        if (!path || !path[0] || !content) {
+            buf_append_str(out, "error: missing path or content");
+            *is_err_out = true;
+        } else if (!atomic_write_file(path, content, clen)) {
+            buf_append_f(out, "error: atomic write failed for %s", path);
+            *is_err_out = true;
+        } else {
+            buf_append_f(out, "ok: wrote %zu bytes atomically to %s", clen, path);
+        }
+    } else if (strcmp(name, "shell_exec") == 0) {
+        const char *cmd = json_get_str(args, "command", NULL);
+        int tsec = (int)json_get_i64(args, "timeout_sec", 30);
+        if (tsec <= 0) tsec = 30;
+        if (tsec > 120) tsec = 120;
+        if (!cmd || !cmd[0]) {
+            buf_append_str(out, "error: missing command");
+            *is_err_out = true;
+        } else {
+            Buf raw;
+            buf_init(&raw);
+            int code = -1;
+            bool timed_out = false;
+            if (!run_shell_capture(cmd, tsec, &raw, &code, &timed_out)) {
+                buf_append_str(out, "error: failed to execute command");
+                *is_err_out = true;
+            } else {
+                Buf full;
+                buf_init(&full);
+                if (timed_out) {
+                    buf_append_f(&full, "timeout after %ds\n", tsec);
+                    *is_err_out = true;
+                } else {
+                    buf_append_f(&full, "exit=%d\n", code);
+                    if (code != 0) *is_err_out = true;
+                }
+                buf_append(&full, raw.data ? raw.data : "", raw.len);
+                compact_externalize(s, thresh, "shell", full.data, full.len, blob_id_out, out);
+                buf_free(&full);
+            }
+            buf_free(&raw);
+        }
+    } else if (strcmp(name, "mem_put") == 0) {
+        const char *kind_s = json_get_str(args, "kind", "note");
+        const char *key    = json_get_str(args, "key", "");
+        const char *title  = json_get_str(args, "title", NULL);
+        const char *body   = json_get_str(args, "body", NULL);
+        const char *ref    = json_get_str(args, "ref", "");
+        bool pinned        = json_get_bool(args, "pinned", false);
+        if (!title || !body) {
+            buf_append_str(out, "error: missing title or body");
+            *is_err_out = true;
+        } else {
+            uint64_t id = store_mem_put(s, mem_kind_from_str(kind_s), key, title, body, ref, pinned);
+            if (id == 0) {
+                buf_append_str(out, "error: mem_put failed");
+                *is_err_out = true;
+            } else {
+                buf_append_f(out, "ok: stored [M%llu%s] %s | %s",
+                             (unsigned long long)id, pinned ? "*" : "",
+                             kind_s, key[0] ? key : title);
+            }
+        }
+    } else if (strcmp(name, "mem_get") == 0) {
+        int64_t id = json_get_i64(args, "id", 0);
+        Buf raw;
+        buf_init(&raw);
+        if (id <= 0 || !store_mem_get_raw(s, (uint64_t)id, &raw)) {
+            buf_append_f(out, "error: memory M%lld not found", (long long)id);
+            *is_err_out = true;
+        } else {
+            compact_externalize(s, thresh, "mem_get", raw.data, raw.len, blob_id_out, out);
+        }
+        buf_free(&raw);
+    } else if (strcmp(name, "mem_find") == 0) {
+        const char *query = json_get_str(args, "query", "");
+        int64_t lim = json_get_i64(args, "limit", 10);
+        if (lim < 1) lim = 10;
+        if (lim > 64) lim = 64;
+        uint64_t ids[64];
+        size_t n = store_mem_find(s, query, false, ids, (size_t)lim);
+        if (n == 0) {
+            buf_append_str(out, "(no matching active memories)");
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                const MemIdxEntry *e = store_mem_entry(s, ids[i]);
+                if (!e) continue;
+                buf_append_f(out, "[M%llu%s] %s | %s | %ut — %s\n",
+                             (unsigned long long)e->id,
+                             (e->flags & MEM_FLAG_PINNED) ? "*" : "",
+                             mem_kind_to_str(e->kind),
+                             e->key[0] ? e->key : "-",
+                             e->body_tokens,
+                             e->title[0] ? e->title : "(untitled)");
+            }
+        }
+    } else if (strcmp(name, "blob_get") == 0) {
+        int64_t id = json_get_i64(args, "id", 0);
+        int64_t off = json_get_i64(args, "offset", 0);
+        int64_t max_b = json_get_i64(args, "max_bytes", 2048);
+        if (off < 0) off = 0;
+        if (max_b < 1) max_b = 2048;
+        if (max_b > 16384) max_b = 16384;
+        Buf raw;
+        buf_init(&raw);
+        uint64_t total = 0;
+        if (id <= 0 || !store_blob_get(s, (uint64_t)id, (uint64_t)off, (size_t)max_b, &raw, &total)) {
+            buf_append_f(out, "error: blob B%lld not found", (long long)id);
+            *is_err_out = true;
+        } else {
+            buf_append_f(out, "[B%lld offset=%lld len=%zu total=%llu]\n",
+                         (long long)id, (long long)off, raw.len, (unsigned long long)total);
+            buf_append(out, raw.data ? raw.data : "", raw.len);
+        }
+        buf_free(&raw);
+    } else if (strcmp(name, "odd_log") == 0) {
+        const char *path = json_get_str(args, "path", NULL);
+        const char *entry = json_get_str(args, "entry", NULL);
+        if (!path || !path[0] || !entry || !entry[0]) {
+            buf_append_str(out, "error: missing path or entry");
+            *is_err_out = true;
+        } else if (!append_odd_log_entry(path, entry)) {
+            buf_append_f(out, "error: odd_log failed for %s", path);
+            *is_err_out = true;
+        } else {
+            buf_append_f(out, "ok: appended log entry to %s", path);
+        }
+    } else {
+        buf_append_f(out, "error: unknown tool '%s'", name);
+        *is_err_out = true;
+    }
+
+    arena_free(&a);
+    return true;
+}

@@ -1,0 +1,38 @@
+CC      ?= gcc
+CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshadow -Wpedantic
+DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
+
+BUILD   := build
+LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c
+CLI_SRC := src/main.c
+TST_SRC := tests/test_harn.c
+
+LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h
+
+.PHONY: all test asan bench clean
+
+all: $(BUILD)/harn
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+$(BUILD)/harn: $(LIB_SRC) $(CLI_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc $(LIB_SRC) $(CLI_SRC) -o $@
+
+$(BUILD)/test_harn: $(LIB_SRC) $(TST_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -O2 -Isrc $(LIB_SRC) $(TST_SRC) -o $@
+
+$(BUILD)/test_harn_asan: $(LIB_SRC) $(TST_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(DEBUG_CFLAGS) -Isrc $(LIB_SRC) $(TST_SRC) -o $@
+
+test: $(BUILD)/test_harn
+	./$(BUILD)/test_harn
+
+asan: $(BUILD)/test_harn_asan
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_harn_asan
+
+bench: $(BUILD)/harn
+	./$(BUILD)/harn bench --n 10000
+
+clean:
+	rm -rf $(BUILD)

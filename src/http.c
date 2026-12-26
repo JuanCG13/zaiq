@@ -1,0 +1,525 @@
+#include "http.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define HTTP_MAX_RESP_BYTES (16u * 1024u * 1024u)
+
+void http_resp_init(HttpResp *r) {
+    r->status = 0;
+    buf_init(&r->body);
+    r->err[0] = '\0';
+}
+
+void http_resp_free(HttpResp *r) {
+    buf_free(&r->body);
+    r->status = 0;
+    r->err[0] = '\0';
+}
+
+typedef struct {
+    bool is_https;
+    char host[256];
+    char port[16];
+    char path[1024];
+} ParsedUrl;
+
+static bool has_bad_header_chars(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7Fu) return true;
+    }
+    return false;
+}
+
+static bool buf_append_curl_escaped(Buf *b, const char *s) {
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\' || *p == '"') {
+            if (!buf_append_ch(b, '\\')) return false;
+        }
+        if (!buf_append_ch(b, *p)) return false;
+    }
+    return true;
+}
+
+static const char *find_last_substr(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay_len < nlen) return NULL;
+    for (size_t i = hay_len - nlen + 1u; i > 0; i--) {
+        if (memcmp(hay + i - 1u, needle, nlen) == 0) return hay + i - 1u;
+    }
+    return NULL;
+}
+
+static bool parse_url(const char *url, ParsedUrl *u) {
+    memset(u, 0, sizeof(*u));
+    if (has_bad_header_chars(url)) return false;
+    const char *p = NULL;
+    if (strncmp(url, "http://", 7) == 0) {
+        u->is_https = false;
+        p = url + 7;
+        strcpy(u->port, "80");
+    } else if (strncmp(url, "https://", 8) == 0) {
+        u->is_https = true;
+        p = url + 8;
+        strcpy(u->port, "443");
+    } else {
+        return false;
+    }
+
+    const char *slash = strchr(p, '/');
+    const char *host_end = slash ? slash : (p + strlen(p));
+    if (slash) {
+        if (strlen(slash) >= sizeof(u->path)) return false;
+        strcpy(u->path, slash);
+    } else {
+        strcpy(u->path, "/");
+    }
+
+    if (*p == '[') {
+        const char *rb = memchr(p + 1, ']', (size_t)(host_end - (p + 1)));
+        if (!rb) return false;
+        size_t hlen = (size_t)(rb - (p + 1));
+        if (hlen == 0 || hlen >= sizeof(u->host)) return false;
+        memcpy(u->host, p + 1, hlen);
+        u->host[hlen] = '\0';
+        if (rb + 1 < host_end && rb[1] == ':') {
+            size_t plen = (size_t)(host_end - (rb + 2));
+            if (plen == 0 || plen >= sizeof(u->port)) return false;
+            memcpy(u->port, rb + 2, plen);
+            u->port[plen] = '\0';
+        }
+    } else {
+        const char *colon = memchr(p, ':', (size_t)(host_end - p));
+        if (colon) {
+            size_t hlen = (size_t)(colon - p);
+            size_t plen = (size_t)(host_end - (colon + 1));
+            if (hlen == 0 || hlen >= sizeof(u->host) || plen == 0 || plen >= sizeof(u->port)) {
+                return false;
+            }
+            memcpy(u->host, p, hlen);
+            u->host[hlen] = '\0';
+            memcpy(u->port, colon + 1, plen);
+            u->port[plen] = '\0';
+        } else {
+            size_t hlen = (size_t)(host_end - p);
+            if (hlen == 0 || hlen >= sizeof(u->host)) return false;
+            memcpy(u->host, p, hlen);
+            u->host[hlen] = '\0';
+        }
+    }
+    return true;
+}
+
+static bool send_all_sock(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool decode_chunked(const char *src, size_t len, Buf *out) {
+    size_t pos = 0;
+    while (pos < len) {
+        const char *eol = (const char *)memmem(src + pos, len - pos, "\r\n", 2u);
+        if (!eol) return false;
+        size_t line_len = (size_t)(eol - (src + pos));
+        if (line_len == 0) return false;
+
+        /* Strict hex chunk size parser (rejects whitespace, sign, and 0x prefix). */
+        uint64_t chunk_sz = 0;
+        size_t digits = 0;
+        for (size_t i = 0; i < line_len; i++) {
+            unsigned char c = (unsigned char)src[pos + i];
+            if (c == ';') break;
+            uint64_t d;
+            if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = 10u + (uint64_t)(c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10u + (uint64_t)(c - 'A');
+            else return false;
+            if (chunk_sz > (UINT64_MAX >> 4)) return false;
+            chunk_sz = (chunk_sz << 4) | d;
+            digits++;
+        }
+        if (digits == 0) return false;
+
+        pos = (size_t)(eol - src) + 2u;
+        if (chunk_sz == 0) return true;
+        if (chunk_sz > (uint64_t)(len - pos)) return false;
+        if (chunk_sz > (uint64_t)HTTP_MAX_RESP_BYTES ||
+            out->len > HTTP_MAX_RESP_BYTES - (size_t)chunk_sz) {
+            return false;
+        }
+        if (!buf_append(out, src + pos, (size_t)chunk_sz)) return false;
+        pos += (size_t)chunk_sz;
+        if (pos + 2u > len || src[pos] != '\r' || src[pos + 1u] != '\n') return false;
+        pos += 2u;
+    }
+    return false;
+}
+
+static bool header_is_chunked(const char *hdrs, size_t hdr_len) {
+    size_t pos = 0;
+    while (pos < hdr_len) {
+        size_t end = pos;
+        while (end < hdr_len && hdrs[end] != '\n') end++;
+        size_t llen = end - pos;
+        if (llen >= 18 && strncasecmp(hdrs + pos, "Transfer-Encoding:", 18) == 0) {
+            char line[128];
+            size_t cl = llen < 127u ? llen : 127u;
+            memcpy(line, hdrs + pos, cl);
+            line[cl] = '\0';
+            if (str_contains_ci(line, "chunked")) return true;
+        }
+        pos = (end < hdr_len) ? (end + 1u) : hdr_len;
+    }
+    return false;
+}
+
+static bool post_http_posix(const ParsedUrl *u, const char *api_key,
+                            const char *body, size_t body_len,
+                            int timeout_sec, HttpResp *resp) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    int gai = getaddrinfo(u->host, u->port, &hints, &res);
+    if (gai != 0) {
+        snprintf(resp->err, sizeof(resp->err), "getaddrinfo failed: %s", gai_strerror(gai));
+        return false;
+    }
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK, ai->ai_protocol);
+        if (fd < 0) continue;
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) break;
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, timeout_sec * 1000);
+            if (pr > 0) {
+                int err = 0;
+                socklen_t elen = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                    break;
+                }
+            }
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+
+    if (fd < 0) {
+        snprintf(resp->err, sizeof(resp->err), "connect failed to %.180s:%.15s", u->host, u->port);
+        return false;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    Buf req;
+    buf_init(&req);
+    bool ipv6 = (strchr(u->host, ':') != NULL);
+    bool ok = buf_append_f(&req,
+                           ipv6 ?
+                           "POST %s HTTP/1.1\r\n"
+                           "Host: [%s]:%s\r\n"
+                           "Content-Type: application/json\r\n"
+                           "Content-Length: %zu\r\n"
+                           "Connection: close\r\n" :
+                           "POST %s HTTP/1.1\r\n"
+                           "Host: %s:%s\r\n"
+                           "Content-Type: application/json\r\n"
+                           "Content-Length: %zu\r\n"
+                           "Connection: close\r\n",
+                           u->path, u->host, u->port, body_len);
+    if (ok && api_key && api_key[0]) {
+        ok = buf_append_f(&req, "Authorization: Bearer %s\r\n", api_key);
+    }
+    if (ok) ok = buf_append_str(&req, "\r\n");
+    if (ok) ok = send_all_sock(fd, req.data, req.len) && send_all_sock(fd, body, body_len);
+    buf_free(&req);
+    if (!ok) {
+        snprintf(resp->err, sizeof(resp->err), "send failed");
+        close(fd);
+        return false;
+    }
+
+    Buf raw;
+    buf_init(&raw);
+    char chunk[16384];
+    for (;;) {
+        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            snprintf(resp->err, sizeof(resp->err), "recv failed: %s", strerror(errno));
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        if (raw.len + (size_t)n > HTTP_MAX_RESP_BYTES) {
+            snprintf(resp->err, sizeof(resp->err), "response exceeded %u bytes", HTTP_MAX_RESP_BYTES);
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+        if (!buf_append(&raw, chunk, (size_t)n)) {
+            snprintf(resp->err, sizeof(resp->err), "oom");
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+
+    const char *sep = raw.data ? strstr(raw.data, "\r\n\r\n") : NULL;
+    if (!sep) {
+        snprintf(resp->err, sizeof(resp->err), "invalid http response");
+        buf_free(&raw);
+        return false;
+    }
+    size_t hdr_len = (size_t)(sep - raw.data);
+    int code = 0;
+    if (sscanf(raw.data, "HTTP/%*d.%*d %d", &code) == 1) {
+        resp->status = code;
+    }
+    const char *rbody = sep + 4;
+    size_t rbody_len = raw.len - (size_t)(rbody - raw.data);
+
+    if (header_is_chunked(raw.data, hdr_len)) {
+        if (!decode_chunked(rbody, rbody_len, &resp->body)) {
+            snprintf(resp->err, sizeof(resp->err), "invalid chunked body");
+            buf_free(&raw);
+            return false;
+        }
+    } else if (!buf_append(&resp->body, rbody, rbody_len)) {
+        snprintf(resp->err, sizeof(resp->err), "oom");
+        buf_free(&raw);
+        return false;
+    }
+    buf_free(&raw);
+    return true;
+}
+
+static bool post_https_curl(const char *url, const char *api_key,
+                            const char *body, size_t body_len,
+                            int timeout_sec, HttpResp *resp) {
+    Buf cfg;
+    buf_init(&cfg);
+    bool cok = buf_append_str(&cfg, "header = \"Content-Type: application/json\"\n");
+    if (cok && api_key && api_key[0]) {
+        cok = buf_append_str(&cfg, "header = \"Authorization: Bearer ") &&
+              buf_append_curl_escaped(&cfg, api_key) &&
+              buf_append_str(&cfg, "\"\n");
+    }
+    if (!cok || cfg.len > 32768u) {
+        buf_free(&cfg);
+        snprintf(resp->err, sizeof(resp->err), "curl config too large or oom");
+        return false;
+    }
+
+    /* Pass curl config over an anonymous kernel pipe fd (/dev/fd/<N>) — never disk or argv. */
+    int cfg_pipe[2], in_pipe[2], out_pipe[2];
+    if (pipe(cfg_pipe) != 0) {
+        buf_free(&cfg);
+        snprintf(resp->err, sizeof(resp->err), "cfg pipe failed");
+        return false;
+    }
+    if (!write_all_fd(cfg_pipe[1], cfg.data, cfg.len)) {
+        close(cfg_pipe[0]); close(cfg_pipe[1]);
+        buf_free(&cfg);
+        snprintf(resp->err, sizeof(resp->err), "failed writing curl config pipe");
+        return false;
+    }
+    close(cfg_pipe[1]);
+    buf_free(&cfg);
+
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+        close(cfg_pipe[0]);
+        snprintf(resp->err, sizeof(resp->err), "pipe failed");
+        return false;
+    }
+
+    char to_buf[16];
+    snprintf(to_buf, sizeof(to_buf), "%d", timeout_sec);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(cfg_pipe[0]);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        snprintf(resp->err, sizeof(resp->err), "fork failed");
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        char cfg_fd_path[32];
+        snprintf(cfg_fd_path, sizeof(cfg_fd_path), "/dev/fd/%d", cfg_pipe[0]);
+        char *argv[] = {
+            "curl", "-sS", "--max-time", to_buf,
+            "-X", "POST", "-K", cfg_fd_path,
+            "--data-binary", "@-",
+            "-w", "\n__HARN_HTTP_STATUS:%{http_code}",
+            (char *)url, NULL
+        };
+        execvp("curl", argv);
+        _exit(127);
+    }
+
+    close(cfg_pipe[0]);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    /* Write body and read stdout without deadlocking; kill child on timeout. */
+    fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    size_t woff = 0;
+    bool wopen = true, ropen = true, timed_out = false;
+    uint64_t deadline = now_mono_ns() + (uint64_t)(timeout_sec + 5) * 1000000000ULL;
+    Buf raw;
+    buf_init(&raw);
+    char chunk[16384];
+
+    while (wopen || ropen) {
+        uint64_t now = now_mono_ns();
+        if (now >= deadline) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        int rem_ms = (int)((deadline - now) / 1000000ULL);
+        if (rem_ms > 500) rem_ms = 500;
+
+        struct pollfd pfds[2];
+        int nfds = 0;
+        if (wopen) {
+            pfds[nfds].fd = in_pipe[1];
+            pfds[nfds].events = POLLOUT;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (ropen) {
+            pfds[nfds].fd = out_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        if (pr == 0) continue;
+
+        int idx = 0;
+        if (wopen) {
+            if (pfds[idx].revents & (POLLOUT | POLLERR | POLLHUP)) {
+                if (woff < body_len) {
+                    ssize_t w = write(in_pipe[1], body + woff, body_len - woff);
+                    if (w > 0) woff += (size_t)w;
+                    else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(in_pipe[1]);
+                        wopen = false;
+                    }
+                }
+                if (wopen && woff >= body_len) {
+                    close(in_pipe[1]);
+                    wopen = false;
+                }
+            }
+            idx++;
+        }
+        if (ropen) {
+            if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t r = read(out_pipe[0], chunk, sizeof(chunk));
+                if (r > 0) {
+                    if (raw.len + (size_t)r <= HTTP_MAX_RESP_BYTES) {
+                        buf_append(&raw, chunk, (size_t)r);
+                    }
+                } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(out_pipe[0]);
+                    ropen = false;
+                }
+            }
+        }
+    }
+    if (wopen) close(in_pipe[1]);
+    if (ropen) close(out_pipe[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    if (timed_out) {
+        snprintf(resp->err, sizeof(resp->err), "curl timed out after %ds", timeout_sec);
+        buf_free(&raw);
+        return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        snprintf(resp->err, sizeof(resp->err), "curl exited %d",
+                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        buf_free(&raw);
+        return false;
+    }
+
+    const char *marker = "\n__HARN_HTTP_STATUS:";
+    const char *found = raw.data ? find_last_substr(raw.data, raw.len, marker) : NULL;
+    if (found) {
+        resp->status = atoi(found + strlen(marker));
+        buf_append(&resp->body, raw.data, (size_t)(found - raw.data));
+    } else {
+        buf_append(&resp->body, raw.data ? raw.data : "", raw.len);
+    }
+    buf_free(&raw);
+    return true;
+}
+
+bool http_post_json(const char *url, const char *api_key,
+                    const char *body, size_t body_len,
+                    int timeout_sec, HttpResp *resp) {
+    if (!url || !resp) return false;
+    if (timeout_sec <= 0) timeout_sec = 60;
+    if (timeout_sec > 3600) timeout_sec = 3600;
+    if (has_bad_header_chars(api_key)) {
+        snprintf(resp->err, sizeof(resp->err), "invalid control character or whitespace in api key");
+        return false;
+    }
+    ParsedUrl u;
+    if (!parse_url(url, &u)) {
+        snprintf(resp->err, sizeof(resp->err), "unsupported or invalid url: %.128s", url);
+        return false;
+    }
+    if (u.is_https) {
+        return post_https_curl(url, api_key, body, body_len, timeout_sec, resp);
+    }
+    return post_http_posix(&u, api_key, body, body_len, timeout_sec, resp);
+}
