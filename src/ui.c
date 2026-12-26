@@ -2,6 +2,7 @@
 #include "json.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,7 +166,133 @@ const UiCmd *ui_cmd_at(size_t idx) {
     return idx < ZAIQ_CMD_COUNT ? &ZAIQ_CMDS[idx] : NULL;
 }
 
-/* ---- Spinner thread (animated braille + live elapsed seconds) ---- */
+/* ---- Thread-safe mid-run steering queue (FIFO + live draft) ---- */
+
+void ui_steer_init(UiSteer *st) {
+    memset(st, 0, sizeof(*st));
+    pthread_mutex_init(&st->mu, NULL);
+}
+
+void ui_steer_destroy(UiSteer *st) {
+    pthread_mutex_destroy(&st->mu);
+}
+
+bool ui_steer_push(UiSteer *st, const char *msg) {
+    if (!st || !msg || !msg[0]) return false;
+    bool ok = false;
+    pthread_mutex_lock(&st->mu);
+    if (st->count < UI_STEER_CAP) {
+        size_t slot = (st->head + st->count) % UI_STEER_CAP;
+        copy_single_line_utf8(st->queue[slot], UI_STEER_MSG_MAX, msg, strlen(msg));
+        if (st->queue[slot][0] != '\0') {
+            st->count++;
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    return ok;
+}
+
+bool ui_steer_pop(UiSteer *st, char *dst, size_t dst_cap) {
+    if (!st || !dst || dst_cap == 0) return false;
+    bool ok = false;
+    pthread_mutex_lock(&st->mu);
+    if (st->count > 0) {
+        copy_single_line_utf8(dst, dst_cap, st->queue[st->head], strlen(st->queue[st->head]));
+        st->head = (st->head + 1u) % UI_STEER_CAP;
+        st->count--;
+        ok = true;
+    }
+    pthread_mutex_unlock(&st->mu);
+    return ok;
+}
+
+size_t ui_steer_count(UiSteer *st) {
+    if (!st) return 0;
+    pthread_mutex_lock(&st->mu);
+    size_t n = st->count;
+    pthread_mutex_unlock(&st->mu);
+    return n;
+}
+
+size_t ui_steer_take_draft(UiSteer *st, char *dst, size_t dst_cap) {
+    if (!st || !dst || dst_cap == 0) return 0;
+    pthread_mutex_lock(&st->mu);
+    size_t n = st->draft_len;
+    if (n >= dst_cap) n = dst_cap - 1u;
+    if (n > 0) memcpy(dst, st->draft, n);
+    dst[n] = '\0';
+    st->draft[0] = '\0';
+    st->draft_len = 0;
+    pthread_mutex_unlock(&st->mu);
+    return n;
+}
+
+static bool steer_poll_stdin(UiSteer *st) {
+    if (!st) return false;
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, 80);
+    if (pr < 0) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
+        nanosleep(&ts, NULL);
+        return errno == EINTR;
+    }
+    if (pr == 0) return true;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        if (!(pfd.revents & POLLIN)) return false;
+    }
+    if (!(pfd.revents & POLLIN)) return true;
+
+    unsigned char buf[64];
+    ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
+    if (got <= 0) {
+        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
+            nanosleep(&ts, NULL);
+            return true;
+        }
+        return false; /* EOF or hard read error: stop polling stdin. */
+    }
+
+    pthread_mutex_lock(&st->mu);
+    for (ssize_t i = 0; i < got; i++) {
+        unsigned char ch = buf[i];
+        if (ch == '\r' || ch == '\n') {
+            if (st->draft_len > 0 && st->count < UI_STEER_CAP) {
+                size_t slot = (st->head + st->count) % UI_STEER_CAP;
+                copy_single_line_utf8(st->queue[slot], UI_STEER_MSG_MAX, st->draft, st->draft_len);
+                if (st->queue[slot][0] != '\0') st->count++;
+                st->draft[0] = '\0';
+                st->draft_len = 0;
+            }
+        } else if (ch == 127 || ch == 8) { /* Backspace (UTF-8 aware) */
+            if (st->draft_len > 0) {
+                size_t pos = st->draft_len - 1u;
+                while (pos > 0 && ((unsigned char)st->draft[pos] & 0xC0u) == 0x80u) pos--;
+                st->draft_len = pos;
+                st->draft[pos] = '\0';
+            }
+        } else if (ch == 21) { /* Ctrl+U clears draft */
+            st->draft[0] = '\0';
+            st->draft_len = 0;
+        } else if (ch == 27) {
+            /* Skip ANSI escape sequences (arrows, etc.) so garbage never enters draft. */
+            if (i + 1 < got && buf[i + 1] == '[') {
+                i += 2;
+                while (i < got && !(buf[i] >= '@' && buf[i] <= '~')) i++;
+            }
+        } else if (ch >= 0x20u) {
+            if (st->draft_len + 1u < sizeof(st->draft)) {
+                st->draft[st->draft_len++] = (char)ch;
+                st->draft[st->draft_len] = '\0';
+            }
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    return true;
+}
+
+/* ---- Spinner thread (animated braille + shimmer + live steering input) ---- */
 
 static void render_shimmer_label(const char *label, size_t phase, bool color_on) {
     static const char *wave[] = {
@@ -200,23 +327,37 @@ static void *spinner_thread(void *arg) {
     UiSpinner *sp = (UiSpinner *)arg;
     bool c = sp->ui->color_err;
     size_t f = 0;
+    int prev_extra = 0;
+    bool stdin_alive = (sp->owns_raw && sp->steer != NULL);
     while (__atomic_load_n(&sp->running, __ATOMIC_ACQUIRE)) {
         uint64_t el_ms = (now_mono_ns() - sp->t0_ns) / 1000000ULL;
         char tbuf[24];
         ui_fmt_dur(el_ms, tbuf, sizeof(tbuf));
 
+        char draft_snap[512];
+        size_t dlen = 0, qcnt = 0;
+        if (sp->steer) {
+            pthread_mutex_lock(&sp->steer->mu);
+            qcnt = sp->steer->count;
+            dlen = sp->steer->draft_len;
+            if (dlen > 0) memcpy(draft_snap, sp->steer->draft, dlen);
+            draft_snap[dlen] = '\0';
+            pthread_mutex_unlock(&sp->steer->mu);
+        }
+
+        if (prev_extra > 0) fprintf(stderr, "\x1b[%dA", prev_extra);
+        fputs("\r\x1b[2K", stderr);
         if (sp->is_tool) {
             char ptrim[44];
             copy_single_line_utf8(ptrim, sizeof(ptrim), sp->label, strlen(sp->label));
-            fprintf(stderr, "\r\x1b[2K  %s▸%s %s%s%s %s%-12s%s %s%-34s%s %s%s%s",
+            fprintf(stderr, "  %s▸%s %s%s%s %s%-12s%s %s%-34s%s %s%s%s",
                     col(c, C_BLUE), col(c, C_RESET),
                     col(c, C_BLUE), frames[f], col(c, C_RESET),
                     col(c, C_ICE), sp->name, col(c, C_RESET),
                     col(c, C_MUTED), ptrim, col(c, C_RESET),
                     col(c, C_MUTED), tbuf, col(c, C_RESET));
         } else {
-            fprintf(stderr, "\r\x1b[2K  %s%s%s ",
-                    col(c, C_BLUE), frames[f], col(c, C_RESET));
+            fprintf(stderr, "  %s%s%s ", col(c, C_BLUE), frames[f], col(c, C_RESET));
             render_shimmer_label(sp->label, (size_t)(f / 2u), c);
             if (sp->step > 1) {
                 fprintf(stderr, " %s(%d/%d)  %s%s",
@@ -225,20 +366,47 @@ static void *spinner_thread(void *arg) {
                 fprintf(stderr, "  %s%s%s", col(c, C_MUTED), tbuf, col(c, C_RESET));
             }
         }
+        if (qcnt > 0) {
+            fprintf(stderr, "  %s· %zu queued%s", col(c, C_BLUE), qcnt, col(c, C_RESET));
+        }
+        if (dlen > 0) {
+            int max_show = sp->ui->width > 10 ? sp->ui->width - 8 : 48;
+            const char *show = draft_snap;
+            if ((int)dlen > max_show) show = draft_snap + (dlen - (size_t)max_show);
+            fprintf(stderr, "\n  %s↳%s %s%s%s%s_%s\x1b[J",
+                    col(c, C_BLUE), col(c, C_RESET),
+                    col(c, C_ICE), show, col(c, C_RESET),
+                    col(c, C_BLUE), col(c, C_RESET));
+            prev_extra = 1;
+        } else {
+            fputs("\x1b[J", stderr);
+            prev_extra = 0;
+        }
         fflush(stderr);
         f = (f + 1u) % (sizeof(frames) / sizeof(frames[0]));
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L }; /* 80 ms */
-        nanosleep(&ts, NULL);
+
+        if (stdin_alive && sp->steer) {
+            stdin_alive = steer_poll_stdin(sp->steer);
+            if (!stdin_alive) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
+                nanosleep(&ts, NULL);
+            }
+        } else {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L }; /* 80 ms */
+            nanosleep(&ts, NULL);
+        }
     }
+    if (prev_extra > 0) fprintf(stderr, "\x1b[%dA", prev_extra);
     return NULL;
 }
 
-void ui_spinner_start(UiSpinner *sp, const UiState *ui, bool is_tool,
+void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_tool,
                       const char *name, const char *label, int step, int max_steps) {
     memset(sp, 0, sizeof(*sp));
     if (!ui || !ui->tty_err) return;
     ui_install_safety_hooks();
     sp->ui = ui;
+    sp->steer = steer;
     sp->is_tool = is_tool;
     copy_single_line_utf8(sp->name, sizeof(sp->name), name ? name : "", name ? strlen(name) : 0u);
     copy_single_line_utf8(sp->label, sizeof(sp->label), label ? label : "thinking…",
@@ -246,8 +414,22 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, bool is_tool,
     sp->step = step;
     sp->max_steps = max_steps;
     sp->t0_ns = now_mono_ns();
-    __atomic_store_n(&sp->running, 1, __ATOMIC_RELEASE);
 
+    if (steer && ui->tty_in && !g_termios_saved && tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
+        g_termios_saved = true;
+        struct termios raw = g_orig_termios;
+        raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | IEXTEN);
+        raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+        raw.c_cc[VMIN]  = 1;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) == 0) {
+            sp->owns_raw = true;
+        } else {
+            g_termios_saved = false;
+        }
+    }
+
+    __atomic_store_n(&sp->running, 1, __ATOMIC_RELEASE);
     fputs("\x1b[?25l", stderr);
     fflush(stderr);
     g_cursor_hidden = true;
@@ -256,6 +438,11 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, bool is_tool,
     } else {
         fputs("\x1b[?25h", stderr);
         g_cursor_hidden = false;
+        if (sp->owns_raw && g_termios_saved) {
+            tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
+            g_termios_saved = false;
+            sp->owns_raw = false;
+        }
         __atomic_store_n(&sp->running, 0, __ATOMIC_RELEASE);
     }
 }
@@ -265,9 +452,24 @@ void ui_spinner_stop(UiSpinner *sp) {
     __atomic_store_n(&sp->running, 0, __ATOMIC_RELEASE);
     pthread_join(sp->thr, NULL);
     sp->active = false;
-    fputs("\r\x1b[2K\x1b[?25h", stderr);
+    if (sp->owns_raw && g_termios_saved) {
+        tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
+        g_termios_saved = false;
+        sp->owns_raw = false;
+    }
+    fputs("\r\x1b[2K\x1b[J\x1b[?25h", stderr);
     fflush(stderr);
     g_cursor_hidden = false;
+}
+
+void ui_queued_line(const UiState *ui, const char *msg) {
+    if (!msg || !msg[0]) return;
+    bool c = ui->color_err;
+    char line[160];
+    copy_single_line_utf8(line, sizeof(line), msg, strlen(msg));
+    fprintf(stderr, "\n  %s↳ queued%s  %s%s%s\n",
+            col(c, C_BLUE), col(c, C_RESET),
+            col(c, C_ICE), line, col(c, C_RESET));
 }
 
 /* ---- Interactive termios line editor with live '/' dropdown ---- */
@@ -326,6 +528,7 @@ static void set_buf_str(char *buf, size_t cap, const char *src, size_t *len, siz
 }
 
 int ui_readline(const UiState *ui, char *out, size_t out_cap,
+                const char *initial,
                 char hist[][512], size_t *hist_len,
                 volatile sig_atomic_t *cancel_flag) {
     if (!out || out_cap == 0) return -1;
@@ -359,14 +562,17 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
 
     out[0] = '\0';
     size_t len = 0, cursor = 0;
+    if (initial && initial[0]) {
+        set_buf_str(out, out_cap, initial, &len, &cursor);
+    }
     size_t h_idx = hist_len ? *hist_len : 0;
     bool menu_dismissed = false;
     size_t sel = 0;
     size_t matches[ZAIQ_CMD_COUNT] = {0};
-    size_t nmatch = 0;
+    size_t nmatch = ui_filter_cmds(out, matches, ZAIQ_CMD_COUNT);
     int rc = 0;
 
-    draw_input_and_menu(ui, out, cursor, false, matches, 0, 0);
+    draw_input_and_menu(ui, out, cursor, nmatch > 0, matches, nmatch, sel);
 
     for (;;) {
         unsigned char ch = 0;
@@ -651,8 +857,8 @@ void ui_banner(const UiState *ui, const char *model, const char *store_dir,
     ui_fmt_tok(max_wm, wbuf, sizeof(wbuf));
 
     char l1_vis[128], l1_sty[256];
-    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.5   yolo · no prompts");
-    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.5%s   %syolo · no prompts%s",
+    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.6   yolo · live steer");
+    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.6%s   %syolo · live steer%s",
              col(c, C_BOLD), col(c, C_ICE), col(c, C_RESET),
              col(c, C_BLUE), col(c, C_RESET),
              col(c, C_MUTED), col(c, C_RESET));
@@ -698,7 +904,7 @@ void ui_banner(const UiState *ui, const char *model, const char *store_dir,
     }
     print_rule(ui, "╰", "─", "╯");
 
-    fprintf(stderr, "  %stype %s/%s%s for commands · ↑/↓ history · Ctrl+C cancel%s\n",
+    fprintf(stderr, "  %stype %s/%s%s for commands · type mid-run to steer · Ctrl+C cancel%s\n",
             col(c, C_MUTED), col(c, C_BLUE), col(c, C_RESET),
             col(c, C_MUTED), col(c, C_RESET));
     if (has_prior_session) {

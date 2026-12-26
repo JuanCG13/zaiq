@@ -127,6 +127,13 @@ static bool run_shell_capture(const char *cmd, int timeout_sec,
     }
     if (pid == 0) {
         setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            if (devnull != STDIN_FILENO) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
         dup2(pfd[1], STDOUT_FILENO);
         dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]);

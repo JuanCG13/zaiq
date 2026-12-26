@@ -25,12 +25,26 @@ typedef struct {
     char cwd[512];
 } UiState;
 
+#define UI_STEER_CAP     16u
+#define UI_STEER_MSG_MAX 1024u
+
+typedef struct {
+    pthread_mutex_t mu;
+    char   queue[UI_STEER_CAP][UI_STEER_MSG_MAX];
+    size_t head;
+    size_t count;
+    char   draft[512];
+    size_t draft_len;
+} UiSteer;
+
 typedef struct {
     const UiState *ui;
+    UiSteer       *steer;
     volatile int   running;
     pthread_t      thr;
     bool           active;
     bool           is_tool;
+    bool           owns_raw;
     char           name[32];
     char           label[96];
     int            step;
@@ -48,15 +62,24 @@ void ui_fmt_dur(uint64_t ms, char *dst, size_t dst_cap);
 size_t ui_filter_cmds(const char *prefix, size_t *out_idx, size_t max_out);
 const UiCmd *ui_cmd_at(size_t idx);
 
+void ui_steer_init(UiSteer *st);
+void ui_steer_destroy(UiSteer *st);
+bool ui_steer_push(UiSteer *st, const char *msg);
+bool ui_steer_pop(UiSteer *st, char *dst, size_t dst_cap);
+size_t ui_steer_count(UiSteer *st);
+size_t ui_steer_take_draft(UiSteer *st, char *dst, size_t dst_cap);
+
 /* Interactive line editor with history and live '/' dropdown (falls back to getline when non-TTY). */
 int ui_readline(const UiState *ui, char *out, size_t out_cap,
+                const char *initial,
                 char hist[][512], size_t *hist_len,
                 volatile sig_atomic_t *cancel_flag);
 
-/* Lightweight background spinner with pastel shimmer (no-op when stderr is not a TTY). */
-void ui_spinner_start(UiSpinner *sp, const UiState *ui, bool is_tool,
+/* Lightweight background spinner with pastel shimmer + optional live stdin steering (no-op when non-TTY). */
+void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_tool,
                       const char *name, const char *label, int step, int max_steps);
 void ui_spinner_stop(UiSpinner *sp);
+void ui_queued_line(const UiState *ui, const char *msg);
 
 /* Extract a concise cwd-relative preview (path/command/key/query/id) from tool args JSON. */
 void ui_tool_arg_preview(const UiState *ui, const char *tool_name,

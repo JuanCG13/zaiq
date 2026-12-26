@@ -833,8 +833,26 @@ static void test_ui_helpers(void) {
     /* Spinner start/stop must be safe no-op when non-TTY */
     UiSpinner sp;
     ui.tty_err = false;
-    ui_spinner_start(&sp, &ui, false, NULL, "thinking…", 1, 40);
+    ui_spinner_start(&sp, &ui, NULL, false, NULL, "thinking…", 1, 40);
     ui_spinner_stop(&sp);
+
+    /* UiSteer FIFO, capacity bound, and draft take */
+    UiSteer st;
+    ui_steer_init(&st);
+    CHECK(ui_steer_count(&st) == 0, "steer starts empty");
+    CHECK(ui_steer_push(&st, "first") && ui_steer_push(&st, "second"), "steer push");
+    CHECK(ui_steer_count(&st) == 2, "steer count == 2");
+    char qbuf[128];
+    CHECK(ui_steer_pop(&st, qbuf, sizeof(qbuf)) && strcmp(qbuf, "first") == 0, "steer FIFO 1");
+    CHECK(ui_steer_pop(&st, qbuf, sizeof(qbuf)) && strcmp(qbuf, "second") == 0, "steer FIFO 2");
+    CHECK(!ui_steer_pop(&st, qbuf, sizeof(qbuf)), "steer empty pop false");
+    for (size_t k = 0; k < UI_STEER_CAP; k++) CHECK(ui_steer_push(&st, "m"), "fill steer cap");
+    CHECK(!ui_steer_push(&st, "overflow"), "steer rejects overflow cleanly");
+    strcpy(st.draft, "half typed");
+    st.draft_len = strlen("half typed");
+    CHECK(ui_steer_take_draft(&st, qbuf, sizeof(qbuf)) == 10 &&
+          strcmp(qbuf, "half typed") == 0 && st.draft_len == 0, "steer take_draft clears");
+    ui_steer_destroy(&st);
     g_pass++;
 }
 

@@ -64,6 +64,7 @@ typedef struct {
     Store        store;
     Session      sess;
     UiState      ui;
+    UiSteer      steer;
     CompactCfg   cfg;
     TokenCalib   calib;
     TurnList     turns;
@@ -111,7 +112,7 @@ static void opts_init(CliOpts *o) {
 
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.5)\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.6)\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
@@ -161,6 +162,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     calib_init(&rt->calib);
     turns_init(&rt->turns);
     ui_init(&rt->ui);
+    ui_steer_init(&rt->steer);
     rt->thinking = opts->thinking;
     copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
     if (opts->odd_path && opts->odd_path[0]) {
@@ -205,6 +207,7 @@ static void rt_close(RuntimeState *rt) {
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     turns_free(&rt->turns);
+    ui_steer_destroy(&rt->steer);
     session_close(&rt->sess);
     store_close(&rt->store);
 }
@@ -217,6 +220,32 @@ static void rt_push_turn(RuntimeState *rt, TurnRole role, const char *content,
                    tool_call_id, tool_name, tool_calls_json)) {
         session_append_turn(&rt->sess, &rt->turns.items[rt->turns.len - 1u]);
     }
+}
+
+static size_t drain_steer(RuntimeState *rt) {
+    char msg[UI_STEER_MSG_MAX];
+    size_t n = 0;
+    while (ui_steer_pop(&rt->steer, msg, sizeof(msg))) {
+        char ssum[180], sshort[120];
+        copy_single_line_utf8(sshort, sizeof(sshort), msg, strlen(msg));
+        snprintf(ssum, sizeof(ssum), "[T%u] user (steer): %s", rt->turns.next_id, sshort);
+        rt_push_turn(rt, TURN_USER, msg, ssum, false, 0, NULL, NULL, NULL);
+        ui_queued_line(&rt->ui, msg);
+        n++;
+    }
+    return n;
+}
+
+static size_t drain_steer_to_feedback(RuntimeState *rt, Buf *feedback) {
+    char msg[UI_STEER_MSG_MAX];
+    size_t n = 0;
+    while (ui_steer_pop(&rt->steer, msg, sizeof(msg))) {
+        if (feedback->len > 0) buf_append_ch(feedback, '\n');
+        buf_append_f(feedback, "[USER STEER] %s", msg);
+        ui_queued_line(&rt->ui, msg);
+        n++;
+    }
+    return n;
 }
 
 static void rt_roll(RuntimeState *rt, uint32_t iter_num, const char *summary) {
@@ -357,8 +386,9 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
 
         HttpResp resp;
         http_resp_init(&resp);
+        UiSteer *live_steer = (rt->ui.tty_in && rt->ui.tty_err) ? &rt->steer : NULL;
         UiSpinner llm_sp;
-        ui_spinner_start(&llm_sp, &rt->ui, false, NULL, "thinking…", step + 1, opts->max_steps);
+        ui_spinner_start(&llm_sp, &rt->ui, live_steer, false, NULL, "thinking…", step + 1, opts->max_steps);
         uint64_t t0 = now_mono_ns();
         bool hok = http_post_json_retry(opts->url, api_key, req_body.data, req_body.len,
                                         opts->timeout_sec, opts->max_retries, &g_cancel, &resp);
@@ -493,6 +523,22 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
                            bad_finish || truncated || blank);
             arena_free(&a);
             http_resp_free(&resp);
+            if (!goal_mode) {
+                size_t st_n = drain_steer(rt);
+                if (st_n > 0 && !bad_finish) {
+                    if (step + 1 < opts->max_steps) {
+                        turn_t0 = now_mono_ns();
+                        turn_in_tok = 0;
+                        turn_out_tok = 0;
+                        turn_tool_count = 0;
+                        continue;
+                    }
+                    ui_step_limit_card(&rt->ui, opts->max_steps,
+                                       (now_mono_ns() - turn_t0) / 1000000ULL,
+                                       turn_in_tok, turn_out_tok, turn_tool_count,
+                                       store_blob_count(&rt->store), last_tool);
+                }
+            }
             break;
         }
 
@@ -534,7 +580,7 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
             bool is_err = false;
             GoalSignal step_sig = GOAL_SIG_NONE;
             UiSpinner tool_sp;
-            ui_spinner_start(&tool_sp, &rt->ui, true, tname, preview, 0, 0);
+            ui_spinner_start(&tool_sp, &rt->ui, live_steer, true, tname, preview, 0, 0);
             uint64_t tt0 = now_mono_ns();
             tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                              &step_sig, &sbuf, &g_cancel);
@@ -574,6 +620,13 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
 
         arena_free(&a);
         http_resp_free(&resp);
+
+        /* Defer goal_done if the user queued a steer redirect; on final step let run_goal_loop carry it across roll. */
+        size_t waiting_steer = ui_steer_count(&rt->steer);
+        if (goal_mode && waiting_steer > 0 && gsig == GOAL_SIG_DONE) gsig = GOAL_SIG_NONE;
+        if (step + 1 < opts->max_steps && (!goal_mode || gsig == GOAL_SIG_NONE)) {
+            (void)drain_steer(rt);
+        }
 
         if (gsig == GOAL_SIG_DONE)    { outcome = PROMPT_GOAL_DONE; break; }
         if (gsig == GOAL_SIG_BLOCKED) { outcome = PROMPT_GOAL_BLOCKED; break; }
@@ -782,6 +835,8 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
         }
         snprintf(rsum, sizeof(rsum), "[ITER %u] %s", rt->goal_iters, snippet);
         rt_roll(rt, rt->goal_iters, rsum);
+        /* Carry any queued steer messages into the next iteration's feedback AFTER rolling. */
+        (void)drain_steer_to_feedback(rt, &feedback);
         buf_free(&sig_text);
         buf_free(&last_msg);
     }
@@ -875,10 +930,12 @@ static int cmd_chat(int argc, char **argv) {
         size_t hist_len = 0;
         for (;;) {
             g_cancel = 0;
+            char draft[512];
+            ui_steer_take_draft(&rt.steer, draft, sizeof(draft));
             ui_prompt_status(&rt.ui, rt.last_stats.total_tokens, rt.cfg.max_ctx_tokens,
                              rt.last_stats.workmem_tokens, rt.cfg.max_workmem_tokens,
                              store_mem_count(&rt.store), rt.total_in_tok + rt.total_out_tok);
-            int n = ui_readline(&rt.ui, line, sizeof(line), hist, &hist_len, &g_cancel);
+            int n = ui_readline(&rt.ui, line, sizeof(line), draft, hist, &hist_len, &g_cancel);
             if (n == -2) {
                 fputc('\n', stderr);
                 continue;
@@ -991,6 +1048,7 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strncmp(line, "/goal ", 6) == 0) {
                 (void)run_goal_loop(&rt, &opts, line + 6);
+                (void)drain_steer(&rt);
                 continue;
             }
             if (rt.objective[0] == '\0') {
