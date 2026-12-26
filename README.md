@@ -79,7 +79,8 @@ zaiq goal "Implement and verify feature X" \
 - Opens clean at top-of-screen on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and selection keep working smoothly.
 - Live `/` command autocomplete dropdown while typing (pure `termios`, `Up`/`Down` to select or browse history, `Tab` to complete, `Esc` to dismiss).
 - Animated braille spinners with a pastel-blue shimmer wave and live elapsed timers during LLM `thinking…` requests and tool executions (disabled automatically when stderr is non-TTY).
-- Real-time mid-run steering: type while the agent is thinking or running tools and press `Enter` to queue a message (`· N queued`), injected immediately on the next step (`↳ queued  …`); half-typed drafts carry seamlessly across LLM/tool transitions and into the next prompt.
+- Real-time mid-run steering: always shows `↳ type to steer…` beneath the active spinner; type while the agent is thinking or running tools and press `Enter` to queue a message (`· N queued`), injected immediately on the next step (`↳ queued  …`); half-typed drafts carry seamlessly across LLM/tool transitions and into the next prompt.
+- Default `--max-steps` is `0` (unlimited — runs until finished, `Ctrl+C`, or `--max-tokens`); pass `--max-steps N` when you want an explicit cap.
 - Displays mid-task model commentary (`message.content` when `tool_calls` are present), compact `│ thinking` blocks (`message.reasoning` / `reasoning_content`, toggled with `--thinking` / `/thinking` without inflating <=5K working memory), `cwd`-relative tool previews, and subtle `└` detail lines on errors, writes, and `mem_put`.
 - Inspects `choices[0].finish_reason` and embedded errors so empty/`length`/`error` responses never display a silent `✓` and instead suggest `/continue`.
 

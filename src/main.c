@@ -104,7 +104,7 @@ static void opts_init(CliOpts *o) {
     o->reserve_out = HARN_DEFAULT_RESERVE_OUT;
     o->blob_thresh = HARN_DEFAULT_BLOB_THRESHOLD;
     o->max_tokens  = 0;
-    o->max_steps   = 40;
+    o->max_steps   = 0; /* 0 = unlimited (bounded by ctx<=128K, wm<=5K, Ctrl+C, or --max-steps) */
     o->max_iters   = 25;
     o->max_retries = 4;
     o->timeout_sec = 120;
@@ -138,10 +138,10 @@ static void print_usage(void) {
         "  --thinking              Request and expand model reasoning blocks\n"
         "  --max-ctx <tokens>      Context cap (hard-clamped <= 131072)\n"
         "  --max-workmem <tokens>  Working memory cap (hard-clamped <= 5000)\n"
-        "  --reserve-out <tokens>  Output token reserve (default: 8192)\n"
+        "  --reserve-out <tokens>  Output token reserve (default: 32768)\n"
         "  --blob-thresh <bytes>   Externalize tool outputs > bytes (default: 2048)\n"
         "  --max-tokens <N>        Cumulative in+out token budget (0 = unlimited)\n"
-        "  --max-steps <N>         Max tool-call steps per prompt/iter (default: 40)\n"
+        "  --max-steps <N>         Max tool-call steps per prompt/iter (default: 0 = unlimited)\n"
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
@@ -328,6 +328,7 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
 
     uint64_t last_tc_hash = 0;
     int tc_repeat = 0;
+    int length_retries = 0;
     uint64_t turn_t0 = now_mono_ns();
     uint64_t turn_in_tok = 0, turn_out_tok = 0;
     int turn_tool_count = 0;
@@ -335,7 +336,7 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
     last_tool[0] = '\0';
     PromptOutcome outcome = PROMPT_OK;
 
-    for (int step = 0; step < opts->max_steps; step++) {
+    for (int step = 0; opts->max_steps <= 0 || step < opts->max_steps; step++) {
         if (g_cancel) { outcome = PROMPT_CANCELLED; break; }
         if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
             outcome = PROMPT_BUDGET;
@@ -361,15 +362,27 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         rt->last_stats = st;
 
         if (opts->verbose) {
-            fprintf(stderr,
-                    "[zaiq] step=%d/%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu tools=%zu turns=%zu res=%zu) "
-                    "kept=%zu dropped=%zu mem=%u blobs=%u tok=%llu bpt=%.2f\n",
-                    step + 1, opts->max_steps, st.total_tokens, st.max_ctx_tokens,
-                    st.sys_tokens, st.workmem_tokens, st.catalog_tokens, tools_tok,
-                    st.turns_tokens, st.reserve_tokens,
-                    st.kept_turns, st.dropped_turns, st.mem_count, st.blob_count,
-                    (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
-                    rt->calib.bytes_per_tok);
+            if (opts->max_steps > 0) {
+                fprintf(stderr,
+                        "[zaiq] step=%d/%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu tools=%zu turns=%zu res=%zu) "
+                        "kept=%zu dropped=%zu mem=%u blobs=%u tok=%llu bpt=%.2f\n",
+                        step + 1, opts->max_steps, st.total_tokens, st.max_ctx_tokens,
+                        st.sys_tokens, st.workmem_tokens, st.catalog_tokens, tools_tok,
+                        st.turns_tokens, st.reserve_tokens,
+                        st.kept_turns, st.dropped_turns, st.mem_count, st.blob_count,
+                        (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
+                        rt->calib.bytes_per_tok);
+            } else {
+                fprintf(stderr,
+                        "[zaiq] step=%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu tools=%zu turns=%zu res=%zu) "
+                        "kept=%zu dropped=%zu mem=%u blobs=%u tok=%llu bpt=%.2f\n",
+                        step + 1, st.total_tokens, st.max_ctx_tokens,
+                        st.sys_tokens, st.workmem_tokens, st.catalog_tokens, tools_tok,
+                        st.turns_tokens, st.reserve_tokens,
+                        st.kept_turns, st.dropped_turns, st.mem_count, st.blob_count,
+                        (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
+                        rt->calib.bytes_per_tok);
+            }
         }
 
         buf_append_str(&req_body, "{\"model\":");
@@ -507,6 +520,23 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
                          err_msg ? err_msg : "");
                 ui_err(&rt->ui, emsg);
                 outcome = PROMPT_ERR;
+            } else if (truncated && blank && length_retries < 2 &&
+                       (opts->max_steps <= 0 || step + 1 < opts->max_steps)) {
+                if (drain_steer(rt) == 0) {
+                    length_retries++;
+                    char wmsg[220];
+                    snprintf(wmsg, sizeof(wmsg),
+                             "thinking hit max_tokens (%zu) — nudging concise next step (%d/2)",
+                             rt->cfg.reserve_out_tokens, length_retries);
+                    ui_warn(&rt->ui, wmsg);
+                    const char *nudge = "[ZAIQ] Previous turn hit max_tokens during reasoning before emitting a reply or tool call. Keep thinking brief and emit the next tool call or answer directly.";
+                    rt_push_turn(rt, TURN_USER, nudge, "[ZAIQ] length auto-nudge", false, 0, NULL, NULL, NULL);
+                } else {
+                    length_retries = 0;
+                }
+                arena_free(&a);
+                http_resp_free(&resp);
+                continue;
             } else if (truncated) {
                 char wmsg[220];
                 snprintf(wmsg, sizeof(wmsg),
@@ -526,7 +556,7 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
             if (!goal_mode) {
                 size_t st_n = drain_steer(rt);
                 if (st_n > 0 && !bad_finish) {
-                    if (step + 1 < opts->max_steps) {
+                    if (opts->max_steps <= 0 || step + 1 < opts->max_steps) {
                         turn_t0 = now_mono_ns();
                         turn_in_tok = 0;
                         turn_out_tok = 0;
@@ -541,6 +571,9 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
             }
             break;
         }
+
+        /* Reset length retry counter once the model makes real tool progress. */
+        length_retries = 0;
 
         /* Show mid-task model commentary right above the tool calls it issued. */
         if (!text_is_blank(content)) {
@@ -624,7 +657,8 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         /* Defer goal_done if the user queued a steer redirect; on final step let run_goal_loop carry it across roll. */
         size_t waiting_steer = ui_steer_count(&rt->steer);
         if (goal_mode && waiting_steer > 0 && gsig == GOAL_SIG_DONE) gsig = GOAL_SIG_NONE;
-        if (step + 1 < opts->max_steps && (!goal_mode || gsig == GOAL_SIG_NONE)) {
+        if ((opts->max_steps <= 0 || step + 1 < opts->max_steps) &&
+            (!goal_mode || gsig == GOAL_SIG_NONE)) {
             (void)drain_steer(rt);
         }
 
@@ -645,7 +679,7 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         }
         if (stalled) { outcome = PROMPT_GOAL_BLOCKED; break; }
 
-        if (step + 1 == opts->max_steps) {
+        if (opts->max_steps > 0 && step + 1 == opts->max_steps) {
             ui_step_limit_card(&rt->ui, opts->max_steps,
                                (now_mono_ns() - turn_t0) / 1000000ULL,
                                turn_in_tok, turn_out_tok, turn_tool_count,

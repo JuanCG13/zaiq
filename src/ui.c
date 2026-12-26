@@ -2,6 +2,7 @@
 #include "json.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,30 +229,52 @@ size_t ui_steer_take_draft(UiSteer *st, char *dst, size_t dst_cap) {
     return n;
 }
 
-static bool steer_poll_stdin(UiSteer *st) {
-    if (!st) return false;
-    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
-    int pr = poll(&pfd, 1, 80);
-    if (pr < 0) {
+/* Wait up to 80 ms on stdin (optional) and self-pipe wakeup fd so stop returns in microseconds. */
+static bool wait_or_poll_stdin(UiSteer *st, bool poll_in, int wake_r, bool *stdin_alive_io) {
+    struct pollfd pfds[2];
+    int nfds = 0;
+    int in_idx = -1, wake_idx = -1;
+    if (poll_in && st) {
+        in_idx = nfds;
+        pfds[nfds].fd = STDIN_FILENO;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (wake_r >= 0) {
+        wake_idx = nfds;
+        pfds[nfds].fd = wake_r;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (nfds == 0) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
         nanosleep(&ts, NULL);
-        return errno == EINTR;
+        return false;
     }
-    if (pr == 0) return true;
-    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-        if (!(pfd.revents & POLLIN)) return false;
+
+    int pr = poll(pfds, (nfds_t)nfds, 80);
+    if (pr <= 0) return false;
+    if (wake_idx >= 0 && (pfds[wake_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+        return true; /* woken up by ui_spinner_stop */
     }
-    if (!(pfd.revents & POLLIN)) return true;
+    if (in_idx < 0) return false;
+
+    short rev = pfds[in_idx].revents;
+    if ((rev & (POLLHUP | POLLERR | POLLNVAL)) && !(rev & POLLIN)) {
+        *stdin_alive_io = false;
+        return false;
+    }
+    if (!(rev & POLLIN)) return false;
 
     unsigned char buf[64];
     ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
     if (got <= 0) {
-        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
-            nanosleep(&ts, NULL);
-            return true;
+        if (!(got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))) {
+            *stdin_alive_io = false;
         }
-        return false; /* EOF or hard read error: stop polling stdin. */
+        return false;
     }
 
     pthread_mutex_lock(&st->mu);
@@ -289,7 +312,7 @@ static bool steer_poll_stdin(UiSteer *st) {
         }
     }
     pthread_mutex_unlock(&st->mu);
-    return true;
+    return false;
 }
 
 /* ---- Spinner thread (animated braille + shimmer + live steering input) ---- */
@@ -360,8 +383,13 @@ static void *spinner_thread(void *arg) {
             fprintf(stderr, "  %s%s%s ", col(c, C_BLUE), frames[f], col(c, C_RESET));
             render_shimmer_label(sp->label, (size_t)(f / 2u), c);
             if (sp->step > 1) {
-                fprintf(stderr, " %s(%d/%d)  %s%s",
-                        col(c, C_MUTED), sp->step, sp->max_steps, tbuf, col(c, C_RESET));
+                if (sp->max_steps > 0) {
+                    fprintf(stderr, " %s(%d/%d)  %s%s",
+                            col(c, C_MUTED), sp->step, sp->max_steps, tbuf, col(c, C_RESET));
+                } else {
+                    fprintf(stderr, " %s(step %d)  %s%s",
+                            col(c, C_MUTED), sp->step, tbuf, col(c, C_RESET));
+                }
             } else {
                 fprintf(stderr, "  %s%s%s", col(c, C_MUTED), tbuf, col(c, C_RESET));
             }
@@ -372,11 +400,19 @@ static void *spinner_thread(void *arg) {
         if (dlen > 0) {
             int max_show = sp->ui->width > 10 ? sp->ui->width - 8 : 48;
             const char *show = draft_snap;
-            if ((int)dlen > max_show) show = draft_snap + (dlen - (size_t)max_show);
+            if ((int)dlen > max_show) {
+                show = draft_snap + (dlen - (size_t)max_show);
+                while (show < draft_snap + dlen && ((unsigned char)*show & 0xC0u) == 0x80u) show++;
+            }
             fprintf(stderr, "\n  %s↳%s %s%s%s%s_%s\x1b[J",
                     col(c, C_BLUE), col(c, C_RESET),
                     col(c, C_ICE), show, col(c, C_RESET),
                     col(c, C_BLUE), col(c, C_RESET));
+            prev_extra = 1;
+        } else if (sp->owns_raw && sp->steer) {
+            fprintf(stderr, "\n  %s↳%s %stype to steer…%s\x1b[J",
+                    col(c, C_SOFT), col(c, C_RESET),
+                    col(c, C_MUTED), col(c, C_RESET));
             prev_extra = 1;
         } else {
             fputs("\x1b[J", stderr);
@@ -385,15 +421,8 @@ static void *spinner_thread(void *arg) {
         fflush(stderr);
         f = (f + 1u) % (sizeof(frames) / sizeof(frames[0]));
 
-        if (stdin_alive && sp->steer) {
-            stdin_alive = steer_poll_stdin(sp->steer);
-            if (!stdin_alive) {
-                struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
-                nanosleep(&ts, NULL);
-            }
-        } else {
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L }; /* 80 ms */
-            nanosleep(&ts, NULL);
+        if (wait_or_poll_stdin(sp->steer, stdin_alive, sp->wake_fd[0], &stdin_alive)) {
+            break;
         }
     }
     if (prev_extra > 0) fprintf(stderr, "\x1b[%dA", prev_extra);
@@ -403,6 +432,8 @@ static void *spinner_thread(void *arg) {
 void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_tool,
                       const char *name, const char *label, int step, int max_steps) {
     memset(sp, 0, sizeof(*sp));
+    sp->wake_fd[0] = -1;
+    sp->wake_fd[1] = -1;
     if (!ui || !ui->tty_err) return;
     ui_install_safety_hooks();
     sp->ui = ui;
@@ -414,6 +445,11 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
     sp->step = step;
     sp->max_steps = max_steps;
     sp->t0_ns = now_mono_ns();
+
+    if (pipe2(sp->wake_fd, O_NONBLOCK | O_CLOEXEC) != 0) {
+        sp->wake_fd[0] = -1;
+        sp->wake_fd[1] = -1;
+    }
 
     if (steer && ui->tty_in && !g_termios_saved && tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
         g_termios_saved = true;
@@ -438,6 +474,8 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
     } else {
         fputs("\x1b[?25h", stderr);
         g_cursor_hidden = false;
+        if (sp->wake_fd[0] >= 0) { close(sp->wake_fd[0]); sp->wake_fd[0] = -1; }
+        if (sp->wake_fd[1] >= 0) { close(sp->wake_fd[1]); sp->wake_fd[1] = -1; }
         if (sp->owns_raw && g_termios_saved) {
             tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
             g_termios_saved = false;
@@ -450,8 +488,15 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
 void ui_spinner_stop(UiSpinner *sp) {
     if (!sp || !sp->active) return;
     __atomic_store_n(&sp->running, 0, __ATOMIC_RELEASE);
+    if (sp->wake_fd[1] >= 0) {
+        char b = 'x';
+        ssize_t w = write(sp->wake_fd[1], &b, 1u);
+        (void)w;
+    }
     pthread_join(sp->thr, NULL);
     sp->active = false;
+    if (sp->wake_fd[0] >= 0) { close(sp->wake_fd[0]); sp->wake_fd[0] = -1; }
+    if (sp->wake_fd[1] >= 0) { close(sp->wake_fd[1]); sp->wake_fd[1] = -1; }
     if (sp->owns_raw && g_termios_saved) {
         tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
         g_termios_saved = false;
@@ -874,11 +919,14 @@ void ui_banner(const UiState *ui, const char *model, const char *store_dir,
     char strim[20];
     copy_single_line_utf8(strim, sizeof(strim), store_dir ? store_dir : ".zaiq",
                           store_dir ? strlen(store_dir) : 5u);
+    char sbuf[16];
+    if (max_steps > 0) snprintf(sbuf, sizeof(sbuf), "%d", max_steps);
+    else strcpy(sbuf, "∞");
     char l3_vis[128], l3_sty[256];
-    snprintf(l3_vis, sizeof(l3_vis), "  store   %s  ·  ctx ≤ %s  ·  wm ≤ %s  ·  steps %d",
-             strim, cbuf, wbuf, max_steps);
+    snprintf(l3_vis, sizeof(l3_vis), "  store   %s  ·  ctx ≤ %s  ·  wm ≤ %s  ·  steps %s",
+             strim, cbuf, wbuf, sbuf);
     snprintf(l3_sty, sizeof(l3_sty),
-             "  %sstore%s   %s%s%s  %s·%s  ctx ≤ %s%s%s  %s·%s  wm ≤ %s%s%s  %s·%s  steps %s%d%s",
+             "  %sstore%s   %s%s%s  %s·%s  ctx ≤ %s%s%s  %s·%s  wm ≤ %s%s%s  %s·%s  steps %s%s%s",
              col(c, C_BLUE), col(c, C_RESET),
              col(c, C_MUTED), strim, col(c, C_RESET),
              col(c, C_SOFT), col(c, C_RESET),
@@ -886,7 +934,7 @@ void ui_banner(const UiState *ui, const char *model, const char *store_dir,
              col(c, C_SOFT), col(c, C_RESET),
              col(c, C_ICE), wbuf, col(c, C_RESET),
              col(c, C_SOFT), col(c, C_RESET),
-             col(c, C_ICE), max_steps, col(c, C_RESET));
+             col(c, C_ICE), sbuf, col(c, C_RESET));
 
     print_rule(ui, "╭", "─", "╮");
     print_box_line(ui, l1_vis, l1_sty);

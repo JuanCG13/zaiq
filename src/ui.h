@@ -45,6 +45,7 @@ typedef struct {
     bool           active;
     bool           is_tool;
     bool           owns_raw;
+    int            wake_fd[2];
     char           name[32];
     char           label[96];
     int            step;
