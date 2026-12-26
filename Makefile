@@ -2,6 +2,9 @@ CC      ?= gcc
 CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshadow -Wpedantic
 DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
 
+PREFIX  ?= $(HOME)/.local
+BINDIR  := $(DESTDIR)$(PREFIX)/bin
+
 BUILD   := build
 LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c
 CLI_SRC := src/main.c
@@ -9,7 +12,7 @@ TST_SRC := tests/test_harn.c
 
 LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h
 
-.PHONY: all test asan bench clean
+.PHONY: all install uninstall test asan bench clean
 
 all: $(BUILD)/zaiq
 
@@ -33,6 +36,12 @@ asan: $(BUILD)/test_harn_asan
 
 bench: $(BUILD)/zaiq
 	./$(BUILD)/zaiq bench --n 10000
+
+install: $(BUILD)/zaiq
+	install -Dm755 $(BUILD)/zaiq $(BINDIR)/zaiq
+
+uninstall:
+	rm -f $(BINDIR)/zaiq
 
 clean:
 	rm -rf $(BUILD)

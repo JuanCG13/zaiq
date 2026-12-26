@@ -8,6 +8,7 @@ working-memory compaction — compiling in under a second with zero external lib
 
 ```bash
 make -C harness          # builds harness/build/zaiq (-std=c11 -O3 -march=native)
+make -C harness install  # installs zaiq to ~/.local/bin/zaiq (override with PREFIX=...)
 make -C harness test     # unit + loopback HTTP end-to-end tool loop tests
 make -C harness asan     # AddressSanitizer + UBSan + LeakSanitizer run
 make -C harness bench    # measures mem_put, mem_get, mem_find, rebuild, compact
@@ -77,8 +78,9 @@ export ZAIQ_API_KEY="sk-or-v1-..."
   --resume
 ```
 
-## Transport & Tools
+## Transport, Tools & Autonomous Execution
 
+- **No-prompt (YOLO) execution by default**: `zaiq` executes `shell_exec`, `write_atomic`, `mem_put`, `odd_log`, and all other tools directly without interactive permission prompts. Use `--verify-cmd` and `--max-tokens` to guard unattended `zaiq goal` runs.
 - `http://`: direct POSIX TCP HTTP/1.1 client (supports `Content-Length`, `Transfer-Encoding: chunked`, `Retry-After`, EOF framing; zero forks).
 - `https://`: `curl` subprocess via `fork`/`execvp` with headers sent over an anonymous pipe fd (`/dev/fd/<fd>`) so API keys never touch disk or `argv`, reading status + `Retry-After` via `-w`.
 - Retries (`--max-retries`, default `4`) handle `429`, `500`, `502`, `503`, `504`, and transient transport/timeout errors with `Retry-After` or exponential backoff + jitter; `Ctrl+C` cancels cleanly and checkpoints `session.jsonl`.
