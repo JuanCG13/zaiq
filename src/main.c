@@ -272,8 +272,11 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
            (unsigned long long)rt->total_out_tok,
            (unsigned long long)tot);
     if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
-    printf(" iters=%u bpt=%.2f model=%s odd=%s\n",
+    const char *cwd_bn = strrchr(rt->ui.cwd, '/');
+    cwd_bn = (cwd_bn && cwd_bn[1]) ? cwd_bn + 1 : (rt->ui.cwd[0] ? rt->ui.cwd : ".");
+    printf(" iters=%u bpt=%.2f model=%s cwd=%s git=%s odd=%s\n",
            rt->goal_iters, rt->calib.bytes_per_tok, rt->model_buf,
+           cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
 }
 
@@ -330,8 +333,9 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
     int tc_repeat = 0;
     int length_retries = 0;
     uint64_t turn_t0 = now_mono_ns();
-    uint64_t turn_in_tok = 0, turn_out_tok = 0;
+    uint64_t turn_in_tok = 0, turn_out_tok = 0, last_llm_ms = 0;
     int turn_tool_count = 0;
+    bool warned_drop = false, warned_ctx85 = false;
     char last_tool[96];
     last_tool[0] = '\0';
     PromptOutcome outcome = PROMPT_OK;
@@ -360,6 +364,26 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         size_t tools_tok = calib_est_tokens(&rt->calib, tools_json.len);
         st.total_tokens += tools_tok;
         rt->last_stats = st;
+
+        if (!warned_drop && st.dropped_turns > 0) {
+            char wmsg[160];
+            snprintf(wmsg, sizeof(wmsg),
+                     "context pruning active: dropped %zu oldest turn(s) — older facts stay in mem/blobs",
+                     st.dropped_turns);
+            ui_warn(&rt->ui, wmsg);
+            warned_drop = true;
+        }
+        if (!warned_ctx85 && st.max_ctx_tokens > 0 &&
+            (st.total_tokens * 100u) / st.max_ctx_tokens >= 85u) {
+            char cu[16], cm[16], wmsg[160];
+            ui_fmt_tok(st.total_tokens, cu, sizeof(cu));
+            ui_fmt_tok(st.max_ctx_tokens, cm, sizeof(cm));
+            snprintf(wmsg, sizeof(wmsg),
+                     "context at %zu%% (%s/%s) — consider /compact or /pin key constraints",
+                     (st.total_tokens * 100u) / st.max_ctx_tokens, cu, cm);
+            ui_warn(&rt->ui, wmsg);
+            warned_ctx85 = true;
+        }
 
         if (opts->verbose) {
             if (opts->max_steps > 0) {
@@ -400,12 +424,29 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         HttpResp resp;
         http_resp_init(&resp);
         UiSteer *live_steer = (rt->ui.tty_in && rt->ui.tty_err) ? &rt->steer : NULL;
+        UiLiveStats live = {
+            .ctx_used      = st.total_tokens,
+            .max_ctx       = st.max_ctx_tokens,
+            .wm_used       = st.workmem_tokens,
+            .max_wm        = rt->cfg.max_workmem_tokens,
+            .dropped_turns = st.dropped_turns,
+            .step          = step + 1,
+            .max_steps     = opts->max_steps,
+            .tools         = turn_tool_count,
+            .mem_count     = store_mem_count(&rt->store),
+            .blob_count    = store_blob_count(&rt->store),
+            .tok_tot       = rt->total_in_tok + rt->total_out_tok,
+            .last_llm_ms   = last_llm_ms,
+            .has_stats     = true,
+        };
         UiSpinner llm_sp;
-        ui_spinner_start(&llm_sp, &rt->ui, live_steer, false, NULL, "thinking…", step + 1, opts->max_steps);
+        ui_spinner_start(&llm_sp, &rt->ui, live_steer, false, NULL, "thinking…",
+                         step + 1, opts->max_steps, &live);
         uint64_t t0 = now_mono_ns();
         bool hok = http_post_json_retry(opts->url, api_key, req_body.data, req_body.len,
                                         opts->timeout_sec, opts->max_retries, &g_cancel, &resp);
         uint64_t dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+        last_llm_ms = dt_ms;
         ui_spinner_stop(&llm_sp);
         buf_free(&req_body);
 
@@ -575,6 +616,9 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
         /* Reset length retry counter once the model makes real tool progress. */
         length_retries = 0;
 
+        ui_step_line(&rt->ui, step + 1, opts->max_steps, dt_ms, ptok, ctok, n_tc,
+                     st.total_tokens, st.max_ctx_tokens, st.dropped_turns);
+
         /* Show mid-task model commentary right above the tool calls it issued. */
         if (!text_is_blank(content)) {
             ui_commentary(&rt->ui, content);
@@ -612,8 +656,13 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
             uint64_t bid = 0;
             bool is_err = false;
             GoalSignal step_sig = GOAL_SIG_NONE;
+            live.tools      = turn_tool_count;
+            live.mem_count  = store_mem_count(&rt->store);
+            live.blob_count = store_blob_count(&rt->store);
+            live.tok_tot    = rt->total_in_tok + rt->total_out_tok;
+            live.last_llm_ms = last_llm_ms;
             UiSpinner tool_sp;
-            ui_spinner_start(&tool_sp, &rt->ui, live_steer, true, tname, preview, 0, 0);
+            ui_spinner_start(&tool_sp, &rt->ui, live_steer, true, tname, preview, 0, 0, &live);
             uint64_t tt0 = now_mono_ns();
             tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                              &step_sig, &sbuf, &g_cancel);
@@ -673,8 +722,11 @@ static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
                 }
                 stalled = true;
             } else if (tc_repeat == 3) {
+                ui_warn(&rt->ui, "stall guard: repeated identical tool call 3x — nudging strategy change");
                 const char *nudge = "[ZAIQ GUARD] Repeated identical tool call 3x. Change strategy or call goal_blocked with the exact blocker.";
                 rt_push_turn(rt, TURN_USER, nudge, "[ZAIQ GUARD] stall nudge 3x", false, 0, NULL, NULL, NULL);
+            } else if (tc_repeat == 2) {
+                ui_warn(&rt->ui, "stall guard: repeated identical tool call 2/3");
             }
         }
         if (stalled) { outcome = PROMPT_GOAL_BLOCKED; break; }

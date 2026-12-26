@@ -833,8 +833,42 @@ static void test_ui_helpers(void) {
     /* Spinner start/stop must be safe no-op when non-TTY */
     UiSpinner sp;
     ui.tty_err = false;
-    ui_spinner_start(&sp, &ui, NULL, false, NULL, "thinking…", 1, 40);
+    UiLiveStats ls = { .ctx_used = 4096, .max_ctx = 131072, .wm_used = 1200, .max_wm = 5000,
+                       .step = 2, .max_steps = 0, .tools = 5, .mem_count = 3, .blob_count = 2,
+                       .tok_tot = 12345, .last_llm_ms = 420, .has_stats = true };
+    ui_spinner_start(&sp, &ui, NULL, false, NULL, "thinking…", 1, 40, &ls);
     ui_spinner_stop(&sp);
+
+    /* Zero-subprocess .git/HEAD detection (branch, detached SHA, worktree gitdir) */
+    char gtmp[] = "/tmp/zaiq_git_XXXXXX";
+    CHECK(mkdtemp(gtmp) != NULL, "mkdtemp git test");
+    char gdir[128], ghead[160], sub[160], wt[160], br[64];
+    snprintf(gdir, sizeof(gdir), "%s/.git", gtmp);
+    snprintf(ghead, sizeof(ghead), "%s/HEAD", gdir);
+    snprintf(sub, sizeof(sub), "%s/sub", gtmp);
+    CHECK(mkdir(gdir, 0755) == 0, "mkdir .git");
+    CHECK(mkdir(sub, 0755) == 0, "mkdir sub dir");
+    CHECK(atomic_write_file(ghead, "ref: refs/heads/feat/telemetry\n", 31), "write branch HEAD");
+    ui_detect_git_branch(sub, br, sizeof(br));
+    CHECK(strcmp(br, "feat/telemetry") == 0, "git branch from parent .git/HEAD");
+    CHECK(atomic_write_file(ghead, "0123456789abcdef0123456789abcdef01234567\n", 41), "write detached HEAD");
+    ui_detect_git_branch(gtmp, br, sizeof(br));
+    CHECK(strcmp(br, "0123456") == 0, "git detached short SHA");
+    snprintf(wt, sizeof(wt), "%s/wt", gtmp);
+    CHECK(mkdir(wt, 0755) == 0, "mkdir wt");
+    char wgit[192], gbuf[256];
+    snprintf(wgit, sizeof(wgit), "%s/.git", wt);
+    int gbl = snprintf(gbuf, sizeof(gbuf), "gitdir: %s\n", gdir);
+    CHECK(atomic_write_file(wgit, gbuf, (size_t)gbl), "write worktree .git");
+    CHECK(atomic_write_file(ghead, "ref: refs/heads/wt-branch\n", 26), "write wt HEAD");
+    ui_detect_git_branch(wt, br, sizeof(br));
+    CHECK(strcmp(br, "wt-branch") == 0, "git worktree gitdir resolution");
+    unlink(wgit);
+    unlink(ghead);
+    rmdir(wt);
+    rmdir(sub);
+    rmdir(gdir);
+    rmdir(gtmp);
 
     /* UiSteer FIFO, capacity bound, and draft take */
     UiSteer st;

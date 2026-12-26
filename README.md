@@ -78,7 +78,9 @@ zaiq goal "Implement and verify feature X" \
 - Clean pastel-blue ANSI 256 interface (`NO_COLOR` and `isatty` aware; raw unstyled output when piped).
 - Opens clean at top-of-screen on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and selection keep working smoothly.
 - Live `/` command autocomplete dropdown while typing (pure `termios`, `Up`/`Down` to select or browse history, `Tab` to complete, `Esc` to dismiss).
-- Animated braille spinners with a pastel-blue shimmer wave and live elapsed timers during LLM `thinking…` requests and tool executions (disabled automatically when stderr is non-TTY).
+- Animated braille spinners with a pastel-blue shimmer wave, live elapsed timers, and a live telemetry row (`ctx`, `%`, `wm`, `step`, `tools`, `mem`, `B#`, `tok`, `drop`, `llm` latency) during LLM `thinking…` requests and tool executions (disabled automatically when stderr is non-TTY).
+- Compact per-step summary line (`· step N · llm … · in/out · tools · ctx %`) plus one-shot warnings when `dropped_turns > 0`, `ctx >= 85%`, or `goal` stall guards trigger.
+- Startup banner and `/stats` include the short working directory and active git branch read directly from `.git/HEAD` (zero subprocesses).
 - Real-time mid-run steering: always shows `↳ type to steer…` beneath the active spinner; type while the agent is thinking or running tools and press `Enter` to queue a message (`· N queued`), injected immediately on the next step (`↳ queued  …`); half-typed drafts carry seamlessly across LLM/tool transitions and into the next prompt.
 - Default `--max-steps` is `0` (unlimited — runs until finished, `Ctrl+C`, or `--max-tokens`); pass `--max-steps N` when you want an explicit cap.
 - Displays mid-task model commentary (`message.content` when `tool_calls` are present), compact `│ thinking` blocks (`message.reasoning` / `reasoning_content`, toggled with `--thinking` / `/thinking` without inflating <=5K working memory), `cwd`-relative tool previews, and subtle `└` detail lines on errors, writes, and `mem_put`.

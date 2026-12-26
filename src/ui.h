@@ -23,7 +23,24 @@ typedef struct {
     bool tty_err;
     int  width;
     char cwd[512];
+    char git_branch[64];
 } UiState;
+
+typedef struct {
+    size_t   ctx_used;
+    size_t   max_ctx;
+    size_t   wm_used;
+    size_t   max_wm;
+    size_t   dropped_turns;
+    int      step;
+    int      max_steps;
+    int      tools;
+    uint32_t mem_count;
+    uint32_t blob_count;
+    uint64_t tok_tot;
+    uint64_t last_llm_ms;
+    bool     has_stats;
+} UiLiveStats;
 
 #define UI_STEER_CAP     16u
 #define UI_STEER_MSG_MAX 1024u
@@ -51,6 +68,7 @@ typedef struct {
     int            step;
     int            max_steps;
     uint64_t       t0_ns;
+    UiLiveStats    stats;
 } UiSpinner;
 
 void ui_init(UiState *ui);
@@ -76,11 +94,18 @@ int ui_readline(const UiState *ui, char *out, size_t out_cap,
                 char hist[][512], size_t *hist_len,
                 volatile sig_atomic_t *cancel_flag);
 
-/* Lightweight background spinner with pastel shimmer + optional live stdin steering (no-op when non-TTY). */
+/* Read active git branch or short detached HEAD directly from .git/HEAD (no subprocess). */
+void ui_detect_git_branch(const char *cwd, char *dst, size_t dst_cap);
+
+/* Lightweight background spinner with pastel shimmer + live telemetry + optional stdin steering (no-op when non-TTY). */
 void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_tool,
-                      const char *name, const char *label, int step, int max_steps);
+                      const char *name, const char *label, int step, int max_steps,
+                      const UiLiveStats *stats);
 void ui_spinner_stop(UiSpinner *sp);
 void ui_queued_line(const UiState *ui, const char *msg);
+void ui_step_line(const UiState *ui, int step, int max_steps, uint64_t llm_ms,
+                  int64_t in_tok, int64_t out_tok, size_t n_tc,
+                  size_t ctx_used, size_t max_ctx, size_t dropped_turns);
 
 /* Extract a concise cwd-relative preview (path/command/key/query/id) from tool args JSON. */
 void ui_tool_arg_preview(const UiState *ui, const char *tool_name,

@@ -106,6 +106,159 @@ void ui_init(UiState *ui) {
         ui->width = w;
     }
     if (!getcwd(ui->cwd, sizeof(ui->cwd))) ui->cwd[0] = '\0';
+    ui_detect_git_branch(ui->cwd, ui->git_branch, sizeof(ui->git_branch));
+}
+
+static size_t read_small_file(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap < 2u) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, cap - 1u);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+        buf[--n] = '\0';
+    }
+    return (size_t)n;
+}
+
+static size_t disp_cols(const char *s) {
+    size_t cols = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xC0u) != 0x80u) cols++;
+    }
+    return cols;
+}
+
+static void append_seg_fit(char *buf, size_t cap, size_t *cols_io, size_t max_cols, const char *seg) {
+    size_t sc = disp_cols(seg);
+    size_t sep = (*cols_io > 0) ? 3u : 0u; /* " · " */
+    if (*cols_io + sep + sc > max_cols) return;
+    size_t cur = strlen(buf);
+    if (sep > 0) {
+        if (cur + 5u >= cap) return;
+        memcpy(buf + cur, " · ", 4u);
+        cur += 4u;
+        buf[cur] = '\0';
+        *cols_io += 3u;
+    }
+    size_t sl = strlen(seg);
+    if (cur + sl >= cap) return;
+    memcpy(buf + cur, seg, sl + 1u);
+    *cols_io += sc;
+}
+
+void ui_detect_git_branch(const char *cwd, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!cwd || !cwd[0]) return;
+
+    char dir[512];
+    size_t dl = strlen(cwd);
+    if (dl >= sizeof(dir)) return;
+    memcpy(dir, cwd, dl + 1u);
+
+    for (int depth = 0; depth < 12; depth++) {
+        char head_path[1024], git_entry[640], raw[256];
+        int n = snprintf(head_path, sizeof(head_path), "%s/.git/HEAD", dir);
+        size_t got = (n > 0 && (size_t)n < sizeof(head_path)) ? read_small_file(head_path, raw, sizeof(raw)) : 0;
+        if (got == 0) {
+            /* Worktree/submodule: .git is a text file containing "gitdir: <path>". */
+            int gn = snprintf(git_entry, sizeof(git_entry), "%s/.git", dir);
+            if (gn > 0 && (size_t)gn < sizeof(git_entry) &&
+                read_small_file(git_entry, raw, sizeof(raw)) > 8u &&
+                strncmp(raw, "gitdir: ", 8u) == 0) {
+                const char *gd = raw + 8;
+                int hn = (gd[0] == '/')
+                    ? snprintf(head_path, sizeof(head_path), "%s/HEAD", gd)
+                    : snprintf(head_path, sizeof(head_path), "%s/%s/HEAD", dir, gd);
+                if (hn > 0 && (size_t)hn < sizeof(head_path)) {
+                    got = read_small_file(head_path, raw, sizeof(raw));
+                }
+            }
+        }
+        if (got > 0) {
+            const char *prefix = "ref: refs/heads/";
+            size_t plen = strlen(prefix);
+            if (strncmp(raw, prefix, plen) == 0 && raw[plen] != '\0') {
+                copy_single_line_utf8(dst, dst_cap, raw + plen, strlen(raw + plen));
+            } else if (strncmp(raw, "ref: ", 5u) == 0 && raw[5] != '\0') {
+                const char *slash = strrchr(raw + 5, '/');
+                const char *name = slash ? slash + 1 : raw + 5;
+                copy_single_line_utf8(dst, dst_cap, name, strlen(name));
+            } else {
+                size_t hl = got < 7u ? got : 7u;
+                copy_single_line_utf8(dst, dst_cap, raw, hl);
+            }
+            return;
+        }
+        if (strcmp(dir, "/") == 0) break;
+        char *sl = strrchr(dir, '/');
+        if (!sl) break;
+        if (sl == dir) dir[1] = '\0';
+        else *sl = '\0';
+    }
+}
+
+static const char *cwd_basename(const char *cwd) {
+    if (!cwd || !cwd[0]) return ".";
+    const char *sl = strrchr(cwd, '/');
+    if (sl && sl[1] != '\0') return sl + 1;
+    return cwd;
+}
+
+static void render_live_stats_line(const UiState *ui, const UiLiveStats *st) {
+    bool c = ui->color_err;
+    char cu[16], cm[16], wu[16], wm[16], tt[16], lb[24];
+    ui_fmt_tok(st->ctx_used, cu, sizeof(cu));
+    ui_fmt_tok(st->max_ctx, cm, sizeof(cm));
+    ui_fmt_tok(st->wm_used, wu, sizeof(wu));
+    ui_fmt_tok(st->max_wm, wm, sizeof(wm));
+    ui_fmt_tok(st->tok_tot, tt, sizeof(tt));
+
+    size_t pct = (st->max_ctx > 0) ? (st->ctx_used * 100u) / st->max_ctx : 0u;
+    if (pct > 100u) pct = 100u;
+    const char *ctx_col = (pct >= 90u) ? C_ERR : (pct >= 75u ? C_WARN : C_MUTED);
+
+    char ctx_seg[64];
+    snprintf(ctx_seg, sizeof(ctx_seg), "ctx %s/%s (%zu%%)", cu, cm, pct);
+    size_t max_cols = ui->width > 6 ? (size_t)(ui->width - 4) : 50u;
+    size_t used_cols = disp_cols(ctx_seg);
+
+    char rest[192];
+    rest[0] = '\0';
+    char seg[48];
+    snprintf(seg, sizeof(seg), "wm %s/%s", wu, wm);
+    append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    if (st->step > 0) {
+        if (st->max_steps > 0) snprintf(seg, sizeof(seg), "step %d/%d", st->step, st->max_steps);
+        else snprintf(seg, sizeof(seg), "step %d", st->step);
+        append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    }
+    snprintf(seg, sizeof(seg), "tools %d", st->tools);
+    append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    snprintf(seg, sizeof(seg), "mem %u", st->mem_count);
+    append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    if (st->blob_count > 0) {
+        snprintf(seg, sizeof(seg), "B%u", st->blob_count);
+        append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    }
+    snprintf(seg, sizeof(seg), "tok %s", tt);
+    append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    if (st->dropped_turns > 0) {
+        snprintf(seg, sizeof(seg), "drop %zu", st->dropped_turns);
+        append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    }
+    if (st->last_llm_ms > 0) {
+        ui_fmt_dur(st->last_llm_ms, lb, sizeof(lb));
+        snprintf(seg, sizeof(seg), "llm %s", lb);
+        append_seg_fit(rest, sizeof(rest), &used_cols, max_cols, seg);
+    }
+
+    fprintf(stderr, "\n  %s%s%s%s%s%s",
+            col(c, ctx_col), ctx_seg, col(c, C_RESET),
+            col(c, C_MUTED), rest, col(c, C_RESET));
 }
 
 void ui_enter_fullscreen(UiState *ui) {
@@ -397,6 +550,11 @@ static void *spinner_thread(void *arg) {
         if (qcnt > 0) {
             fprintf(stderr, "  %s· %zu queued%s", col(c, C_BLUE), qcnt, col(c, C_RESET));
         }
+        int extra = 0;
+        if (sp->stats.has_stats) {
+            render_live_stats_line(sp->ui, &sp->stats);
+            extra++;
+        }
         if (dlen > 0) {
             int max_show = sp->ui->width > 10 ? sp->ui->width - 8 : 48;
             const char *show = draft_snap;
@@ -408,16 +566,16 @@ static void *spinner_thread(void *arg) {
                     col(c, C_BLUE), col(c, C_RESET),
                     col(c, C_ICE), show, col(c, C_RESET),
                     col(c, C_BLUE), col(c, C_RESET));
-            prev_extra = 1;
+            extra++;
         } else if (sp->owns_raw && sp->steer) {
             fprintf(stderr, "\n  %s↳%s %stype to steer…%s\x1b[J",
                     col(c, C_SOFT), col(c, C_RESET),
                     col(c, C_MUTED), col(c, C_RESET));
-            prev_extra = 1;
+            extra++;
         } else {
             fputs("\x1b[J", stderr);
-            prev_extra = 0;
         }
+        prev_extra = extra;
         fflush(stderr);
         f = (f + 1u) % (sizeof(frames) / sizeof(frames[0]));
 
@@ -430,7 +588,8 @@ static void *spinner_thread(void *arg) {
 }
 
 void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_tool,
-                      const char *name, const char *label, int step, int max_steps) {
+                      const char *name, const char *label, int step, int max_steps,
+                      const UiLiveStats *stats) {
     memset(sp, 0, sizeof(*sp));
     sp->wake_fd[0] = -1;
     sp->wake_fd[1] = -1;
@@ -439,6 +598,7 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
     sp->ui = ui;
     sp->steer = steer;
     sp->is_tool = is_tool;
+    if (stats) sp->stats = *stats;
     copy_single_line_utf8(sp->name, sizeof(sp->name), name ? name : "", name ? strlen(name) : 0u);
     copy_single_line_utf8(sp->label, sizeof(sp->label), label ? label : "thinking…",
                           label ? strlen(label) : strlen("thinking…"));
@@ -515,6 +675,34 @@ void ui_queued_line(const UiState *ui, const char *msg) {
     fprintf(stderr, "\n  %s↳ queued%s  %s%s%s\n",
             col(c, C_BLUE), col(c, C_RESET),
             col(c, C_ICE), line, col(c, C_RESET));
+}
+
+void ui_step_line(const UiState *ui, int step, int max_steps, uint64_t llm_ms,
+                  int64_t in_tok, int64_t out_tok, size_t n_tc,
+                  size_t ctx_used, size_t max_ctx, size_t dropped_turns) {
+    if (!ui->tty_err) return;
+    bool c = ui->color_err;
+    char dbuf[24], ibuf[16], obuf[16], cu[16], cm[16], sbuf[24];
+    ui_fmt_dur(llm_ms, dbuf, sizeof(dbuf));
+    ui_fmt_tok(in_tok > 0 ? (uint64_t)in_tok : 0u, ibuf, sizeof(ibuf));
+    ui_fmt_tok(out_tok > 0 ? (uint64_t)out_tok : 0u, obuf, sizeof(obuf));
+    ui_fmt_tok(ctx_used, cu, sizeof(cu));
+    ui_fmt_tok(max_ctx, cm, sizeof(cm));
+    if (max_steps > 0) snprintf(sbuf, sizeof(sbuf), "%d/%d", step, max_steps);
+    else snprintf(sbuf, sizeof(sbuf), "%d", step);
+    size_t pct = (max_ctx > 0) ? (ctx_used * 100u) / max_ctx : 0u;
+    if (pct > 100u) pct = 100u;
+    const char *pcol = (pct >= 90u) ? C_ERR : (pct >= 75u ? C_WARN : C_MUTED);
+
+    fprintf(stderr, "  %s·%s %sstep %s · llm %s · %s in / %s out · %zu tool%s · %s%sctx %s/%s (%zu%%)%s",
+            col(c, C_SOFT), col(c, C_RESET),
+            col(c, C_MUTED), sbuf, dbuf, ibuf, obuf,
+            n_tc, n_tc == 1u ? "" : "s",
+            col(c, C_RESET), col(c, pcol), cu, cm, pct, col(c, C_RESET));
+    if (dropped_turns > 0) {
+        fprintf(stderr, " %s· drop %zu%s", col(c, C_WARN), dropped_turns, col(c, C_RESET));
+    }
+    fputc('\n', stderr);
 }
 
 /* ---- Interactive termios line editor with live '/' dropdown ---- */
@@ -940,6 +1128,27 @@ void ui_banner(const UiState *ui, const char *model, const char *store_dir,
     print_box_line(ui, l1_vis, l1_sty);
     print_box_line(ui, l2_vis, l2_sty);
     print_box_line(ui, l3_vis, l3_sty);
+    {
+        char dtrim[28], gtrim[28];
+        const char *bn = cwd_basename(ui->cwd);
+        copy_single_line_utf8(dtrim, sizeof(dtrim), bn, strlen(bn));
+        char le_vis[128], le_sty[256];
+        if (ui->git_branch[0]) {
+            copy_single_line_utf8(gtrim, sizeof(gtrim), ui->git_branch, strlen(ui->git_branch));
+            snprintf(le_vis, sizeof(le_vis), "  env     %s  ·  git %s", dtrim, gtrim);
+            snprintf(le_sty, sizeof(le_sty), "  %senv%s     %s%s%s  %s·%s  git %s%s%s",
+                     col(c, C_BLUE), col(c, C_RESET),
+                     col(c, C_ICE), dtrim, col(c, C_RESET),
+                     col(c, C_SOFT), col(c, C_RESET),
+                     col(c, C_MUTED), gtrim, col(c, C_RESET));
+        } else {
+            snprintf(le_vis, sizeof(le_vis), "  env     %s", dtrim);
+            snprintf(le_sty, sizeof(le_sty), "  %senv%s     %s%s%s",
+                     col(c, C_BLUE), col(c, C_RESET),
+                     col(c, C_ICE), dtrim, col(c, C_RESET));
+        }
+        print_box_line(ui, le_vis, le_sty);
+    }
     if (odd_path && odd_path[0]) {
         char otrim[52];
         copy_single_line_utf8(otrim, sizeof(otrim), odd_path, strlen(odd_path));
