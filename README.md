@@ -1,4 +1,4 @@
-# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.1)
+# ZaiQ (`zaiq`) — Zero-Dependency C11 Agent Harness (v0.2)
 
 Part of the **InzaiQ** philosophy (*Innovation, Intelligence, Quality*): a minimal C11 CLI agent harness built for fast pointer-indexed file I/O (`mmap` + `pread`),
 repo-durable ODD documentation, a hard **128K** context cap, and deterministic **≤5K**
@@ -19,6 +19,7 @@ Inside `--dir` (default `.zaiq/`):
 
 - `mem.jsonl` — append-only UTF-8 JSONL source of truth (git-friendly).
 - `blobs.log` — append-only store for externalized large tool outputs (`> 2048` bytes).
+- `session.jsonl` — append-only session log (metadata, turns, `roll` markers) for instant `--resume` / `/resume`.
 - `mem.idx` / `blobs.idx` — fixed-size binary pointer tables mapped with `mmap(MAP_SHARED)`.
   - `mem_get(id)` does an O(1) index lookup + single `pread()` of exact line bytes.
   - Same non-empty `key` supersedes prior records (`MEM_FLAG_STALE`).
@@ -56,13 +57,29 @@ Inside `--dir` (default `.zaiq/`):
   --odd odd/tasks/c11-agent-harness.md \
   --verbose
 
-# Interactive REPL
-./harness/build/zaiq chat --url http://127.0.0.1:8004/v1/chat/completions --odd odd/tasks/c11-agent-harness.md
-# REPL commands: /wm  /stats  /mem <query>  /pin <text>  /quit
+# Interactive REPL against OpenRouter (or local server)
+export ZAIQ_API_KEY="sk-or-v1-..."
+./harness/build/zaiq chat \
+  --url https://openrouter.ai/api/v1/chat/completions \
+  --model openai/gpt-4o-mini \
+  --odd odd/tasks/c11-agent-harness.md \
+  --verbose
+# REPL commands: /goal <obj>  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /quit
+
+# Autonomous long-running goal loop (clean <=5K working-memory roll between iterations)
+./harness/build/zaiq goal "Implement and verify feature X" \
+  --url https://openrouter.ai/api/v1/chat/completions \
+  --model openai/gpt-4o-mini \
+  --odd odd/tasks/c11-agent-harness.md \
+  --verify-cmd "make -C harness test" \
+  --max-iters 0 \
+  --max-tokens 500000 \
+  --resume
 ```
 
 ## Transport & Tools
 
-- `http://`: direct POSIX TCP HTTP/1.1 client (supports `Content-Length`, `Transfer-Encoding: chunked`, EOF framing; zero forks).
-- `https://`: `curl` subprocess via `fork`/`execvp` with headers sent over an anonymous pipe fd (`/dev/fd/<fd>`) so API keys never touch disk or `argv`.
-- Tools: `read_range`, `write_atomic`, `shell_exec`, `mem_put`, `mem_get`, `mem_find`, `blob_get`, `odd_log`.
+- `http://`: direct POSIX TCP HTTP/1.1 client (supports `Content-Length`, `Transfer-Encoding: chunked`, `Retry-After`, EOF framing; zero forks).
+- `https://`: `curl` subprocess via `fork`/`execvp` with headers sent over an anonymous pipe fd (`/dev/fd/<fd>`) so API keys never touch disk or `argv`, reading status + `Retry-After` via `-w`.
+- Retries (`--max-retries`, default `4`) handle `429`, `500`, `502`, `503`, `504`, and transient transport/timeout errors with `Retry-After` or exponential backoff + jitter; `Ctrl+C` cancels cleanly and checkpoints `session.jsonl`.
+- Tools: `read_range`, `write_atomic`, `shell_exec`, `mem_put`, `mem_get`, `mem_find`, `blob_get`, `odd_log` (+ `goal_done`, `goal_blocked` during `goal` mode).

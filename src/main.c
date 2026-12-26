@@ -2,6 +2,7 @@
 #include "core.h"
 #include "http.h"
 #include "json.h"
+#include "session.h"
 #include "store.h"
 #include "tools.h"
 
@@ -10,6 +11,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_cancel = 0;
+
+static void on_sigint(int sig) {
+    (void)sig;
+    g_cancel = 1;
+}
+
+static void install_sigint_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do not restart blocking reads/polls on Ctrl+C. */
+    sigaction(SIGINT, &sa, NULL);
+}
 
 static const char *DEFAULT_SYSTEM =
     "You are a concise, disciplined coding agent running inside the C11 ZaiQ harness.\n"
@@ -27,14 +44,43 @@ typedef struct {
     const char *dir;
     const char *odd_path;
     const char *prompt;
+    const char *verify_cmd;
     size_t      max_ctx;
     size_t      max_workmem;
     size_t      reserve_out;
     size_t      blob_thresh;
+    uint64_t    max_tokens;
     int         max_steps;
+    int         max_iters;
+    int         max_retries;
     int         timeout_sec;
+    bool        resume;
     bool        verbose;
 } CliOpts;
+
+typedef struct {
+    Store        store;
+    Session      sess;
+    CompactCfg   cfg;
+    TokenCalib   calib;
+    TurnList     turns;
+    CompactStats last_stats;
+    char         objective[512];
+    char         odd_buf[4096];
+    char         model_buf[256];
+    uint64_t     total_in_tok;
+    uint64_t     total_out_tok;
+    uint32_t     goal_iters;
+} RuntimeState;
+
+typedef enum {
+    PROMPT_OK = 0,
+    PROMPT_ERR,
+    PROMPT_CANCELLED,
+    PROMPT_BUDGET,
+    PROMPT_GOAL_DONE,
+    PROMPT_GOAL_BLOCKED
+} PromptOutcome;
 
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
@@ -44,23 +90,24 @@ static void opts_init(CliOpts *o) {
     o->model       = (env_mod && env_mod[0]) ? env_mod : "local";
     o->key_env     = "ZAIQ_API_KEY";
     o->dir         = ".zaiq";
-    o->odd_path    = NULL;
-    o->prompt      = NULL;
     o->max_ctx     = HARN_MAX_CONTEXT_CEIL;
     o->max_workmem = HARN_MAX_WORKMEM_CEIL;
     o->reserve_out = HARN_DEFAULT_RESERVE_OUT;
     o->blob_thresh = HARN_DEFAULT_BLOB_THRESHOLD;
+    o->max_tokens  = 0;
     o->max_steps   = 16;
+    o->max_iters   = 25;
+    o->max_retries = 4;
     o->timeout_sec = 120;
-    o->verbose     = false;
 }
 
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.2)\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
+        "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
         "  zaiq mem get <id> [--dir D]            O(1) pread lookup of M<id>\n"
         "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
@@ -71,21 +118,123 @@ static void print_usage(void) {
         "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
         "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
         "\n"
-        "Chat options:\n"
-        "  -p, --prompt <text>     Run one prompt and exit\n"
-        "  --url <url>             OpenAI-compatible /v1/chat/completions URL (env: ZAIQ_URL)\n"
+        "Chat / goal options:\n"
+        "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
+        "  --url <url>             OpenAI-compatible chat completions URL (env: ZAIQ_URL)\n"
         "  --model <name>          Model name (env: ZAIQ_MODEL, default: local)\n"
         "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
+        "  --resume                Load prior session.jsonl (after latest roll)\n"
         "  --max-ctx <tokens>      Context cap (hard-clamped <= 131072)\n"
         "  --max-workmem <tokens>  Working memory cap (hard-clamped <= 5000)\n"
         "  --reserve-out <tokens>  Output token reserve (default: 8192)\n"
         "  --blob-thresh <bytes>   Externalize tool outputs > bytes (default: 2048)\n"
-        "  --max-steps <N>         Max tool-call steps per turn (default: 16)\n"
+        "  --max-tokens <N>        Cumulative in+out token budget (0 = unlimited)\n"
+        "  --max-steps <N>         Max tool-call steps per prompt/iter (default: 16)\n"
+        "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
+        "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
+        "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
         "  --timeout <sec>         HTTP timeout seconds (default: 120)\n"
-        "  --verbose               Log token budget and tool timings to stderr"
+        "  --verbose               Log token budget, retries, and tool timings to stderr"
     );
+}
+
+static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
+    memset(rt, 0, sizeof(*rt));
+    compact_cfg_init(&rt->cfg);
+    rt->cfg.max_ctx_tokens = opts->max_ctx;
+    rt->cfg.max_workmem_tokens = opts->max_workmem;
+    rt->cfg.reserve_out_tokens = opts->reserve_out;
+    rt->cfg.blob_threshold_bytes = opts->blob_thresh;
+    compact_cfg_clamp(&rt->cfg);
+
+    calib_init(&rt->calib);
+    turns_init(&rt->turns);
+    copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
+    if (opts->odd_path && opts->odd_path[0]) {
+        copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf), opts->odd_path, strlen(opts->odd_path));
+        rt->cfg.odd_path = rt->odd_buf;
+    }
+
+    if (!store_open(&rt->store, opts->dir)) {
+        fprintf(stderr, "error: cannot open store dir '%s'\n", opts->dir);
+        return false;
+    }
+    if (!session_open(&rt->sess, opts->dir)) {
+        fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
+        store_close(&rt->store);
+        return false;
+    }
+
+    if (opts->resume) {
+        if (!session_load(&rt->sess, &rt->turns,
+                          rt->objective, sizeof(rt->objective),
+                          rt->odd_buf, sizeof(rt->odd_buf),
+                          &rt->calib,
+                          &rt->total_in_tok, &rt->total_out_tok,
+                          &rt->goal_iters)) {
+            fprintf(stderr, "warning: failed loading session.jsonl; starting clean\n");
+        } else {
+            if (opts->odd_path && opts->odd_path[0]) {
+                copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf), opts->odd_path, strlen(opts->odd_path));
+            }
+            if (rt->odd_buf[0]) rt->cfg.odd_path = rt->odd_buf;
+            fprintf(stderr, "[zaiq] resumed session: turns=%zu tok=%llu/%llu iters=%u\n",
+                    rt->turns.len,
+                    (unsigned long long)rt->total_in_tok,
+                    (unsigned long long)rt->total_out_tok,
+                    rt->goal_iters);
+        }
+    }
+    return true;
+}
+
+static void rt_close(RuntimeState *rt) {
+    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    turns_free(&rt->turns);
+    session_close(&rt->sess);
+    store_close(&rt->store);
+}
+
+static void rt_push_turn(RuntimeState *rt, TurnRole role, const char *content,
+                         const char *summary, bool pinned, uint64_t blob_id,
+                         const char *tool_call_id, const char *tool_name,
+                         const char *tool_calls_json) {
+    if (turns_push(&rt->turns, role, content, summary, pinned, blob_id,
+                   tool_call_id, tool_name, tool_calls_json)) {
+        session_append_turn(&rt->sess, &rt->turns.items[rt->turns.len - 1u]);
+    }
+}
+
+static void rt_roll(RuntimeState *rt, uint32_t iter_num, const char *summary) {
+    turns_retain_pinned(&rt->turns);
+    session_append_roll(&rt->sess, iter_num, summary);
+    if (summary && summary[0]) {
+        turns_push(&rt->turns, TURN_USER, summary, summary, false, 0, NULL, NULL, NULL);
+    }
+    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+}
+
+static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
+    uint64_t tot = rt->total_in_tok + rt->total_out_tok;
+    printf("ctx=%zu/%zu sys=%zu wm=%zu cat=%zu turns=%zu res=%zu kept=%zu dropped=%zu "
+           "mem=%u blobs=%u tok_in=%llu tok_out=%llu tok_tot=%llu",
+           rt->last_stats.total_tokens, rt->cfg.max_ctx_tokens,
+           rt->last_stats.sys_tokens, rt->last_stats.workmem_tokens,
+           rt->last_stats.catalog_tokens, rt->last_stats.turns_tokens,
+           rt->last_stats.reserve_tokens, rt->last_stats.kept_turns,
+           rt->last_stats.dropped_turns, store_mem_count(&rt->store),
+           store_blob_count(&rt->store),
+           (unsigned long long)rt->total_in_tok,
+           (unsigned long long)rt->total_out_tok,
+           (unsigned long long)tot);
+    if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
+    printf(" iters=%u bpt=%.2f model=%s odd=%s\n",
+           rt->goal_iters, rt->calib.bytes_per_tok, rt->model_buf,
+           rt->odd_buf[0] ? rt->odd_buf : "-");
 }
 
 static void serialize_tool_calls(const JsonVal *tc_arr, Buf *out) {
@@ -111,78 +260,97 @@ static void serialize_tool_calls(const JsonVal *tc_arr, Buf *out) {
     buf_append_ch(out, ']');
 }
 
-static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
-                             const CliOpts *opts, TurnList *turns, const char *objective,
-                             const char *user_prompt, CompactStats *last_stats) {
-    char usum[180];
-    char ushort[120];
-    copy_single_line_utf8(ushort, sizeof(ushort), user_prompt, strlen(user_prompt));
-    snprintf(usum, sizeof(usum), "[T%u] user: %s", turns->next_id, ushort);
-    if (!turns_push(turns, TURN_USER, user_prompt, usum, false, 0, NULL, NULL, NULL)) {
-        return false;
+static PromptOutcome run_agent_prompt(RuntimeState *rt, const CliOpts *opts,
+                                      const char *user_prompt, bool goal_mode,
+                                      Buf *sig_text_out, Buf *last_assistant_out) {
+    if (g_cancel) return PROMPT_CANCELLED;
+    if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+        return PROMPT_BUDGET;
     }
+
+    char usum[180], ushort[120];
+    copy_single_line_utf8(ushort, sizeof(ushort), user_prompt, strlen(user_prompt));
+    snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
+    rt_push_turn(rt, TURN_USER, user_prompt, usum, false, 0, NULL, NULL, NULL);
 
     const char *api_key = (opts->key_env && opts->key_env[0]) ? getenv(opts->key_env) : NULL;
     Buf tools_json;
     buf_init(&tools_json);
-    tools_schema_json(&tools_json);
+    tools_schema_json_ex(&tools_json, goal_mode);
 
-    bool ok = true;
+    uint64_t last_tc_hash = 0;
+    int tc_repeat = 0;
+    PromptOutcome outcome = PROMPT_OK;
+
     for (int step = 0; step < opts->max_steps; step++) {
+        if (g_cancel) { outcome = PROMPT_CANCELLED; break; }
+        if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+            outcome = PROMPT_BUDGET;
+            break;
+        }
+
         Buf msgs_json, req_body;
         buf_init(&msgs_json);
         buf_init(&req_body);
         size_t prompt_bytes = 0;
         CompactStats st;
-        if (!compact_assemble_messages(s, cfg, calib, turns, objective, DEFAULT_SYSTEM,
+        if (!compact_assemble_messages(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
+                                       rt->objective, DEFAULT_SYSTEM,
                                        &msgs_json, &prompt_bytes, &st)) {
+            fprintf(stderr, "error: context cannot fit inside max_ctx=%zu\n", rt->cfg.max_ctx_tokens);
             buf_free(&msgs_json);
             buf_free(&req_body);
-            ok = false;
+            outcome = PROMPT_ERR;
             break;
         }
-        *last_stats = st;
+        rt->last_stats = st;
 
         if (opts->verbose) {
             fprintf(stderr,
                     "[zaiq] step=%d ctx=%zu/%zu (sys=%zu wm=%zu cat=%zu turns=%zu res=%zu) "
-                    "kept=%zu dropped=%zu mem=%u blobs=%u bpt=%.2f\n",
+                    "kept=%zu dropped=%zu mem=%u blobs=%u tok=%llu bpt=%.2f\n",
                     step + 1, st.total_tokens, st.max_ctx_tokens,
                     st.sys_tokens, st.workmem_tokens, st.catalog_tokens,
                     st.turns_tokens, st.reserve_tokens,
                     st.kept_turns, st.dropped_turns, st.mem_count, st.blob_count,
-                    calib->bytes_per_tok);
+                    (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
+                    rt->calib.bytes_per_tok);
         }
 
         buf_append_str(&req_body, "{\"model\":");
-        buf_append_json_str(&req_body, opts->model, strlen(opts->model));
+        buf_append_json_str(&req_body, rt->model_buf, strlen(rt->model_buf));
         buf_append_str(&req_body, ",\"messages\":");
         buf_append(&req_body, msgs_json.data, msgs_json.len);
         buf_append_str(&req_body, ",\"tools\":");
         buf_append(&req_body, tools_json.data, tools_json.len);
         buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_tokens\":%zu}",
-                     cfg->reserve_out_tokens);
+                     rt->cfg.reserve_out_tokens);
         buf_free(&msgs_json);
 
         HttpResp resp;
         http_resp_init(&resp);
         uint64_t t0 = now_mono_ns();
-        bool hok = http_post_json(opts->url, api_key, req_body.data, req_body.len,
-                                  opts->timeout_sec, &resp);
+        bool hok = http_post_json_retry(opts->url, api_key, req_body.data, req_body.len,
+                                        opts->timeout_sec, opts->max_retries, &g_cancel, &resp);
         uint64_t dt_ms = (now_mono_ns() - t0) / 1000000ULL;
         buf_free(&req_body);
 
+        if (g_cancel) {
+            http_resp_free(&resp);
+            outcome = PROMPT_CANCELLED;
+            break;
+        }
         if (!hok) {
             fprintf(stderr, "error: http failed: %s\n", resp.err);
             http_resp_free(&resp);
-            ok = false;
+            outcome = PROMPT_ERR;
             break;
         }
         if (resp.status < 200 || resp.status >= 300) {
             fprintf(stderr, "error: http status %d: %.500s\n",
                     resp.status, resp.body.data ? resp.body.data : "");
             http_resp_free(&resp);
-            ok = false;
+            outcome = PROMPT_ERR;
             break;
         }
 
@@ -194,22 +362,26 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
             fprintf(stderr, "error: bad JSON response (%s)\n", jerr ? jerr : "unknown");
             arena_free(&a);
             http_resp_free(&resp);
-            ok = false;
+            outcome = PROMPT_ERR;
             break;
         }
 
         const JsonVal *usage = json_get(root, "usage");
         int64_t ptok = json_get_i64(usage, "prompt_tokens", 0);
-        if (ptok > 0) calib_update(calib, prompt_bytes, (size_t)ptok);
+        int64_t ctok = json_get_i64(usage, "completion_tokens", 0);
+        if (ptok > 0) {
+            rt->total_in_tok += (uint64_t)ptok;
+            calib_update(&rt->calib, prompt_bytes, (size_t)ptok);
+        }
+        if (ctok > 0) rt->total_out_tok += (uint64_t)ctok;
 
-        const JsonVal *choices = json_get(root, "choices");
-        const JsonVal *c0 = json_arr_get(choices, 0);
+        const JsonVal *c0 = json_arr_get(json_get(root, "choices"), 0);
         const JsonVal *msg = json_get(c0, "message");
         if (!msg) {
             fprintf(stderr, "error: response missing choices[0].message\n");
             arena_free(&a);
             http_resp_free(&resp);
-            ok = false;
+            outcome = PROMPT_ERR;
             break;
         }
 
@@ -218,15 +390,19 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
         size_t n_tc = json_arr_len(tc_arr);
 
         if (opts->verbose) {
-            fprintf(stderr, "[zaiq] llm=%llums prompt_tok=%lld tool_calls=%zu\n",
-                    (unsigned long long)dt_ms, (long long)ptok, n_tc);
+            fprintf(stderr, "[zaiq] llm=%llums in=%lld out=%lld tool_calls=%zu\n",
+                    (unsigned long long)dt_ms, (long long)ptok, (long long)ctok, n_tc);
         }
 
         if (n_tc == 0) {
             char asum[180], ashort[120];
             copy_single_line_utf8(ashort, sizeof(ashort), content, strlen(content));
-            snprintf(asum, sizeof(asum), "[T%u] assistant: %s", turns->next_id, ashort);
-            turns_push(turns, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, NULL);
+            snprintf(asum, sizeof(asum), "[T%u] assistant: %s", rt->turns.next_id, ashort);
+            rt_push_turn(rt, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, NULL);
+            if (last_assistant_out) {
+                buf_clear(last_assistant_out);
+                buf_append_str(last_assistant_out, content);
+            }
             if (content[0]) {
                 puts(content);
                 fflush(stdout);
@@ -240,10 +416,12 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
         buf_init(&tc_json);
         serialize_tool_calls(tc_arr, &tc_json);
         char asum[180];
-        snprintf(asum, sizeof(asum), "[T%u] assistant called %zu tool(s)", turns->next_id, n_tc);
-        turns_push(turns, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, tc_json.data);
+        snprintf(asum, sizeof(asum), "[T%u] assistant called %zu tool(s)", rt->turns.next_id, n_tc);
+        rt_push_turn(rt, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, tc_json.data);
         buf_free(&tc_json);
 
+        GoalSignal gsig = GOAL_SIG_NONE;
+        bool stalled = false;
         for (size_t i = 0; i < n_tc; i++) {
             const JsonVal *tc = json_arr_get(tc_arr, i);
             const char *call_id = json_get_str(tc, "id", "call_0");
@@ -252,145 +430,414 @@ static bool run_agent_prompt(Store *s, const CompactCfg *cfg, TokenCalib *calib,
             size_t alen = 0;
             const char *args = json_get_str_len(fn, "arguments", &alen);
 
-            Buf tout;
+            uint64_t tc_h = fnv1a64(tname, strlen(tname)) ^
+                            (fnv1a64(args ? args : "", alen) * 0x9E3779B97F4A7C15ULL);
+            if (tc_h == last_tc_hash) tc_repeat++;
+            else { last_tc_hash = tc_h; tc_repeat = 1; }
+
+            Buf tout, sbuf;
             buf_init(&tout);
+            buf_init(&sbuf);
             uint64_t bid = 0;
             bool is_err = false;
+            GoalSignal step_sig = GOAL_SIG_NONE;
             uint64_t tt0 = now_mono_ns();
-            tools_execute(s, cfg, tname, args, alen, &tout, &bid, &is_err);
+            tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
+                             &step_sig, &sbuf, &g_cancel);
             uint64_t tus = (now_mono_ns() - tt0) / 1000ULL;
 
             char tsum[200];
             if (bid > 0) {
                 snprintf(tsum, sizeof(tsum), "[T%u] %s %s -> B%llu (%lluus)",
-                         turns->next_id, tname, is_err ? "err" : "ok",
+                         rt->turns.next_id, tname, is_err ? "err" : "ok",
                          (unsigned long long)bid, (unsigned long long)tus);
             } else {
                 snprintf(tsum, sizeof(tsum), "[T%u] %s %s (%zuB, %lluus)",
-                         turns->next_id, tname, is_err ? "err" : "ok",
+                         rt->turns.next_id, tname, is_err ? "err" : "ok",
                          tout.len, (unsigned long long)tus);
             }
             if (opts->verbose) fprintf(stderr, "[zaiq] tool %s\n", tsum);
 
-            turns_push(turns, TURN_TOOL, tout.data ? tout.data : "", tsum,
-                       false, bid, call_id, tname, NULL);
+            rt_push_turn(rt, TURN_TOOL, tout.data ? tout.data : "", tsum,
+                         false, bid, call_id, tname, NULL);
+
+            if (goal_mode && step_sig != GOAL_SIG_NONE && gsig == GOAL_SIG_NONE) {
+                gsig = step_sig;
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append(sig_text_out, sbuf.data ? sbuf.data : "", sbuf.len);
+                }
+            }
             buf_free(&tout);
+            buf_free(&sbuf);
         }
 
         arena_free(&a);
         http_resp_free(&resp);
+
+        if (gsig == GOAL_SIG_DONE)    { outcome = PROMPT_GOAL_DONE; break; }
+        if (gsig == GOAL_SIG_BLOCKED) { outcome = PROMPT_GOAL_BLOCKED; break; }
+
+        if (goal_mode) {
+            if (tc_repeat >= 5) {
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append_str(sig_text_out, "stalled: repeated identical tool call 5 times");
+                }
+                stalled = true;
+            } else if (tc_repeat == 3) {
+                const char *nudge = "[ZAIQ GUARD] Repeated identical tool call 3x. Change strategy or call goal_blocked with the exact blocker.";
+                rt_push_turn(rt, TURN_USER, nudge, "[ZAIQ GUARD] stall nudge 3x", false, 0, NULL, NULL, NULL);
+            }
+        }
+        if (stalled) { outcome = PROMPT_GOAL_BLOCKED; break; }
+
         if (step + 1 == opts->max_steps) {
             fprintf(stderr, "warning: reached max_steps=%d\n", opts->max_steps);
         }
     }
 
+    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     buf_free(&tools_json);
-    return ok;
+    return outcome;
+}
+
+static bool run_verify_cmd(RuntimeState *rt, const char *cmd, Buf *out, uint64_t *bid_out) {
+    Buf args;
+    buf_init(&args);
+    buf_append_str(&args, "{\"command\":");
+    buf_append_json_str(&args, cmd, strlen(cmd));
+    buf_append_str(&args, ",\"timeout_sec\":120}");
+    bool is_err = false;
+    tools_execute_ex(&rt->store, &rt->cfg, "shell_exec", args.data, args.len, out, bid_out, &is_err, NULL, NULL, &g_cancel);
+    buf_free(&args);
+    return !is_err;
+}
+
+static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *objective) {
+    g_cancel = 0;
+    if (objective && objective[0]) {
+        copy_single_line_utf8(rt->objective, sizeof(rt->objective), objective, strlen(objective));
+    }
+    if (!rt->objective[0]) {
+        fprintf(stderr, "error: goal requires an objective\n");
+        return 2;
+    }
+
+    fprintf(stderr, "[zaiq goal] start max_iters=%d max_tokens=%llu verify=%s odd=%s\n",
+            opts->max_iters, (unsigned long long)opts->max_tokens,
+            opts->verify_cmd ? opts->verify_cmd : "-",
+            rt->odd_buf[0] ? rt->odd_buf : "-");
+
+    Buf feedback;
+    buf_init(&feedback);
+    int rc = 0;
+    uint32_t done_iters = 0;
+
+    for (;;) {
+        if (g_cancel) {
+            fprintf(stderr, "\n[zaiq goal] paused by Ctrl+C (saved to %s)\n", rt->sess.path);
+            if (rt->odd_buf[0]) tools_append_odd_log(rt->odd_buf, "zaiq goal paused by Ctrl+C (resumable via --resume)");
+            rc = 130;
+            break;
+        }
+        if (opts->max_iters > 0 && (int)done_iters >= opts->max_iters) {
+            fprintf(stderr, "[zaiq goal] stopped: reached max_iters=%d\n", opts->max_iters);
+            rc = 3;
+            break;
+        }
+        if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+            fprintf(stderr, "[zaiq goal] stopped: reached max_tokens=%llu\n", (unsigned long long)opts->max_tokens);
+            rc = 4;
+            break;
+        }
+
+        rt->goal_iters++;
+        done_iters++;
+        fprintf(stderr, "[zaiq goal] --- iter %u (tok=%llu) ---\n",
+                rt->goal_iters, (unsigned long long)(rt->total_in_tok + rt->total_out_tok));
+
+        Buf prompt, sig_text, last_msg;
+        buf_init(&prompt);
+        buf_init(&sig_text);
+        buf_init(&last_msg);
+        buf_append_f(&prompt,
+                     "[GOAL ITER %u] Objective: %s\n"
+                     "Work strictly toward completion using pointer memories (mem_find/mem_get/mem_put) "
+                     "and repo ODD docs. Call goal_done(summary) once verified, or goal_blocked(reason) if stuck.",
+                     rt->goal_iters, rt->objective);
+        if (feedback.len > 0) {
+            buf_append_f(&prompt, "\n\nPrevious feedback:\n%s", feedback.data);
+            buf_clear(&feedback);
+        }
+
+        PromptOutcome out = run_agent_prompt(rt, opts, prompt.data, true, &sig_text, &last_msg);
+        buf_free(&prompt);
+
+        if (out == PROMPT_GOAL_DONE) {
+            if (opts->verify_cmd && opts->verify_cmd[0]) {
+                Buf vout;
+                buf_init(&vout);
+                uint64_t vbid = 0;
+                fprintf(stderr, "[zaiq goal] running --verify-cmd: %s\n", opts->verify_cmd);
+                bool vpass = run_verify_cmd(rt, opts->verify_cmd, &vout, &vbid);
+                if (g_cancel) {
+                    fprintf(stderr, "\n[zaiq goal] cancelled during --verify-cmd (resumable via --resume)\n");
+                    if (rt->odd_buf[0]) tools_append_odd_log(rt->odd_buf, "zaiq goal cancelled during --verify-cmd");
+                    buf_free(&vout);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    rc = 130;
+                    break;
+                }
+                if (!vpass) {
+                    fprintf(stderr, "[zaiq goal] verify FAILED (blob=%llu); continuing loop\n",
+                            (unsigned long long)vbid);
+                    buf_append_f(&feedback, "goal_done REJECTED — verify-cmd '%s' failed:\n%s",
+                                 opts->verify_cmd, vout.data ? vout.data : "");
+                    char rsum[240];
+                    snprintf(rsum, sizeof(rsum), "[ITER %u] verify failed (B%llu)",
+                             rt->goal_iters, (unsigned long long)vbid);
+                    rt_roll(rt, rt->goal_iters, rsum);
+                    buf_free(&vout);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    continue;
+                }
+                buf_free(&vout);
+            }
+            const char *sum = sig_text.data && sig_text.data[0] ? sig_text.data : "completed";
+            printf("[GOAL DONE] %s\n", sum);
+            if (rt->odd_buf[0]) {
+                Buf loge;
+                buf_init(&loge);
+                buf_append_f(&loge, "zaiq goal DONE (iter %u): %s", rt->goal_iters, sum);
+                tools_append_odd_log(rt->odd_buf, loge.data);
+                buf_free(&loge);
+            }
+            char rsum[240];
+            copy_single_line_utf8(rsum, sizeof(rsum), sum, strlen(sum));
+            rt_roll(rt, rt->goal_iters, rsum);
+            buf_free(&sig_text);
+            buf_free(&last_msg);
+            rc = 0;
+            break;
+        }
+
+        if (out == PROMPT_GOAL_BLOCKED) {
+            const char *rsn = sig_text.data && sig_text.data[0] ? sig_text.data : "blocked";
+            fprintf(stderr, "[GOAL BLOCKED] %s\n", rsn);
+            if (rt->odd_buf[0]) {
+                Buf loge;
+                buf_init(&loge);
+                buf_append_f(&loge, "zaiq goal BLOCKED (iter %u): %s", rt->goal_iters, rsn);
+                tools_append_odd_log(rt->odd_buf, loge.data);
+                buf_free(&loge);
+            }
+            char rsum[240];
+            copy_single_line_utf8(rsum, sizeof(rsum), rsn, strlen(rsn));
+            rt_roll(rt, rt->goal_iters, rsum);
+            buf_free(&sig_text);
+            buf_free(&last_msg);
+            rc = 2;
+            break;
+        }
+
+        if (out == PROMPT_CANCELLED) {
+            fprintf(stderr, "\n[zaiq goal] cancelled (resumable via --resume)\n");
+            buf_free(&sig_text);
+            buf_free(&last_msg);
+            rc = 130;
+            break;
+        }
+
+        if (out == PROMPT_BUDGET) {
+            fprintf(stderr, "[zaiq goal] stopped: token budget reached (%llu/%llu)\n",
+                    (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
+                    (unsigned long long)opts->max_tokens);
+            buf_free(&sig_text);
+            buf_free(&last_msg);
+            rc = 4;
+            break;
+        }
+
+        if (out == PROMPT_ERR) {
+            fprintf(stderr, "[zaiq goal] stopped on error (resumable via --resume)\n");
+            buf_free(&sig_text);
+            buf_free(&last_msg);
+            rc = 1;
+            break;
+        }
+
+        /* Clean <=5K roll between iterations so iter 500 stays as sharp as iter 1. */
+        char snippet[160], rsum[240];
+        if (last_msg.data && last_msg.data[0]) {
+            copy_single_line_utf8(snippet, sizeof(snippet), last_msg.data, last_msg.len);
+        } else {
+            strcpy(snippet, "step window exhausted");
+        }
+        snprintf(rsum, sizeof(rsum), "[ITER %u] %s", rt->goal_iters, snippet);
+        rt_roll(rt, rt->goal_iters, rsum);
+        buf_free(&sig_text);
+        buf_free(&last_msg);
+    }
+
+    buf_free(&feedback);
+    return rc;
+}
+
+static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
+    const char *a = argv[*i];
+    if ((strcmp(a, "-p") == 0 || strcmp(a, "--prompt") == 0) && *i + 1 < argc) {
+        opts->prompt = argv[++(*i)]; return true;
+    }
+    if (strcmp(a, "--url") == 0 && *i + 1 < argc)        { opts->url = argv[++(*i)]; return true; }
+    if (strcmp(a, "--model") == 0 && *i + 1 < argc)      { opts->model = argv[++(*i)]; return true; }
+    if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; return true; }
+    if (strcmp(a, "--dir") == 0 && *i + 1 < argc)        { opts->dir = argv[++(*i)]; return true; }
+    if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
+    if (strcmp(a, "--verify-cmd") == 0 && *i + 1 < argc) { opts->verify_cmd = argv[++(*i)]; return true; }
+    if (strcmp(a, "--max-ctx") == 0 && *i + 1 < argc)    { opts->max_ctx = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
+    if (strcmp(a, "--max-workmem") == 0 && *i + 1 < argc){ opts->max_workmem = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
+    if (strcmp(a, "--reserve-out") == 0 && *i + 1 < argc){ opts->reserve_out = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
+    if (strcmp(a, "--blob-thresh") == 0 && *i + 1 < argc){ opts->blob_thresh = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
+    if (strcmp(a, "--max-tokens") == 0 && *i + 1 < argc) { opts->max_tokens = strtoull(argv[++(*i)], NULL, 10); return true; }
+    if (strcmp(a, "--max-steps") == 0 && *i + 1 < argc)  { opts->max_steps = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--max-iters") == 0 && *i + 1 < argc)  { opts->max_iters = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--max-retries") == 0 && *i + 1 < argc){ opts->max_retries = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
+    if (strcmp(a, "--verbose") == 0)                     { opts->verbose = true; return true; }
+    return false;
+}
+
+static int cmd_goal(int argc, char **argv) {
+    CliOpts opts;
+    opts_init(&opts);
+    const char *objective = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage();
+            return 0;
+        }
+        if (parse_common_opt(argc, argv, &i, &opts)) continue;
+        if (!objective && argv[i][0] != '-') objective = argv[i];
+        else {
+            fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    RuntimeState rt;
+    if (!rt_open(&rt, &opts)) return 1;
+    int rc = run_goal_loop(&rt, &opts, objective);
+    rt_close(&rt);
+    return rc;
 }
 
 static int cmd_chat(int argc, char **argv) {
     CliOpts opts;
     opts_init(&opts);
     for (int i = 0; i < argc; i++) {
-        if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
-            opts.prompt = argv[++i];
-        } else if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) {
-            opts.url = argv[++i];
-        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
-            opts.model = argv[++i];
-        } else if (strcmp(argv[i], "--key-env") == 0 && i + 1 < argc) {
-            opts.key_env = argv[++i];
-        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
-            opts.dir = argv[++i];
-        } else if (strcmp(argv[i], "--odd") == 0 && i + 1 < argc) {
-            opts.odd_path = argv[++i];
-        } else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) {
-            opts.max_ctx = (size_t)strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--max-workmem") == 0 && i + 1 < argc) {
-            opts.max_workmem = (size_t)strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--reserve-out") == 0 && i + 1 < argc) {
-            opts.reserve_out = (size_t)strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--blob-thresh") == 0 && i + 1 < argc) {
-            opts.blob_thresh = (size_t)strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
-            opts.max_steps = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
-            opts.timeout_sec = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--verbose") == 0) {
-            opts.verbose = true;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage();
             return 0;
-        } else {
+        }
+        if (!parse_common_opt(argc, argv, &i, &opts)) {
             fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
             return 2;
         }
     }
 
-    CompactCfg cfg;
-    compact_cfg_init(&cfg);
-    cfg.max_ctx_tokens = opts.max_ctx;
-    cfg.max_workmem_tokens = opts.max_workmem;
-    cfg.reserve_out_tokens = opts.reserve_out;
-    cfg.blob_threshold_bytes = opts.blob_thresh;
-    cfg.odd_path = opts.odd_path;
-    compact_cfg_clamp(&cfg);
-
-    Store s;
-    if (!store_open(&s, opts.dir)) {
-        fprintf(stderr, "error: cannot open store dir '%s'\n", opts.dir);
-        return 1;
-    }
-
-    TokenCalib calib;
-    calib_init(&calib);
-    TurnList turns;
-    turns_init(&turns);
-    CompactStats last_stats;
-    memset(&last_stats, 0, sizeof(last_stats));
+    bool had_prior = !opts.resume && session_exists(opts.dir);
+    RuntimeState rt;
+    if (!rt_open(&rt, &opts)) return 1;
 
     int rc = 0;
     if (opts.prompt) {
-        if (!run_agent_prompt(&s, &cfg, &calib, &opts, &turns, opts.prompt, opts.prompt, &last_stats)) {
-            rc = 1;
-        }
+        g_cancel = 0;
+        copy_single_line_utf8(rt.objective, sizeof(rt.objective), opts.prompt, strlen(opts.prompt));
+        PromptOutcome po = run_agent_prompt(&rt, &opts, opts.prompt, false, NULL, NULL);
+        rc = (po == PROMPT_OK) ? 0 : (po == PROMPT_CANCELLED ? 130 : 1);
     } else {
-        fprintf(stderr, "ZaiQ REPL (ctx<=%zu, workmem<=%zu, store=%s, model=%s). Commands: /wm /stats /mem <q> /pin <text> /quit\n",
-                cfg.max_ctx_tokens, cfg.max_workmem_tokens, opts.dir, opts.model);
-        char objective[512];
-        objective[0] = '\0';
+        fprintf(stderr,
+                "ZaiQ REPL (ctx<=%zu, workmem<=%zu, store=%s, model=%s).\n"
+                "Commands: /goal <obj>  /compact  /wm  /stats  /mem <q>  /pin <t>  /odd <f>  /model <id>  /resume  /quit\n",
+                rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.dir, rt.model_buf);
+        if (had_prior) {
+            fprintf(stderr, "[zaiq] existing session.jsonl detected (use --resume or /resume to load it)\n");
+        }
+
         char *line = NULL;
         size_t lcap = 0;
         for (;;) {
+            g_cancel = 0;
             fputs("zaiq> ", stderr);
             fflush(stderr);
             ssize_t n = getline(&line, &lcap, stdin);
-            if (n <= 0) break;
+            if (n < 0) {
+                if (g_cancel) {
+                    clearerr(stdin);
+                    fputc('\n', stderr);
+                    continue;
+                }
+                break;
+            }
             while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
             if (n == 0) continue;
             if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) break;
             if (strcmp(line, "/wm") == 0) {
                 Buf wm;
                 buf_init(&wm);
-                compact_build_workmem(&s, &cfg, &calib, &turns, objective, &wm);
+                compact_build_workmem(&rt.store, &rt.cfg, &rt.calib, &rt.turns, rt.objective, &wm);
                 printf("%s\n[est=%zu/%zu tokens]\n",
-                       wm.data ? wm.data : "", calib_est_tokens(&calib, wm.len), cfg.max_workmem_tokens);
+                       wm.data ? wm.data : "", calib_est_tokens(&rt.calib, wm.len), rt.cfg.max_workmem_tokens);
                 buf_free(&wm);
                 continue;
             }
             if (strcmp(line, "/stats") == 0) {
-                printf("ctx=%zu/%zu sys=%zu wm=%zu cat=%zu turns=%zu res=%zu kept=%zu dropped=%zu mem=%u blobs=%u bpt=%.2f\n",
-                       last_stats.total_tokens, cfg.max_ctx_tokens, last_stats.sys_tokens,
-                       last_stats.workmem_tokens, last_stats.catalog_tokens, last_stats.turns_tokens,
-                       last_stats.reserve_tokens, last_stats.kept_turns, last_stats.dropped_turns,
-                       store_mem_count(&s), store_blob_count(&s), calib.bytes_per_tok);
+                print_stats(&rt, &opts);
+                continue;
+            }
+            if (strcmp(line, "/compact") == 0) {
+                rt_roll(&rt, rt.goal_iters, "[ROLL] manual /compact to <=5K working memory");
+                puts("rolled working memory (pinned turns preserved).");
+                continue;
+            }
+            if (strcmp(line, "/resume") == 0) {
+                turns_free(&rt.turns);
+                turns_init(&rt.turns);
+                if (session_load(&rt.sess, &rt.turns,
+                                 rt.objective, sizeof(rt.objective),
+                                 rt.odd_buf, sizeof(rt.odd_buf),
+                                 &rt.calib, &rt.total_in_tok, &rt.total_out_tok, &rt.goal_iters)) {
+                    if (rt.odd_buf[0]) rt.cfg.odd_path = rt.odd_buf;
+                    printf("resumed: turns=%zu tok=%llu iters=%u\n",
+                           rt.turns.len, (unsigned long long)(rt.total_in_tok + rt.total_out_tok), rt.goal_iters);
+                } else {
+                    puts("error: failed to load session.jsonl");
+                }
+                continue;
+            }
+            if (strncmp(line, "/odd ", 5) == 0) {
+                copy_single_line_utf8(rt.odd_buf, sizeof(rt.odd_buf), line + 5, strlen(line + 5));
+                rt.cfg.odd_path = rt.odd_buf[0] ? rt.odd_buf : NULL;
+                session_append_meta(&rt.sess, rt.objective, rt.odd_buf, rt.calib.bytes_per_tok,
+                                    rt.total_in_tok, rt.total_out_tok, rt.goal_iters);
+                printf("odd=%s\n", rt.odd_buf[0] ? rt.odd_buf : "-");
+                continue;
+            }
+            if (strncmp(line, "/model ", 7) == 0) {
+                copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), line + 7, strlen(line + 7));
+                printf("model=%s\n", rt.model_buf);
                 continue;
             }
             if (strncmp(line, "/mem ", 5) == 0) {
                 uint64_t ids[16];
-                size_t found = store_mem_find(&s, line + 5, false, ids, 16);
+                size_t found = store_mem_find(&rt.store, line + 5, false, ids, 16);
                 for (size_t i = 0; i < found; i++) {
-                    const MemIdxEntry *e = store_mem_entry(&s, ids[i]);
+                    const MemIdxEntry *e = store_mem_entry(&rt.store, ids[i]);
                     if (e) {
                         printf("[M%llu%s] %s | %s | %ut — %s\n",
                                (unsigned long long)e->id,
@@ -405,21 +852,26 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strncmp(line, "/pin ", 5) == 0) {
                 char psum[180];
-                snprintf(psum, sizeof(psum), "[T%u] PIN: %.120s", turns.next_id, line + 5);
-                turns_push(&turns, TURN_USER, line + 5, psum, true, 0, NULL, NULL, NULL);
+                snprintf(psum, sizeof(psum), "[T%u] PIN: %.120s", rt.turns.next_id, line + 5);
+                rt_push_turn(&rt, TURN_USER, line + 5, psum, true, 0, NULL, NULL, NULL);
                 puts("pinned.");
                 continue;
             }
-            if (objective[0] == '\0') {
-                copy_single_line_utf8(objective, sizeof(objective), line, (size_t)n);
+            if (strncmp(line, "/goal ", 6) == 0) {
+                (void)run_goal_loop(&rt, &opts, line + 6);
+                continue;
             }
-            run_agent_prompt(&s, &cfg, &calib, &opts, &turns, objective, line, &last_stats);
+            if (rt.objective[0] == '\0') {
+                copy_single_line_utf8(rt.objective, sizeof(rt.objective), line, (size_t)n);
+            }
+            PromptOutcome po = run_agent_prompt(&rt, &opts, line, false, NULL, NULL);
+            if (po == PROMPT_CANCELLED) fputs("\n[zaiq] cancelled (state saved)\n", stderr);
+            else if (po == PROMPT_BUDGET) fprintf(stderr, "[zaiq] token budget reached\n");
         }
         free(line);
     }
 
-    turns_free(&turns);
-    store_close(&s);
+    rt_close(&rt);
     return rc;
 }
 
@@ -619,7 +1071,7 @@ static int cmd_bench(int argc, char **argv) {
     if (n < 10) n = 10;
     if (n > 200000) n = 200000;
 
-    char tmpdir[] = "/tmp/harn_bench_XXXXXX";
+    char tmpdir[] = "/tmp/zaiq_bench_XXXXXX";
     if (!mkdtemp(tmpdir)) {
         fprintf(stderr, "error: mkdtemp failed\n");
         return 1;
@@ -707,7 +1159,6 @@ static int cmd_bench(int argc, char **argv) {
     free(lats);
     free(ids);
 
-    /* Remove temporary benchmark directory */
     char p[4096];
     const char *files[] = { "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx" };
     for (size_t i = 0; i < 4; i++) {
@@ -719,6 +1170,7 @@ static int cmd_bench(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    install_sigint_handler();
     if (argc < 2) return cmd_chat(0, NULL);
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
@@ -726,11 +1178,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "chat") == 0)    return cmd_chat(argc - 2, argv + 2);
+    if (strcmp(cmd, "goal") == 0)    return cmd_goal(argc - 2, argv + 2);
     if (strcmp(cmd, "mem") == 0)     return cmd_mem(argc - 2, argv + 2);
     if (strcmp(cmd, "blob") == 0)    return cmd_blob(argc - 2, argv + 2);
     if (strcmp(cmd, "compact") == 0) return cmd_compact(argc - 2, argv + 2);
     if (strcmp(cmd, "bench") == 0)   return cmd_bench(argc - 2, argv + 2);
-    /* Allow bare flags like `zaiq -p "..." --url ...` */
     if (cmd[0] == '-') return cmd_chat(argc - 1, argv + 1);
     fprintf(stderr, "error: unknown command '%s' (try zaiq --help)\n", cmd);
     return 2;

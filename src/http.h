@@ -3,8 +3,11 @@
 
 #include "core.h"
 
+#include <signal.h>
+
 typedef struct {
     int  status;
+    int  retry_after_sec;
     Buf  body;
     char err[256];
 } HttpResp;
@@ -16,5 +19,12 @@ void http_resp_free(HttpResp *r);
 bool http_post_json(const char *url, const char *api_key,
                     const char *body, size_t body_len,
                     int timeout_sec, HttpResp *resp);
+
+/* Same transport with Retry-After / exponential-backoff retries on 429, 5xx, and transient errors. */
+bool http_post_json_retry(const char *url, const char *api_key,
+                          const char *body, size_t body_len,
+                          int timeout_sec, int max_retries,
+                          volatile sig_atomic_t *cancel_flag,
+                          HttpResp *resp);
 
 #endif

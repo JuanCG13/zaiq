@@ -73,6 +73,7 @@ void   compact_cfg_clamp(CompactCfg *cfg);
 
 void   turns_init(TurnList *tl);
 void   turns_free(TurnList *tl);
+void   turns_retain_pinned(TurnList *tl);
 bool   turns_push(TurnList *tl, TurnRole role, const char *content, const char *summary_ptr,
                   bool pinned, uint64_t blob_id, const char *tool_call_id,
                   const char *tool_name, const char *tool_calls_json);

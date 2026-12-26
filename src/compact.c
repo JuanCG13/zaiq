@@ -99,6 +99,24 @@ void turns_free(TurnList *tl) {
     tl->next_id = 1;
 }
 
+void turns_retain_pinned(TurnList *tl) {
+    if (!tl) return;
+    size_t w = 0;
+    for (size_t i = 0; i < tl->len; i++) {
+        if (tl->items[i].pinned) {
+            if (w != i) tl->items[w] = tl->items[i];
+            w++;
+        } else {
+            free(tl->items[i].content);
+            free(tl->items[i].summary_ptr);
+            free(tl->items[i].tool_call_id);
+            free(tl->items[i].tool_name);
+            free(tl->items[i].tool_calls_json);
+        }
+    }
+    tl->len = w;
+}
+
 bool turns_push(TurnList *tl, TurnRole role, const char *content, const char *summary_ptr,
                 bool pinned, uint64_t blob_id, const char *tool_call_id,
                 const char *tool_name, const char *tool_calls_json) {

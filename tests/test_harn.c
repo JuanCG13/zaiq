@@ -2,6 +2,7 @@
 #include "core.h"
 #include "http.h"
 #include "json.h"
+#include "session.h"
 #include "store.h"
 #include "tools.h"
 
@@ -30,7 +31,7 @@ static int g_fail = 0;
 static void rm_store_dir(const char *dir) {
     const char *names[] = {
         "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx",
-        "sample.txt", "feature.md", "huge_odd.md"
+        "session.jsonl", "sample.txt", "feature.md", "huge_odd.md"
     };
     char p[4096];
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -617,6 +618,173 @@ static void test_http_loopback_chunked_and_tool_loop(const char *dir) {
     g_pass++;
 }
 
+static void test_session_and_goal_tools(const char *dir) {
+    Session sess;
+    CHECK(session_open(&sess, dir), "session_open");
+    CHECK(session_append_meta(&sess, "Keep it fast", "odd/tasks/f.md", 3.7, 120, 45, 3), "append_meta");
+
+    TurnList tl;
+    turns_init(&tl);
+    turns_push(&tl, TURN_USER, "PINNED INVARIANT", "[T1] PIN", true, 0, NULL, NULL, NULL);
+    turns_push(&tl, TURN_USER, "noisy pre-roll turn", "[T2] noise", false, 0, NULL, NULL, NULL);
+    CHECK(session_append_turn(&sess, &tl.items[0]), "append_turn pinned");
+    CHECK(session_append_turn(&sess, &tl.items[1]), "append_turn noisy");
+    CHECK(session_append_roll(&sess, 3, "[ITER 3] rolled cleanly"), "append_roll");
+    turns_push(&tl, TURN_ASSISTANT, "post-roll answer", "[T3] ok", false, 0, NULL, NULL, NULL);
+    CHECK(session_append_turn(&sess, &tl.items[2]), "append_turn post-roll");
+    /* Simulate crash mid-line at EOF (session_append_* uses pwrite, leaving fd offset at 0). */
+    const char *partial = "{\"type\":\"turn\",\"turn_id\":99,\"con";
+    CHECK(lseek(sess.fd, 0, SEEK_END) >= 0 &&
+          write_all_fd(sess.fd, partial, strlen(partial)), "append partial crash line");
+    session_close(&sess);
+    turns_free(&tl);
+
+    CHECK(session_exists(dir), "session_exists");
+    CHECK(session_open(&sess, dir), "session reopen");
+    turns_init(&tl);
+    char obj[128] = {0}, odd[128] = {0};
+    TokenCalib calib;
+    calib_init(&calib);
+    uint64_t in_t = 0, out_t = 0;
+    uint32_t iters = 0;
+    CHECK(session_load(&sess, &tl, obj, sizeof(obj), odd, sizeof(odd), &calib, &in_t, &out_t, &iters),
+          "session_load");
+    CHECK(strcmp(obj, "Keep it fast") == 0 && strcmp(odd, "odd/tasks/f.md") == 0, "meta restored");
+    CHECK(in_t == 120 && out_t == 45 && iters == 3 && calib.bytes_per_tok > 3.6, "counters+bpt restored");
+    CHECK(tl.len == 3, "pinned + roll summary + post-roll turn retained (noisy dropped)");
+    CHECK(tl.items[0].pinned && strstr(tl.items[0].content, "PINNED INVARIANT"), "pinned survived roll");
+    CHECK(strstr(tl.items[1].content, "[ITER 3] rolled cleanly"), "roll summary present");
+    CHECK(strstr(tl.items[2].content, "post-roll answer"), "post-roll turn present");
+    /* Verify torn EOF tail was truncated on reopen so next append loads cleanly. */
+    TurnMsg extra;
+    memset(&extra, 0, sizeof(extra));
+    extra.turn_id = tl.next_id;
+    extra.role = TURN_USER;
+    extra.content = "after repair";
+    extra.summary_ptr = "[T4] after repair";
+    CHECK(session_append_turn(&sess, &extra), "append turn after torn-tail repair");
+    turns_free(&tl);
+    session_close(&sess);
+
+    CHECK(session_open(&sess, dir), "session reopen after repair append");
+    turns_init(&tl);
+    CHECK(session_load(&sess, &tl, obj, sizeof(obj), odd, sizeof(odd), &calib, &in_t, &out_t, &iters),
+          "session_load after repair append");
+    CHECK(tl.len == 4 && strcmp(tl.items[3].content, "after repair") == 0,
+          "appended turn after torn tail survived reload");
+    turns_free(&tl);
+    session_close(&sess);
+
+    /* Goal tools schema toggle + execution signals */
+    Buf s_chat, s_goal;
+    buf_init(&s_chat); buf_init(&s_goal);
+    tools_schema_json_ex(&s_chat, false);
+    tools_schema_json_ex(&s_goal, true);
+    CHECK(strstr(s_chat.data, "goal_done") == NULL, "chat schema omits goal tools");
+    CHECK(strstr(s_goal.data, "goal_done") && strstr(s_goal.data, "goal_blocked"), "goal schema includes goal tools");
+    buf_free(&s_chat); buf_free(&s_goal);
+
+    Store s;
+    CHECK(store_open(&s, dir), "store_open goal tools");
+    CompactCfg cfg;
+    compact_cfg_init(&cfg);
+    Buf out, stext;
+    buf_init(&out); buf_init(&stext);
+    uint64_t bid = 0;
+    bool err = false;
+    GoalSignal sig = GOAL_SIG_NONE;
+    const char *gd = "{\"summary\":\"all green\"}";
+    tools_execute_ex(&s, &cfg, "goal_done", gd, strlen(gd), &out, &bid, &err, &sig, &stext, NULL);
+    CHECK(!err && sig == GOAL_SIG_DONE && strcmp(stext.data, "all green") == 0, "goal_done signal");
+
+    buf_clear(&out); buf_clear(&stext); sig = GOAL_SIG_NONE;
+    const char *gb = "{\"reason\":\"missing token\"}";
+    tools_execute_ex(&s, &cfg, "goal_blocked", gb, strlen(gb), &out, &bid, &err, &sig, &stext, NULL);
+    CHECK(!err && sig == GOAL_SIG_BLOCKED && strcmp(stext.data, "missing token") == 0, "goal_blocked signal");
+
+    buf_free(&out); buf_free(&stext);
+    store_close(&s);
+    g_pass++;
+}
+
+static void test_http_retry_and_cancel(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0, "retry srv socket");
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0, "retry bind");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0, "retry getsockname");
+    CHECK(listen(srv, 4) == 0, "retry listen");
+
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork retry srv");
+    if (pid == 0) {
+        /* Req 1: 429 Retry-After: 1; Req 2: 200 OK; Req 3: 400 (must NOT retry -> no Req 4) */
+        for (int i = 0; i < 3; i++) {
+            int cfd = accept(srv, NULL, NULL);
+            if (cfd < 0) _exit(1);
+            char tmp[4096];
+            size_t got = 0, need = 0;
+            const char *hend = NULL;
+            while (got < sizeof(tmp) - 1) {
+                ssize_t rr = recv(cfd, tmp + got, sizeof(tmp) - 1 - got, 0);
+                if (rr <= 0) break;
+                got += (size_t)rr;
+                tmp[got] = '\0';
+                if (!hend) {
+                    hend = strstr(tmp, "\r\n\r\n");
+                    if (hend) {
+                        const char *cl = strcasestr(tmp, "Content-Length:");
+                        size_t bl = cl ? (size_t)strtoull(cl + 15, NULL, 10) : 0;
+                        need = (size_t)(hend + 4 - tmp) + bl;
+                    }
+                }
+                if (hend && got >= need) break;
+            }
+            const char *resp = (i == 0)
+                ? "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\n\r\nrate"
+                : (i == 1)
+                ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                : "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad";
+            send_all(cfd, resp, strlen(resp));
+            close(cfd);
+        }
+        close(srv);
+        _exit(0);
+    }
+    close(srv);
+
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/chat/completions", ntohs(addr.sin_port));
+
+    HttpResp r;
+    http_resp_init(&r);
+    CHECK(http_post_json_retry(url, NULL, "{}", 2, 5, 2, NULL, &r), "retry 429 succeeds");
+    CHECK(r.status == 200 && strcmp(r.body.data, "ok") == 0, "retry returned 200 body");
+    http_resp_free(&r);
+
+    http_resp_init(&r);
+    CHECK(http_post_json_retry(url, NULL, "{}", 2, 5, 3, NULL, &r), "400 returns immediately");
+    CHECK(r.status == 400 && strcmp(r.body.data, "bad") == 0, "400 was not retried");
+    http_resp_free(&r);
+
+    volatile sig_atomic_t cancel = 1;
+    http_resp_init(&r);
+    CHECK(!http_post_json_retry(url, NULL, "{}", 2, 5, 3, &cancel, &r), "pre-cancelled fails fast");
+    http_resp_free(&r);
+
+    int wst = 0;
+    waitpid(pid, &wst, 0);
+    CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "retry mock server exited cleanly");
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -626,7 +794,8 @@ int main(void) {
     char d3[] = "/tmp/harn_t3_XXXXXX";
     char d4[] = "/tmp/harn_t4_XXXXXX";
     char d5[] = "/tmp/harn_t5_XXXXXX";
-    if (!mkdtemp(d1) || !mkdtemp(d2) || !mkdtemp(d3) || !mkdtemp(d4) || !mkdtemp(d5)) {
+    char d6[] = "/tmp/harn_t6_XXXXXX";
+    if (!mkdtemp(d1) || !mkdtemp(d2) || !mkdtemp(d3) || !mkdtemp(d4) || !mkdtemp(d5) || !mkdtemp(d6)) {
         fprintf(stderr, "mkdtemp failed\n");
         return 1;
     }
@@ -636,12 +805,15 @@ int main(void) {
     test_compaction_invariants(d3);
     test_tools_execute(d4);
     test_http_loopback_chunked_and_tool_loop(d5);
+    test_session_and_goal_tools(d6);
+    test_http_retry_and_cancel();
 
     rm_store_dir(d1);
     rm_store_dir(d2);
     rm_store_dir(d3);
     rm_store_dir(d4);
     rm_store_dir(d5);
+    rm_store_dir(d6);
 
     printf("tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

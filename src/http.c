@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,12 +14,14 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HTTP_MAX_RESP_BYTES (16u * 1024u * 1024u)
 
 void http_resp_init(HttpResp *r) {
     r->status = 0;
+    r->retry_after_sec = 0;
     buf_init(&r->body);
     r->err[0] = '\0';
 }
@@ -28,6 +29,7 @@ void http_resp_init(HttpResp *r) {
 void http_resp_free(HttpResp *r) {
     buf_free(&r->body);
     r->status = 0;
+    r->retry_after_sec = 0;
     r->err[0] = '\0';
 }
 
@@ -63,6 +65,35 @@ static const char *find_last_substr(const char *hay, size_t hay_len, const char 
         if (memcmp(hay + i - 1u, needle, nlen) == 0) return hay + i - 1u;
     }
     return NULL;
+}
+
+static int parse_retry_after_val(const char *s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!isdigit((unsigned char)*s)) return 0;
+    long v = strtol(s, NULL, 10);
+    if (v <= 0) return 0;
+    if (v > 300) v = 300;
+    return (int)v;
+}
+
+static int header_retry_after(const char *hdrs, size_t hdr_len) {
+    size_t pos = 0;
+    while (pos < hdr_len) {
+        size_t end = pos;
+        while (end < hdr_len && hdrs[end] != '\n') end++;
+        size_t llen = end - pos;
+        if (llen >= 12 && strncasecmp(hdrs + pos, "Retry-After:", 12) == 0) {
+            char line[64];
+            size_t cl = llen - 12u;
+            if (cl > 63u) cl = 63u;
+            memcpy(line, hdrs + pos + 12u, cl);
+            line[cl] = '\0';
+            return parse_retry_after_val(line);
+        }
+        pos = (end < hdr_len) ? (end + 1u) : hdr_len;
+    }
+    return 0;
 }
 
 static bool parse_url(const char *url, ParsedUrl *u) {
@@ -198,7 +229,8 @@ static bool header_is_chunked(const char *hdrs, size_t hdr_len) {
 
 static bool post_http_posix(const ParsedUrl *u, const char *api_key,
                             const char *body, size_t body_len,
-                            int timeout_sec, HttpResp *resp) {
+                            int timeout_sec, volatile sig_atomic_t *cancel_flag,
+                            HttpResp *resp) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = SOCK_STREAM;
@@ -208,38 +240,52 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
         return false;
     }
 
+    uint64_t deadline = now_mono_ns() + (uint64_t)timeout_sec * 1000000000ULL;
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (cancel_flag && *cancel_flag) break;
         fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK, ai->ai_protocol);
         if (fd < 0) continue;
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) break;
         if (errno == EINPROGRESS) {
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            int pr = poll(&pfd, 1, timeout_sec * 1000);
-            if (pr > 0) {
-                int err = 0;
-                socklen_t elen = sizeof(err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+            bool connected = false;
+            while (now_mono_ns() < deadline) {
+                if (cancel_flag && *cancel_flag) break;
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                int pr = poll(&pfd, 1, 250);
+                if (pr > 0) {
+                    int err = 0;
+                    socklen_t elen = sizeof(err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                        connected = true;
+                    }
                     break;
                 }
+                if (pr < 0 && errno != EINTR) break;
             }
+            if (connected) break;
         }
         close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
 
+    if (cancel_flag && *cancel_flag) {
+        if (fd >= 0) close(fd);
+        snprintf(resp->err, sizeof(resp->err), "cancelled");
+        return false;
+    }
     if (fd < 0) {
         snprintf(resp->err, sizeof(resp->err), "connect failed to %.180s:%.15s", u->host, u->port);
         return false;
     }
 
+    struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     Buf req;
     buf_init(&req);
@@ -261,7 +307,11 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
         ok = buf_append_f(&req, "Authorization: Bearer %s\r\n", api_key);
     }
     if (ok) ok = buf_append_str(&req, "\r\n");
-    if (ok) ok = send_all_sock(fd, req.data, req.len) && send_all_sock(fd, body, body_len);
+    if (ok && body_len <= (1024u * 1024u)) {
+        ok = buf_append(&req, body, body_len) && send_all_sock(fd, req.data, req.len);
+    } else if (ok) {
+        ok = send_all_sock(fd, req.data, req.len) && send_all_sock(fd, body, body_len);
+    }
     buf_free(&req);
     if (!ok) {
         snprintf(resp->err, sizeof(resp->err), "send failed");
@@ -273,6 +323,33 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
     buf_init(&raw);
     char chunk[16384];
     for (;;) {
+        if (cancel_flag && *cancel_flag) {
+            snprintf(resp->err, sizeof(resp->err), "cancelled");
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+        uint64_t now = now_mono_ns();
+        if (now >= deadline) {
+            snprintf(resp->err, sizeof(resp->err), "timeout after %ds", timeout_sec);
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+        int rem_ms = (int)((deadline - now) / 1000000ULL);
+        if (rem_ms > 250) rem_ms = 250;
+
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            snprintf(resp->err, sizeof(resp->err), "poll failed: %s", strerror(errno));
+            buf_free(&raw);
+            close(fd);
+            return false;
+        }
+
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -308,6 +385,7 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
     if (sscanf(raw.data, "HTTP/%*d.%*d %d", &code) == 1) {
         resp->status = code;
     }
+    resp->retry_after_sec = header_retry_after(raw.data, hdr_len);
     const char *rbody = sep + 4;
     size_t rbody_len = raw.len - (size_t)(rbody - raw.data);
 
@@ -328,7 +406,8 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
 
 static bool post_https_curl(const char *url, const char *api_key,
                             const char *body, size_t body_len,
-                            int timeout_sec, HttpResp *resp) {
+                            int timeout_sec, volatile sig_atomic_t *cancel_flag,
+                            HttpResp *resp) {
     Buf cfg;
     buf_init(&cfg);
     bool cok = buf_append_str(&cfg, "header = \"Content-Type: application/json\"\n");
@@ -387,7 +466,7 @@ static bool post_https_curl(const char *url, const char *api_key,
             "curl", "-sS", "--max-time", to_buf,
             "-X", "POST", "-K", cfg_fd_path,
             "--data-binary", "@-",
-            "-w", "\n__ZAIQ_HTTP_STATUS:%{http_code}",
+            "-w", "\n__ZAIQ_HTTP_META:%{http_code}|%header{retry-after}",
             (char *)url, NULL
         };
         execvp("curl", argv);
@@ -398,17 +477,22 @@ static bool post_https_curl(const char *url, const char *api_key,
     close(in_pipe[0]);
     close(out_pipe[1]);
 
-    /* Write body and read stdout without deadlocking; kill child on timeout. */
+    /* Write body and read stdout without deadlocking; kill child on timeout or cancel. */
     fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     size_t woff = 0;
-    bool wopen = true, ropen = true, timed_out = false;
+    bool wopen = true, ropen = true, timed_out = false, cancelled = false;
     uint64_t deadline = now_mono_ns() + (uint64_t)(timeout_sec + 5) * 1000000000ULL;
     Buf raw;
     buf_init(&raw);
     char chunk[16384];
 
     while (wopen || ropen) {
+        if (cancel_flag && *cancel_flag) {
+            cancelled = true;
+            kill(pid, SIGKILL);
+            break;
+        }
         uint64_t now = now_mono_ns();
         if (now >= deadline) {
             timed_out = true;
@@ -416,7 +500,7 @@ static bool post_https_curl(const char *url, const char *api_key,
             break;
         }
         int rem_ms = (int)((deadline - now) / 1000000ULL);
-        if (rem_ms > 500) rem_ms = 500;
+        if (rem_ms > 250) rem_ms = 250;
 
         struct pollfd pfds[2];
         int nfds = 0;
@@ -477,24 +561,39 @@ static bool post_https_curl(const char *url, const char *api_key,
     if (ropen) close(out_pipe[0]);
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t wr;
+    do {
+        wr = waitpid(pid, &status, 0);
+        if (wr < 0 && errno == EINTR && cancel_flag && *cancel_flag) {
+            cancelled = true;
+            kill(pid, SIGKILL);
+        }
+    } while (wr < 0 && errno == EINTR);
 
+    if (cancelled) {
+        snprintf(resp->err, sizeof(resp->err), "cancelled");
+        buf_free(&raw);
+        return false;
+    }
     if (timed_out) {
         snprintf(resp->err, sizeof(resp->err), "curl timed out after %ds", timeout_sec);
         buf_free(&raw);
         return false;
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (wr != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         snprintf(resp->err, sizeof(resp->err), "curl exited %d",
                  WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         buf_free(&raw);
         return false;
     }
 
-    const char *marker = "\n__ZAIQ_HTTP_STATUS:";
+    const char *marker = "\n__ZAIQ_HTTP_META:";
     const char *found = raw.data ? find_last_substr(raw.data, raw.len, marker) : NULL;
     if (found) {
-        resp->status = atoi(found + strlen(marker));
+        const char *meta = found + strlen(marker);
+        resp->status = atoi(meta);
+        const char *bar = strchr(meta, '|');
+        if (bar) resp->retry_after_sec = parse_retry_after_val(bar + 1);
         buf_append(&resp->body, raw.data, (size_t)(found - raw.data));
     } else {
         buf_append(&resp->body, raw.data ? raw.data : "", raw.len);
@@ -503,12 +602,34 @@ static bool post_https_curl(const char *url, const char *api_key,
     return true;
 }
 
-bool http_post_json(const char *url, const char *api_key,
-                    const char *body, size_t body_len,
-                    int timeout_sec, HttpResp *resp) {
+static bool is_retryable_status(int status) {
+    return status == 429 || status == 500 || status == 502 ||
+           status == 503 || status == 504;
+}
+
+static bool sleep_interruptible_ms(int ms, volatile sig_atomic_t *cancel_flag) {
+    int rem = ms;
+    while (rem > 0) {
+        if (cancel_flag && *cancel_flag) return false;
+        int step = rem > 100 ? 100 : rem;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)step * 1000000L };
+        nanosleep(&ts, NULL);
+        rem -= step;
+    }
+    return !(cancel_flag && *cancel_flag);
+}
+
+bool http_post_json_retry(const char *url, const char *api_key,
+                          const char *body, size_t body_len,
+                          int timeout_sec, int max_retries,
+                          volatile sig_atomic_t *cancel_flag,
+                          HttpResp *resp) {
     if (!url || !resp) return false;
     if (timeout_sec <= 0) timeout_sec = 60;
     if (timeout_sec > 3600) timeout_sec = 3600;
+    if (max_retries < 0) max_retries = 0;
+    if (max_retries > 8) max_retries = 8;
+
     if (has_bad_header_chars(api_key)) {
         snprintf(resp->err, sizeof(resp->err), "invalid control character or whitespace in api key");
         return false;
@@ -518,8 +639,40 @@ bool http_post_json(const char *url, const char *api_key,
         snprintf(resp->err, sizeof(resp->err), "unsupported or invalid url: %.128s", url);
         return false;
     }
-    if (u.is_https) {
-        return post_https_curl(url, api_key, body, body_len, timeout_sec, resp);
+
+    for (int attempt = 0; attempt <= max_retries; attempt++) {
+        http_resp_free(resp);
+        http_resp_init(resp);
+        bool ok = u.is_https
+            ? post_https_curl(url, api_key, body, body_len, timeout_sec, cancel_flag, resp)
+            : post_http_posix(&u, api_key, body, body_len, timeout_sec, cancel_flag, resp);
+
+        if (cancel_flag && *cancel_flag) return false;
+        if (ok && !is_retryable_status(resp->status)) return true;
+        if (attempt == max_retries) return ok;
+
+        int delay_ms = 0;
+        if (ok && resp->retry_after_sec > 0) {
+            delay_ms = resp->retry_after_sec * 1000;
+            if (delay_ms > 60000) delay_ms = 60000;
+        } else {
+            int base = (1 << (attempt < 5 ? attempt : 5)) * 1000;
+            if (base > 30000) base = 30000;
+            delay_ms = base + (int)(now_mono_ns() % 500u);
+        }
+
+        fprintf(stderr, "[zaiq] retry %d/%d after %s (status=%d) in %dms\n",
+                attempt + 1, max_retries, ok ? "http" : resp->err, resp->status, delay_ms);
+        if (!sleep_interruptible_ms(delay_ms, cancel_flag)) {
+            snprintf(resp->err, sizeof(resp->err), "cancelled");
+            return false;
+        }
     }
-    return post_http_posix(&u, api_key, body, body_len, timeout_sec, resp);
+    return false;
+}
+
+bool http_post_json(const char *url, const char *api_key,
+                    const char *body, size_t body_len,
+                    int timeout_sec, HttpResp *resp) {
+    return http_post_json_retry(url, api_key, body, body_len, timeout_sec, 0, NULL, resp);
 }

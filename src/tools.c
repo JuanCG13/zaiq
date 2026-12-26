@@ -16,7 +16,7 @@
 
 #define SHELL_MAX_CAPTURE (1024u * 1024u)
 
-void tools_schema_json(Buf *out) {
+void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
     buf_append_str(out,
         "["
         "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
@@ -79,15 +79,43 @@ void tools_schema_json(Buf *out) {
         "\"path\":{\"type\":\"string\"},"
         "\"entry\":{\"type\":\"string\"}"
         "},\"required\":[\"path\",\"entry\"]}}}"
-        "]"
     );
+    if (include_goal_tools) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"goal_done\","
+            "\"description\":\"Declare the active goal complete once verified. Harness runs --verify-cmd if configured.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"summary\":{\"type\":\"string\"}"
+            "},\"required\":[\"summary\"]}}},"
+
+            "{\"type\":\"function\",\"function\":{\"name\":\"goal_blocked\","
+            "\"description\":\"Pause the active goal when blocked by a missing secret, human decision, or unreachable dependency.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"reason\":{\"type\":\"string\"}"
+            "},\"required\":[\"reason\"]}}}"
+        );
+    }
+    buf_append_ch(out, ']');
 }
 
-static bool run_shell_capture(const char *cmd, int timeout_sec, Buf *raw_out, int *exit_code_out, bool *timed_out) {
+void tools_schema_json(Buf *out) {
+    tools_schema_json_ex(out, false);
+}
+
+static bool run_shell_capture(const char *cmd, int timeout_sec,
+                              volatile sig_atomic_t *cancel_flag,
+                              Buf *raw_out, int *exit_code_out,
+                              bool *timed_out, bool *cancelled) {
     if (timeout_sec <= 0) timeout_sec = 30;
     if (timeout_sec > 120) timeout_sec = 120;
     *timed_out = false;
+    *cancelled = false;
     *exit_code_out = -1;
+
+    if (cancel_flag && *cancel_flag) {
+        *cancelled = true;
+        return true;
+    }
 
     int pfd[2];
     if (pipe(pfd) != 0) return false;
@@ -114,8 +142,16 @@ static bool run_shell_capture(const char *cmd, int timeout_sec, Buf *raw_out, in
     uint64_t deadline = now_mono_ns() + (uint64_t)timeout_sec * 1000000000ULL;
     char chunk[8192];
     bool truncated = false;
+    bool pipe_open = true;
+    bool reaped = false;
+    int st = 0;
 
     for (;;) {
+        if (cancel_flag && *cancel_flag) {
+            *cancelled = true;
+            kill(-pid, SIGKILL);
+            break;
+        }
         uint64_t now = now_mono_ns();
         if (now >= deadline) {
             *timed_out = true;
@@ -123,30 +159,60 @@ static bool run_shell_capture(const char *cmd, int timeout_sec, Buf *raw_out, in
             break;
         }
         int rem_ms = (int)((deadline - now) / 1000000ULL);
-        if (rem_ms > 200) rem_ms = 200;
+        if (rem_ms > 50) rem_ms = 50;
 
-        struct pollfd f = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&f, 1, rem_ms);
-        if (pr > 0 && (f.revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(pfd[0], chunk, sizeof(chunk));
-            if (n > 0) {
-                if (raw_out->len + (size_t)n <= SHELL_MAX_CAPTURE) {
-                    buf_append(raw_out, chunk, (size_t)n);
-                } else {
-                    truncated = true;
+        if (pipe_open) {
+            struct pollfd f = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+            int pr = poll(&f, 1, rem_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr > 0 && (f.revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t n = read(pfd[0], chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (raw_out->len + (size_t)n <= SHELL_MAX_CAPTURE) {
+                        buf_append(raw_out, chunk, (size_t)n);
+                    } else {
+                        truncated = true;
+                    }
+                } else if (n == 0) {
+                    close(pfd[0]);
+                    pfd[0] = -1;
+                    pipe_open = false;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    close(pfd[0]);
+                    pfd[0] = -1;
+                    pipe_open = false;
                 }
-            } else if (n == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            }
+        } else {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) {
+                reaped = true;
                 break;
             }
+            if (w < 0 && errno != EINTR) break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)rem_ms * 1000000L };
+            nanosleep(&ts, NULL);
         }
     }
-    close(pfd[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
+    if (pipe_open) close(pfd[0]);
+    pid_t wr = reaped ? pid : -1;
+    while (!reaped) {
+        wr = waitpid(pid, &st, 0);
+        if (wr == pid) {
+            reaped = true;
+            break;
+        }
+        if (wr < 0 && errno == EINTR) {
+            if (cancel_flag && *cancel_flag) {
+                *cancelled = true;
+                kill(-pid, SIGKILL);
+            }
+            continue;
+        }
+        break;
+    }
     if (truncated) buf_append_str(raw_out, "\n[capture truncated at 1 MiB]\n");
-    if (!*timed_out) {
+    if (!*timed_out && !*cancelled && reaped && wr == pid) {
         *exit_code_out = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
     }
     return true;
@@ -206,11 +272,18 @@ static bool append_odd_log_entry(const char *path, const char *entry) {
     return ok;
 }
 
-bool tools_execute(Store *s, const CompactCfg *cfg,
-                   const char *name, const char *args_json, size_t args_len,
-                   Buf *out, uint64_t *blob_id_out, bool *is_err_out) {
+bool tools_append_odd_log(const char *path, const char *entry) {
+    return append_odd_log_entry(path, entry);
+}
+
+bool tools_execute_ex(Store *s, const CompactCfg *cfg,
+                      const char *name, const char *args_json, size_t args_len,
+                      Buf *out, uint64_t *blob_id_out, bool *is_err_out,
+                      GoalSignal *sig_out, Buf *sig_text_out,
+                      volatile sig_atomic_t *cancel_flag) {
     if (blob_id_out) *blob_id_out = 0;
     if (is_err_out) *is_err_out = false;
+    if (sig_out) *sig_out = GOAL_SIG_NONE;
 
     Arena a;
     arena_init(&a, 16384u);
@@ -278,13 +351,17 @@ bool tools_execute(Store *s, const CompactCfg *cfg,
             buf_init(&raw);
             int code = -1;
             bool timed_out = false;
-            if (!run_shell_capture(cmd, tsec, &raw, &code, &timed_out)) {
+            bool cancelled = false;
+            if (!run_shell_capture(cmd, tsec, cancel_flag, &raw, &code, &timed_out, &cancelled)) {
                 buf_append_str(out, "error: failed to execute command");
                 *is_err_out = true;
             } else {
                 Buf full;
                 buf_init(&full);
-                if (timed_out) {
+                if (cancelled) {
+                    buf_append_str(&full, "cancelled by signal\n");
+                    *is_err_out = true;
+                } else if (timed_out) {
                     buf_append_f(&full, "timeout after %ds\n", tsec);
                     *is_err_out = true;
                 } else {
@@ -382,6 +459,26 @@ bool tools_execute(Store *s, const CompactCfg *cfg,
         } else {
             buf_append_f(out, "ok: appended log entry to %s", path);
         }
+    } else if (strcmp(name, "goal_done") == 0) {
+        const char *summary = json_get_str(args, "summary", "");
+        if (!summary[0]) {
+            buf_append_str(out, "error: missing summary");
+            *is_err_out = true;
+        } else {
+            if (sig_out) *sig_out = GOAL_SIG_DONE;
+            if (sig_text_out) buf_append_str(sig_text_out, summary);
+            buf_append_f(out, "signal: goal_done recorded (%s)", summary);
+        }
+    } else if (strcmp(name, "goal_blocked") == 0) {
+        const char *reason = json_get_str(args, "reason", "");
+        if (!reason[0]) {
+            buf_append_str(out, "error: missing reason");
+            *is_err_out = true;
+        } else {
+            if (sig_out) *sig_out = GOAL_SIG_BLOCKED;
+            if (sig_text_out) buf_append_str(sig_text_out, reason);
+            buf_append_f(out, "signal: goal_blocked recorded (%s)", reason);
+        }
     } else {
         buf_append_f(out, "error: unknown tool '%s'", name);
         *is_err_out = true;
@@ -389,4 +486,10 @@ bool tools_execute(Store *s, const CompactCfg *cfg,
 
     arena_free(&a);
     return true;
+}
+
+bool tools_execute(Store *s, const CompactCfg *cfg,
+                   const char *name, const char *args_json, size_t args_len,
+                   Buf *out, uint64_t *blob_id_out, bool *is_err_out) {
+    return tools_execute_ex(s, cfg, name, args_json, args_len, out, blob_id_out, is_err_out, NULL, NULL, NULL);
 }

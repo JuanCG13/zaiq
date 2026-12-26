@@ -3,11 +3,11 @@ CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshad
 DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
 
 BUILD   := build
-LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c
+LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c
 CLI_SRC := src/main.c
 TST_SRC := tests/test_harn.c
 
-LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h
+LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h
 
 .PHONY: all test asan bench clean
 

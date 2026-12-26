@@ -3,10 +3,27 @@
 
 #include "compact.h"
 
+#include <signal.h>
+
+typedef enum {
+    GOAL_SIG_NONE = 0,
+    GOAL_SIG_DONE,
+    GOAL_SIG_BLOCKED
+} GoalSignal;
+
 void tools_schema_json(Buf *out);
+void tools_schema_json_ex(Buf *out, bool include_goal_tools);
 
 bool tools_execute(Store *s, const CompactCfg *cfg,
                    const char *name, const char *args_json, size_t args_len,
                    Buf *out, uint64_t *blob_id_out, bool *is_err_out);
+
+bool tools_execute_ex(Store *s, const CompactCfg *cfg,
+                      const char *name, const char *args_json, size_t args_len,
+                      Buf *out, uint64_t *blob_id_out, bool *is_err_out,
+                      GoalSignal *sig_out, Buf *sig_text_out,
+                      volatile sig_atomic_t *cancel_flag);
+
+bool tools_append_odd_log(const char *path, const char *entry);
 
 #endif
