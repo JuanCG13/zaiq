@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build portable release binary
+        run: make OPT="-O3"
+
+      - name: Run unit and E2E test suite
+        run: make test
+
+      - name: Run ASan + UBSan + LSan suite
+        run: make asan
+
+      - name: Smoke check CLI version and benchmark
+        run: |
+          ./build/zaiq --version
+          ./build/zaiq bench --n 2000

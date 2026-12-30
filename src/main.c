@@ -219,6 +219,34 @@ typedef enum {
     PROMPT_GOAL_BLOCKED
 } PromptOutcome;
 
+static bool bin_in_path(const char *bin) {
+    if (!bin || !bin[0]) return false;
+    if (strchr(bin, '/') != NULL) return access(bin, X_OK) == 0;
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) return false;
+    size_t blen = strlen(bin);
+    const char *p = path;
+    while (*p) {
+        const char *sep = strchr(p, ':');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        char cand[4096];
+        if (dlen == 0) {
+            if (blen + 2u < sizeof(cand)) {
+                snprintf(cand, sizeof(cand), "./%s", bin);
+                if (access(cand, X_OK) == 0) return true;
+            }
+        } else if (dlen + 1u + blen < sizeof(cand)) {
+            memcpy(cand, p, dlen);
+            cand[dlen] = '/';
+            memcpy(cand + dlen + 1u, bin, blen + 1u);
+            if (access(cand, X_OK) == 0) return true;
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+    return false;
+}
+
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
     const char *env_prov = getenv("ZAIQ_PROVIDER");
@@ -226,7 +254,9 @@ static void opts_init(CliOpts *o) {
     const char *env_mod  = getenv("ZAIQ_MODEL");
     const char *zaiq_key = getenv("ZAIQ_API_KEY");
     const char *or_key   = getenv("OPENROUTER_API_KEY");
-    o->provider = PROVIDER_AGY;
+    const char *env_agy  = getenv("ZAIQ_AGY_BIN");
+    const char *agy_bin  = (env_agy && env_agy[0]) ? env_agy : "agy";
+    o->provider = PROVIDER_OPENROUTER;
     if (env_prov && env_prov[0]) {
         ProviderKind pk;
         if (!parse_provider(env_prov, &pk)) {
@@ -237,6 +267,8 @@ static void opts_init(CliOpts *o) {
         o->provider_explicit = true;
     } else if (env_url && env_url[0]) {
         o->provider = PROVIDER_OPENROUTER;
+    } else if (bin_in_path(agy_bin)) {
+        o->provider = PROVIDER_AGY;
     }
     o->url         = (env_url && env_url[0]) ? env_url : OPENROUTER_DEFAULT_URL;
     o->model       = (env_mod && env_mod[0]) ? env_mod : NULL;
@@ -266,7 +298,7 @@ static void opts_finalize(CliOpts *o) {
 
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.9)\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v" ZAIQ_VERSION ")\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
@@ -281,6 +313,7 @@ static void print_usage(void) {
         "  zaiq blob get <id|B#> [--offset N] [--len N] [--dir D]\n"
         "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
         "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
+        "  zaiq --version | -V                    Print ZaiQ version\n"
         "\n"
         "Chat / goal options:\n"
         "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
@@ -2152,6 +2185,15 @@ static int cmd_chat(int argc, char **argv) {
         ui_banner(&rt.ui, provider_name(rt.provider), rt.model_buf, opts.dir,
                   rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
                   rt.odd_buf, had_prior);
+        if (rt.provider == PROVIDER_OPENROUTER &&
+            strcmp(opts.url, OPENROUTER_DEFAULT_URL) == 0) {
+            const char *k = (opts.key_env && opts.key_env[0]) ? getenv(opts.key_env) : NULL;
+            if (!k || !k[0]) {
+                ui_warn(&rt.ui,
+                        "no API key detected (export OPENROUTER_API_KEY=... or ZAIQ_API_KEY=..., "
+                        "pass --url <local-endpoint>, or install 'agy')");
+            }
+        }
         if (rt.recovered_interrupted && rt.objective[0]) {
             char imsg[240];
             copy_single_line_utf8(imsg, sizeof(imsg), rt.objective, strlen(rt.objective));
@@ -3076,6 +3118,10 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
         print_usage();
+        return 0;
+    }
+    if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0 || strcmp(cmd, "version") == 0) {
+        printf("zaiq %s\n", ZAIQ_VERSION);
         return 0;
     }
     if (strcmp(cmd, "chat") == 0)     return cmd_chat(argc - 2, argv + 2);

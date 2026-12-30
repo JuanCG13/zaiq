@@ -1,5 +1,6 @@
 CC      ?= gcc
-CFLAGS  := -std=c11 -D_GNU_SOURCE -O3 -march=native -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
+OPT     ?= -O3 -march=native
+CFLAGS  := -std=c11 -D_GNU_SOURCE $(OPT) -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
 DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer
 
 PREFIX  ?= $(HOME)/.local

@@ -1464,8 +1464,8 @@ void ui_banner(const UiState *ui, const char *provider, const char *model,
 
     const char *prov = (provider && provider[0]) ? provider : "agy";
     char l1_vis[128], l1_sty[256];
-    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.9   %s · yolo · live steer", prov);
-    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.9%s   %s%s%s %s· yolo · live steer%s",
+    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v" ZAIQ_VERSION "   %s · yolo · live steer", prov);
+    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v" ZAIQ_VERSION "%s   %s%s%s %s· yolo · live steer%s",
              col(c, C_BOLD), col(c, C_ICE), col(c, C_RESET),
              col(c, C_BLUE), col(c, C_RESET),
              col(c, C_ICE), prov, col(c, C_RESET),

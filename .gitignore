@@ -1,2 +1,5 @@
 build/
 .zaiq/
+*.o
+*.idx
+.DS_Store
