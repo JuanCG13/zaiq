@@ -12,6 +12,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 typedef struct {
     pid_t    pid;
@@ -152,11 +155,22 @@ static void resolve_zaiq_bin(const SubagentCfg *cfg, char *dst, size_t dst_cap) 
         copy_single_line_utf8(dst, dst_cap, env_bin, strlen(env_bin));
         return;
     }
+#ifdef __APPLE__
+    char raw_exe[4096];
+    uint32_t sz = (uint32_t)sizeof(raw_exe);
+    if (_NSGetExecutablePath(raw_exe, &sz) == 0) {
+        char resolved[4096];
+        const char *src = realpath(raw_exe, resolved) ? resolved : raw_exe;
+        copy_single_line_utf8(dst, dst_cap, src, strlen(src));
+        return;
+    }
+#else
     ssize_t n = readlink("/proc/self/exe", dst, dst_cap - 1u);
     if (n > 0) {
         dst[n] = '\0';
         return;
     }
+#endif
     copy_single_line_utf8(dst, dst_cap, "zaiq", 4u);
 }
 
@@ -208,11 +222,11 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
 
     int out_p[2] = { -1, -1 };
     int err_p[2] = { -1, -1 };
-    if (pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0) {
+    if (!pipe_cloexec(out_p, false) || !pipe_cloexec(err_p, false)) {
         buf_free(&brief);
         if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
         if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
-        snprintf(res->err, sizeof(res->err), "pipe2 failed: %s", strerror(errno));
+        snprintf(res->err, sizeof(res->err), "pipe failed: %s", strerror(errno));
         res->state = SUB_STATE_ERR;
         return false;
     }

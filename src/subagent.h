@@ -35,7 +35,7 @@ typedef struct {
 } SubagentSpec;
 
 typedef struct {
-    const char *zaiq_bin;     /* Optional override; NULL resolves ZAIQ_BIN -> /proc/self/exe -> "zaiq". */
+    const char *zaiq_bin;     /* Optional override; NULL resolves ZAIQ_BIN -> self executable -> "zaiq". */
     const char *provider;     /* "agy" or "openrouter" */
     const char *model;        /* Default worker model */
     const char *effort;       /* Optional agy effort */

@@ -441,7 +441,7 @@ static bool run_cmd_capture(char *const argv[], size_t max_bytes, int timeout_ms
     if (found_bin_out) *found_bin_out = true;
     buf_clear(out);
     int out_p[2] = { -1, -1 };
-    if (pipe2(out_p, O_CLOEXEC) != 0) return false;
+    if (!pipe_cloexec(out_p, false)) return false;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -558,6 +558,63 @@ bool image_attach_clipboard(HarnImageList *list, const char *store_dir,
     bool ok = false;
     bool tried_backend = false;
 
+#ifdef __APPLE__
+    {
+        bool found_bin = false;
+        char *pp_argv[] = { "pngpaste", "-", NULL };
+        if (run_cmd_capture(pp_argv, HARN_IMG_MAX_BYTES, 4000, &data, &found_bin)) {
+            tried_backend = true;
+            ok = save_image_bytes(list, store_dir, (const unsigned char *)data.data, data.len,
+                                  "clipboard.png", "clipboard", err_out, err_cap);
+            goto done;
+        }
+        if (found_bin) tried_backend = true;
+
+        /* Native macOS fallback via osascript (no extra Homebrew packages needed). */
+        char tmpl[] = "/tmp/zaiq_clip_XXXXXX";
+        int tfd = mkstemp(tmpl);
+        if (tfd >= 0) {
+            close(tfd);
+            char script[512];
+            snprintf(script, sizeof(script),
+                     "set f to open for access POSIX file \"%s\" with write permission\n"
+                     "try\nset eof f to 0\nwrite (the clipboard as «class PNGf») to f\n"
+                     "close access f\non error\nclose access f\nerror number -128\nend try",
+                     tmpl);
+            char *osa_argv[] = { "osascript", "-e", script, NULL };
+            Buf osa_out;
+            buf_init(&osa_out);
+            bool osa_bin = false;
+            (void)run_cmd_capture(osa_argv, 1024u, 3000, &osa_out, &osa_bin);
+            buf_free(&osa_out);
+            if (osa_bin) tried_backend = true;
+            struct stat st;
+            if (stat(tmpl, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= HARN_IMG_MAX_BYTES) {
+                bool trunc = false;
+                data.len = 0;
+                bool read_ok = read_file_all(tmpl, &data, HARN_IMG_MAX_BYTES, &trunc) && !trunc && data.len > 0;
+                unlink(tmpl);
+                if (read_ok) {
+                    ok = save_image_bytes(list, store_dir, (const unsigned char *)data.data, data.len,
+                                          "clipboard.png", "clipboard", err_out, err_cap);
+                    if (ok) goto done;
+                }
+            } else {
+                unlink(tmpl);
+            }
+        }
+        char *pb_argv[] = { "pbpaste", NULL };
+        bool pb_bin = false;
+        if (run_cmd_capture(pb_argv, 8192u, 2000, &data, &pb_bin) && data.data &&
+            image_looks_like_path_or_uri(data.data)) {
+            tried_backend = true;
+            ok = image_attach_file(list, store_dir, data.data, "clipboard", err_out, err_cap);
+            goto done;
+        }
+        if (pb_bin) tried_backend = true;
+    }
+#endif
+
     if (wl && wl[0]) {
         bool found_bin = false;
         char *list_argv[] = { "wl-paste", "--list-types", NULL };
@@ -631,7 +688,11 @@ bool image_attach_clipboard(HarnImageList *list, const char *store_dir,
 
     if (err_out && err_cap) {
         if (!tried_backend) {
+#ifdef __APPLE__
+            snprintf(err_out, err_cap, "no clipboard image tool found (install pngpaste via Homebrew, or use /image <path>)");
+#else
             snprintf(err_out, err_cap, "no clipboard image tool found (install wl-clipboard or xclip, or use /image <path>)");
+#endif
         } else {
             snprintf(err_out, err_cap, "clipboard does not contain an image (PNG/JPEG/GIF/WebP) or image path");
         }

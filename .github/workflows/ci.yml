@@ -7,7 +7,11 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,10 +22,13 @@ jobs:
       - name: Run unit and E2E test suite
         run: make test
 
-      - name: Run ASan + UBSan + LSan suite
+      - name: Run ASan + UBSan suite
         run: make asan
 
-      - name: Smoke check CLI version and benchmark
+      - name: Smoke check CLI, benchmark, and install targets
         run: |
+          sh -n install.sh
           ./build/zaiq --version
           ./build/zaiq bench --n 2000
+          make install PREFIX=/tmp/zaiq-ci
+          /tmp/zaiq-ci/bin/zaiq --version

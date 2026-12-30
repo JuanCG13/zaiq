@@ -1,7 +1,19 @@
-CC      ?= gcc
-OPT     ?= -O3 -march=native
-CFLAGS  := -std=c11 -D_GNU_SOURCE $(OPT) -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
-DEBUG_CFLAGS := -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+  CC       ?= cc
+  OPT      ?= -O3
+  OS_DEFS  := -D_DARWIN_C_SOURCE
+  ASAN_ENV := ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+else
+  CC       ?= gcc
+  OPT      ?= -O3 -march=native
+  OS_DEFS  := -D_GNU_SOURCE
+  ASAN_ENV := ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+endif
+
+CFLAGS       := -std=c11 $(OS_DEFS) $(OPT) -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
+DEBUG_CFLAGS := -std=c11 $(OS_DEFS) -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer
 
 PREFIX  ?= $(HOME)/.local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
@@ -33,13 +45,14 @@ test: $(BUILD)/test_harn
 	./$(BUILD)/test_harn
 
 asan: $(BUILD)/test_harn_asan
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_harn_asan
+	$(ASAN_ENV) ./$(BUILD)/test_harn_asan
 
 bench: $(BUILD)/zaiq
 	./$(BUILD)/zaiq bench --n 10000
 
 install: $(BUILD)/zaiq
-	install -Dm755 $(BUILD)/zaiq $(BINDIR)/zaiq
+	mkdir -p $(BINDIR)
+	install -m 755 $(BUILD)/zaiq $(BINDIR)/zaiq
 
 uninstall:
 	rm -f $(BINDIR)/zaiq

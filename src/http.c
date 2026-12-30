@@ -19,6 +19,10 @@
 
 #define HTTP_MAX_RESP_BYTES (16u * 1024u * 1024u)
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 void http_resp_init(HttpResp *r) {
     r->status = 0;
     r->retry_after_sec = 0;

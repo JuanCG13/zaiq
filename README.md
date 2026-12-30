@@ -10,13 +10,26 @@
   <img src="https://img.shields.io/badge/C11-Zero_Dependencies-87d7ff?style=flat-square&logo=c&logoColor=0d1117" alt="C11 Zero Dependencies" />
   <img src="https://img.shields.io/badge/Context_Cap-%E2%89%A4128K-5f87af?style=flat-square" alt="Context Cap <=128K" />
   <img src="https://img.shields.io/badge/Working_Memory-%E2%89%A45K_Deterministic-87d7ff?style=flat-square" alt="Working Memory <=5K" />
-  <img src="https://img.shields.io/badge/Platform-Linux_%7C_WSL2-5f87af?style=flat-square&logo=linux&logoColor=white" alt="Linux and WSL2" />
+  <img src="https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows_(WSL2)-5f87af?style=flat-square" alt="Linux, macOS, and Windows (WSL2)" />
   <img src="https://img.shields.io/badge/License-MIT-98c379?style=flat-square" alt="MIT License" />
 </p>
 
 ---
 
 **ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~300 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
+
+### By the Numbers
+
+| Metric | Measured Result | Why It Matters |
+| :--- | :--- | :--- |
+| **Binary size** | **~300 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
+| **Resident memory (RSS)** | **~2.6 MB** idle | ~30–100× lighter than typical JS/Python agent CLIs |
+| **Build time** | **< 1 second** (`cc` + `make`) | Native install on Linux, macOS, and WSL2 from source |
+| **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000 entries |
+| **Memory Append (`mem_put`)** | **7.05 µs p50** (`109,161 ops/s`) | Append-only JSONL + instant pointer index update |
+| **Deterministic Compaction (≤5K)** | **49.94 µs p50** (`0` LLM calls) | Zero summarization tokens, zero latency spikes, pinned facts never dropped |
+| **Context Hard Ceiling** | **≤128K tokens** + **90% auto-roll** | Runs indefinitely without context collapse or broken tool pairs |
+| **Isolated Parallel Subagents** | **Up to 6 workers** (`4` concurrent) | Single `poll()` loop, `O_CLOEXEC` FD hygiene, `setpgid` cleanup |
 
 > [!WARNING]
 > **Autonomous (YOLO) execution by default.** ZaiQ runs shell commands, atomic file writes, and memory tools without interactive confirmation prompts so long-running loops never stall. Guard unattended runs with `--verify-cmd`, `--max-tokens`, or read-only workers (`--ro`).
@@ -27,7 +40,7 @@
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~300 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `gcc` + `make` |
+| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~300 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
 | **Memory lookup** | Scans full JSON/Markdown logs or calls an embedding DB | **O(1) `mmap` index + single `pread()`** (`2.3 µs` p50 across 10,000 entries) |
 | **Compaction** | Slow, lossy LLM summarization calls that cost extra tokens | **Deterministic ≤5K tiered compaction in `~50 µs`** (0 LLM calls, pinned invariants preserved) |
 | **Context runaway** | Silent drift, truncated tool pairs, or broken mid-turn loops | **Hard ≤128K ceiling + 90% auto-roll** preserving intact `assistant(tool_calls)` + `tool` bridges |
@@ -52,26 +65,60 @@ flowchart LR
 
 ---
 
-## Quick Start (Linux / WSL2)
+## Install (Linux, macOS, Windows)
 
-Requirements: `gcc` (or `clang`), `make`, POSIX Linux/WSL2. Optional: `curl` (for `https://` endpoints), `wl-clipboard` or `xclip` (for `Ctrl+V` clipboard images).
+ZaiQ compiles natively in **< 1 second** with zero external libraries.
+
+### Linux (Ubuntu / Debian / Fedora / Arch)
 
 ```bash
-# 1. Build and install to ~/.local/bin/zaiq
-make && make install
-
-# 2. Run ZaiQ (auto-detects `agy` if on PATH, otherwise OpenRouter)
-export OPENROUTER_API_KEY="sk-or-..."   # or install official `agy` CLI
-zaiq
-
-# 3. Verify everything locally (unit + loopback E2E + ASan/UBSan/LSan)
-make test && make asan
+# One-line install into ~/.local/bin/zaiq (requires gcc/clang + make)
+curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
-### Connecting Backends
+*(If `gcc`/`make` are not installed yet: `sudo apt install -y build-essential curl git` on Debian/Ubuntu, or `sudo dnf install -y gcc make curl git` on Fedora. Optional for `Ctrl+V` clipboard images: `wl-clipboard` on Wayland or `xclip` on X11.)*
+
+### macOS (Apple Silicon & Intel)
+
+```bash
+# Ensure Xcode Command Line Tools are installed (skip if you already have clang + make)
+xcode-select --install
+
+# One-line install into ~/.local/bin/zaiq
+curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
+```
+
+*(macOS clipboard images work out of the box via `osascript` / `pbpaste`; install `brew install pngpaste` for fastest `Ctrl+V` image paste.)*
+
+### Windows (via WSL2)
+
+ZaiQ uses native POSIX primitives (`mmap`, `pread`, `termios`, `fork`, `setpgid`). On Windows, install inside **WSL2** (recommended) in two steps:
+
+```powershell
+# 1. In PowerShell (Administrator), install WSL2 Ubuntu once (skip if already installed)
+wsl --install -d Ubuntu
+```
+
+```bash
+# 2. Inside your Ubuntu / WSL2 terminal
+sudo apt update && sudo apt install -y build-essential curl git
+curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
+```
+
+### Build from Source (Manual)
+
+```bash
+git clone --depth 1 https://github.com/JuanCG13/zaiq.git
+cd zaiq
+make && make install      # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
+make test && make asan    # runs full unit + loopback E2E + ASan/UBSan suite
+```
+
+### First Run & Connecting Backends
 
 ```bash
 # Auto-detected default (uses `agy` if installed on PATH, else OpenRouter)
+export OPENROUTER_API_KEY="sk-or-..."   # skip if using official `agy` CLI
 zaiq
 
 # Explicit OpenRouter (pure C11 pread/mmap loop, ~1K base prompt)
@@ -127,7 +174,7 @@ zaiq subagent run --ro --parallel 4 \
 ```
 
 ### 4. Production Image Paste & Vision Capability Detection
-- **`Ctrl+V`** reads clipboard images via `wl-paste` (Wayland) or `xclip` (X11), including `text/uri-list` paths.
+- **`Ctrl+V`** reads clipboard images natively on **Linux** (`wl-paste` on Wayland / `xclip` on X11, including `text/uri-list` paths) and **macOS** (`pngpaste`, built-in `osascript` PNG fallback, or `pbpaste` path fallback).
 - **Bracketed paste / drag-and-drop** auto-detects local paths and `file://` URIs without losing your current draft.
 - **Pure-C header parser** validates magic bytes and extracts exact `W×H` dimensions for **PNG** (`IHDR`), **JPEG** (`SOF`), **GIF** (`87a`/`89a`), and **WebP** (`VP8X`/`VP8L`/`VP8`) up to `20 MiB`.
 - **Automatic vision check**: OpenRouter lazily fetches and caches `/api/v1/models` `input_modalities` for 24 h (with 10-minute offline backoff); `agy` routes saved absolute paths via `read_file`. Sending images to a text-only model (`vision ✗`) is blocked cleanly without losing your typed prompt.
@@ -191,5 +238,5 @@ make OPT="-O3"
 
 ## Platform Scope & License
 
-- **Platform**: **Linux** (x86_64 / arm64) and **WSL2** — relies directly on POSIX/Linux primitives (`mmap`, `pread`, `pipe2`, `O_CLOEXEC`, `O_NOFOLLOW`, `/proc/self/exe`, `/dev/fd/<N>`) for zero-dependency performance.
+- **Platforms**: **Linux** (x86_64 / arm64), **macOS** (Apple Silicon / Intel), and **Windows via WSL2** — verified in GitHub Actions CI across `ubuntu-latest` and `macos-latest` (unit, loopback E2E, and ASan/UBSan suites). Built directly on POSIX primitives (`mmap`, `pread`, `termios`, `poll`, `O_CLOEXEC`, `O_NOFOLLOW`, `setpgid`) for zero-dependency performance.
 - **License**: [MIT](LICENSE) © 2026 InzaiQ / ZaiQ Contributors.

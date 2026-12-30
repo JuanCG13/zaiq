@@ -60,6 +60,7 @@ uint64_t now_mono_ns(void);
 
 bool    write_all_fd(int fd, const void *data, size_t len);
 ssize_t pread_all_fd(int fd, void *buf, size_t len, uint64_t off);
+bool    pipe_cloexec(int fds[2], bool nonblock);
 bool    mkdir_p(const char *path);
 bool    path_join(char *dst, size_t dst_cap, const char *dir, const char *name);
 bool    atomic_write_file(const char *path, const void *data, size_t len);

@@ -292,6 +292,28 @@ ssize_t pread_all_fd(int fd, void *buf, size_t len, uint64_t off) {
     return (ssize_t)got;
 }
 
+bool pipe_cloexec(int fds[2], bool nonblock) {
+#ifdef __linux__
+    int fl = O_CLOEXEC | (nonblock ? O_NONBLOCK : 0);
+    return pipe2(fds, fl) == 0;
+#else
+    if (pipe(fds) != 0) return false;
+    for (int i = 0; i < 2; i++) {
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            fds[0] = fds[1] = -1;
+            return false;
+        }
+        if (nonblock) {
+            int fl = fcntl(fds[i], F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    return true;
+#endif
+}
+
 bool mkdir_p(const char *path) {
     if (!path || !path[0]) return false;
     size_t len = strlen(path);

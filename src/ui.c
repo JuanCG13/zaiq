@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
@@ -616,7 +617,7 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
     sp->max_steps = max_steps;
     sp->t0_ns = now_mono_ns();
 
-    if (pipe2(sp->wake_fd, O_NONBLOCK | O_CLOEXEC) != 0) {
+    if (!pipe_cloexec(sp->wake_fd, true)) {
         sp->wake_fd[0] = -1;
         sp->wake_fd[1] = -1;
     }

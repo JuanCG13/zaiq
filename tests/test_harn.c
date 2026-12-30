@@ -16,7 +16,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1341,12 +1345,17 @@ static void test_subagents_and_ro(void) {
         "if 'SYMLINK:' in p:\n"
         "    tgt = p.split('SYMLINK:', 1)[1].strip().splitlines()[0]\n"
         "    os.symlink(tgt, os.path.join(d, 'images'))\n"
-        "    fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())\n"
+        "    fd_dir = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'\n"
+        "    fds = sorted(int(x) for x in os.listdir(fd_dir) if x.isdigit())\n"
         "    leaked = []\n"
         "    for x in fds:\n"
         "        if x <= 2: continue\n"
         "        try:\n"
-        "            lk = os.readlink(f'/proc/self/fd/{x}')\n"
+        "            if fd_dir == '/proc/self/fd':\n"
+        "                lk = os.readlink(f'/proc/self/fd/{x}')\n"
+        "            else:\n"
+        "                import fcntl as _fc\n"
+        "                lk = _fc.fcntl(x, 50, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode('utf-8', 'ignore')\n"
         "            if any(k in lk for k in ('mem.jsonl','mem.idx','blobs.log','blobs.idx','session.jsonl')): leaked.append(lk)\n"
         "        except OSError: pass\n"
         "    print(f'SYM_OK LEAKED={len(leaked)}', flush=True)\n"
