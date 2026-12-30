@@ -1,6 +1,7 @@
 #include "agy.h"
 #include "compact.h"
 #include "core.h"
+#include "ext.h"
 #include "http.h"
 #include "image.h"
 #include "json.h"
@@ -1482,6 +1483,202 @@ static void test_subagents_and_ro(void) {
     g_pass++;
 }
 
+static void rm_tree_cmd(const char *path) {
+    if (!path || strncmp(path, "/tmp/", 5) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *argv[] = { "rm", "-rf", "--", (char *)path, NULL };
+        execvp("rm", argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+    }
+}
+
+static bool write_str_file(const char *path, const char *s) {
+    return atomic_write_file(path, s, strlen(s));
+}
+
+static void test_ext_skills_and_plugins(void) {
+    /* 1) YAML frontmatter parser (single-line, folded >-, literal |, UTF-8 BOM + CRLF). */
+    char nbuf[96], dbuf[256];
+    const char *fm1 =
+        "\xEF\xBB\xBF---\r\n"
+        "name: \"alpha-skill\"\r\n"
+        "description: >-\r\n"
+        "  First line of folded\r\n"
+        "  description here.\r\n"
+        "---\r\n# Body\r\n";
+    CHECK(ext_parse_frontmatter(fm1, strlen(fm1), nbuf, sizeof(nbuf), dbuf, sizeof(dbuf)), "fm1 parse");
+    CHECK(strcmp(nbuf, "alpha-skill") == 0, "fm1 name");
+    CHECK(strcmp(dbuf, "First line of folded description here.") == 0, "fm1 folded desc");
+
+    const char *fm2 = "---\nname: 'beta'\ndescription: \"quoted \\\"ok\\\"\"\n---\nbody\n";
+    CHECK(ext_parse_frontmatter(fm2, strlen(fm2), nbuf, sizeof(nbuf), dbuf, sizeof(dbuf)), "fm2 parse");
+    CHECK(strcmp(nbuf, "beta") == 0, "fm2 name");
+    CHECK(strcmp(dbuf, "quoted \"ok\"") == 0, "fm2 unescaped desc");
+
+    /* 2) Isolated multi-root discovery: project > global, Claude + Agy plugins, disable/enable, rules & budget. */
+    char tmp[] = "/tmp/zaiq_ext_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp ext");
+    char home[512], repo[512], sub[512], p[1024];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(sub,  sizeof(sub),  "%s/repo/pkg/sub", tmp);
+
+    /* Create fake git root + subdir + skills + plugins across ecosystems. */
+    snprintf(p, sizeof(p), "%s/.git", repo); CHECK(mkdir_p(p), "mkdir .git");
+    CHECK(mkdir_p(sub), "mkdir sub");
+    snprintf(p, sizeof(p), "%s/.zaiq/skills/shared", repo); CHECK(mkdir_p(p), "mkdir proj zaiq skill");
+    snprintf(p, sizeof(p), "%s/.zaiq/skills/shared/SKILL.md", repo);
+    CHECK(write_str_file(p, "---\nname: shared\ndescription: project override\n---\n# Project Shared\n"), "write proj shared");
+
+    snprintf(p, sizeof(p), "%s/.claude/skills/shared", home); CHECK(mkdir_p(p), "mkdir glob claude skill");
+    snprintf(p, sizeof(p), "%s/.claude/skills/shared/SKILL.md", home);
+    CHECK(write_str_file(p, "---\nname: shared\ndescription: global shadowed\n---\n# Global\n"), "write glob shared");
+
+    snprintf(p, sizeof(p), "%s/.agents/skills/agy-native-sk", home); CHECK(mkdir_p(p), "mkdir agy native");
+    snprintf(p, sizeof(p), "%s/.agents/skills/agy-native-sk/SKILL.md", home);
+    CHECK(write_str_file(p, "---\nname: agy-native-sk\ndescription: native to agy\n---\n# Native\n"), "write agy native");
+
+    /* Claude-format plugin (.claude-plugin/plugin.json) with skill + .mcp.json. */
+    snprintf(p, sizeof(p), "%s/.claude/plugins/cl-pack/.claude-plugin", home); CHECK(mkdir_p(p), "mkdir cl-pack");
+    snprintf(p, sizeof(p), "%s/.claude/plugins/cl-pack/.claude-plugin/plugin.json", home);
+    CHECK(write_str_file(p, "{\"name\":\"cl-pack\",\"description\":\"Claude bundle\"}"), "write cl-pack manifest");
+    snprintf(p, sizeof(p), "%s/.claude/plugins/cl-pack/skills/cl-helper", home); CHECK(mkdir_p(p), "mkdir cl-helper");
+    snprintf(p, sizeof(p), "%s/.claude/plugins/cl-pack/skills/cl-helper/SKILL.md", home);
+    CHECK(write_str_file(p, "---\nname: cl-helper\ndescription: From Claude plugin\n---\n# Helper steps\n"), "write cl-helper");
+    snprintf(p, sizeof(p), "%s/.claude/plugins/cl-pack/.mcp.json", home);
+    CHECK(write_str_file(p, "{\"mcpServers\":{\"demo\":{\"command\":\"echo\"}}}"), "write cl-pack mcp");
+
+    /* Default-disabled plugin (plugin.json disabled:true). */
+    snprintf(p, sizeof(p), "%s/.zaiq/plugins/opt-pack/skills/opt-sk", home); CHECK(mkdir_p(p), "mkdir opt-pack");
+    snprintf(p, sizeof(p), "%s/.zaiq/plugins/opt-pack/plugin.json", home);
+    CHECK(write_str_file(p, "{\"name\":\"opt-pack\",\"disabled\":true}"), "write opt-pack manifest");
+    snprintf(p, sizeof(p), "%s/.zaiq/plugins/opt-pack/skills/opt-sk/SKILL.md", home);
+    CHECK(write_str_file(p, "---\nname: opt-sk\ndescription: Optional skill\n---\n# Optional\n"), "write opt-sk");
+
+    /* Project AGENTS.md rule. */
+    snprintf(p, sizeof(p), "%s/AGENTS.md", repo);
+    CHECK(write_str_file(p, "# Repo Rules\nAlways run tests before commit.\n"), "write AGENTS.md");
+
+    /* Add 45 extra skills to verify <= 1,000 token progressive-disclosure cap. */
+    for (int i = 0; i < 45; i++) {
+        snprintf(p, sizeof(p), "%s/.zaiq/skills/bulk-%02d", home, i);
+        CHECK(mkdir_p(p), "mkdir bulk");
+        snprintf(p, sizeof(p), "%s/.zaiq/skills/bulk-%02d/SKILL.md", home, i);
+        char sbuf[256];
+        int sn = snprintf(sbuf, sizeof(sbuf),
+                          "---\nname: bulk-%02d\ndescription: Detailed workflow description number %02d for budget testing across many installed skills.\n---\n# Bulk %02d\n",
+                          i, i, i);
+        CHECK(atomic_write_file(p, sbuf, (size_t)sn), "write bulk skill");
+    }
+
+    /* Oversized skill (>16 KiB) to verify B# auto-externalization. */
+    snprintf(p, sizeof(p), "%s/.zaiq/skills/huge-sk", repo); CHECK(mkdir_p(p), "mkdir huge");
+    snprintf(p, sizeof(p), "%s/.zaiq/skills/huge-sk/SKILL.md", repo);
+    Buf hbuf;
+    buf_init(&hbuf);
+    buf_append_str(&hbuf, "---\nname: huge-sk\ndescription: Huge skill body\n---\n");
+    for (int i = 0; i < 2000; i++) buf_append_str(&hbuf, "0123456789\n");
+    CHECK(atomic_write_file(p, hbuf.data, hbuf.len), "write huge skill");
+    buf_free(&hbuf);
+
+    CHECK(setenv("ZAIQ_HOME", home, 1) == 0, "setenv ZAIQ_HOME");
+    ExtRegistry reg;
+    ext_init(&reg);
+    CHECK(ext_discover(&reg, sub), "ext_discover from nested subdir");
+    CHECK(strcmp(reg.repo_root, repo) == 0, "walked up to .git root");
+
+    /* Precedence: project shared overrides global claude shared. */
+    const ExtSkill *sh = ext_find_skill(&reg, "shared");
+    CHECK(sh != NULL && strcmp(sh->description, "project override") == 0, "project skill precedence");
+    CHECK(ext_find_skill(&reg, "cl-helper") != NULL, "claude plugin skill loaded");
+    CHECK(ext_find_skill(&reg, "opt-sk") == NULL, "default-disabled plugin skill hidden");
+    CHECK(reg.mcp_source_len >= 1u, "enabled plugin mcp source registered");
+    CHECK(reg.rule_len == 1u, "AGENTS.md rule discovered");
+
+    /* Enable opt-pack via ~/.zaiq/config.json and rediscover. */
+    char perr[256];
+    CHECK(ext_plugin_set_enabled(&reg, "opt-pack", true, perr, sizeof(perr)), "enable opt-pack");
+    CHECK(ext_plugin_set_enabled(&reg, "cl-pack", false, perr, sizeof(perr)), "disable cl-pack");
+    CHECK(ext_discover(&reg, sub), "ext_discover after toggle");
+    CHECK(ext_find_skill(&reg, "opt-sk") != NULL, "enabled opt-pack skill now active");
+    CHECK(ext_find_skill(&reg, "cl-helper") == NULL, "disabled cl-pack skill now hidden");
+    CHECK(reg.mcp_source_len == 0u, "disabled cl-pack mcp source hidden");
+
+    /* Progressive disclosure budget cap & provider duality. */
+    TokenCalib cal;
+    calib_init(&cal);
+    Buf sys_or, sys_agy;
+    buf_init(&sys_or);
+    buf_init(&sys_agy);
+    ext_append_system_block(&reg, &cal, false, &sys_or);
+    ext_append_system_block(&reg, &cal, true, &sys_agy);
+    CHECK(strstr(sys_or.data, "[PROJECT RULES]") != NULL, "openrouter includes AGENTS.md");
+    CHECK(strstr(sys_or.data, "[AVAILABLE SKILLS") != NULL, "openrouter includes skills index");
+    CHECK(strstr(sys_or.data, "more skills; use skill_find") != NULL, "skills index enforces <=1000 tok cap");
+    CHECK(calib_est_tokens(&cal, sys_or.len) <= EXT_SKILLS_BUDGET_TOK + EXT_RULES_BUDGET_TOK + 80u,
+          "combined ext block stays within budget");
+    CHECK(strstr(sys_agy.data, "agy-native-sk") == NULL, "agy provider does not duplicate agy-native skills");
+    CHECK(strstr(sys_agy.data, "[PROJECT RULES]") == NULL, "agy provider does not duplicate AGENTS.md");
+    CHECK(strstr(sys_agy.data, "shared") != NULL, "agy provider bridges non-agy .zaiq skill");
+    buf_free(&sys_or);
+    buf_free(&sys_agy);
+
+    /* skill_find & skill_read (inline + >16KiB blob externalization). */
+    Store st;
+    char sdir[512];
+    snprintf(sdir, sizeof(sdir), "%s/store", tmp);
+    CHECK(store_open(&st, sdir), "store_open ext");
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+    Buf out;
+    buf_init(&out);
+    ext_tool_find(&reg, "opt-sk", 10, &out);
+    CHECK(strstr(out.data, "opt-sk") != NULL, "skill_find matches opt-sk");
+
+    uint64_t bid = 0;
+    bool is_err = false;
+    buf_clear(&out);
+    CHECK(ext_tool_read(&reg, "shared", &st, &ccfg, &out, &bid, &is_err), "skill_read shared");
+    CHECK(!is_err && bid == 0 && strstr(out.data, "# Project Shared") != NULL, "small skill returned inline");
+
+    buf_clear(&out);
+    CHECK(ext_tool_read(&reg, "huge-sk", &st, &ccfg, &out, &bid, &is_err), "skill_read huge");
+    CHECK(!is_err && bid > 0 && strstr(out.data, "B1") != NULL, "huge skill externalized to B#");
+
+    buf_clear(&out);
+    CHECK(ext_tool_read(&reg, "nonexistent", &st, &ccfg, &out, &bid, &is_err), "skill_read missing");
+    CHECK(is_err, "missing skill sets is_err");
+
+    /* Security: plugin install rejects option injection (--upload-pack). */
+    char iname[96];
+    CHECK(!ext_plugin_install_git(&reg, "--upload-pack=evil", iname, sizeof(iname), perr, sizeof(perr)),
+          "reject leading-dash git url");
+
+    /* Slash menu includes /skills and /plugins. */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/sk", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/skills") == 0, "/skills cmd");
+    CHECK(ui_filter_cmds("/pl", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/plugins") == 0, "/plugins cmd");
+
+    /* Tools schema includes skill_find & skill_read when enabled, even in --ro mode. */
+    buf_clear(&out);
+    tools_schema_json_ext(&out, false, false, true, false, true);
+    CHECK(strstr(out.data, "\"skill_find\"") != NULL && strstr(out.data, "\"skill_read\"") != NULL,
+          "ro schema includes skill_find/skill_read");
+    CHECK(strstr(out.data, "\"shell_exec\"") == NULL, "ro schema still excludes shell_exec");
+
+    buf_free(&out);
+    store_close(&st);
+    ext_free(&reg);
+    unsetenv("ZAIQ_HOME");
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -1489,6 +1686,7 @@ int main(void) {
     test_agy_provider();
     test_images_and_vision();
     test_subagents_and_ro();
+    test_ext_skills_and_plugins();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

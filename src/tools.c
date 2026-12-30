@@ -23,8 +23,9 @@ bool tools_is_mutating(const char *name) {
            strcmp(name, "odd_log") == 0;
 }
 
-void tools_schema_json_opts(Buf *out, bool include_goal_tools,
-                            bool include_subagents, bool read_only) {
+void tools_schema_json_ext(Buf *out, bool include_goal_tools,
+                           bool include_subagents, bool include_skills,
+                           bool include_mcp, bool read_only) {
     buf_append_str(out,
         "["
         "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
@@ -111,6 +112,40 @@ void tools_schema_json_opts(Buf *out, bool include_goal_tools,
             "},\"required\":[\"tasks\"]}}}"
         );
     }
+    if (include_skills) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"skill_find\","
+            "\"description\":\"Search installed skills (SKILL.md) by name, description, or source.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"query\":{\"type\":\"string\"},"
+            "\"limit\":{\"type\":\"integer\"}"
+            "}}},"
+
+            "{\"type\":\"function\",\"function\":{\"name\":\"skill_read\","
+            "\"description\":\"Load the full instructions of an installed skill by exact name.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"name\":{\"type\":\"string\"}"
+            "},\"required\":[\"name\"]}}}"
+        );
+    }
+    if (include_mcp) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"mcp_list\","
+            "\"description\":\"List configured MCP servers or search MCP tool schemas on demand.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"server\":{\"type\":\"string\"},"
+            "\"query\":{\"type\":\"string\"}"
+            "}}},"
+
+            "{\"type\":\"function\",\"function\":{\"name\":\"mcp_call\","
+            "\"description\":\"Invoke a tool on a trusted MCP server (large outputs auto-externalize to B#).\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"server\":{\"type\":\"string\"},"
+            "\"tool\":{\"type\":\"string\"},"
+            "\"arguments\":{\"type\":\"object\"}"
+            "},\"required\":[\"server\",\"tool\"]}}}"
+        );
+    }
     if (include_goal_tools) {
         buf_append_str(out,
             ",{\"type\":\"function\",\"function\":{\"name\":\"goal_done\","
@@ -127,6 +162,11 @@ void tools_schema_json_opts(Buf *out, bool include_goal_tools,
         );
     }
     buf_append_ch(out, ']');
+}
+
+void tools_schema_json_opts(Buf *out, bool include_goal_tools,
+                            bool include_subagents, bool read_only) {
+    tools_schema_json_ext(out, include_goal_tools, include_subagents, false, false, read_only);
 }
 
 void tools_schema_json_ex(Buf *out, bool include_goal_tools) {

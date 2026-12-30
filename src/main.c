@@ -1,6 +1,7 @@
 #include "agy.h"
 #include "compact.h"
 #include "core.h"
+#include "ext.h"
 #include "http.h"
 #include "image.h"
 #include "json.h"
@@ -208,6 +209,7 @@ typedef struct {
     bool         dirty_session;
     bool         recovered_interrupted;
     HarnImageList images;
+    ExtRegistry  ext;
 } RuntimeState;
 
 typedef enum {
@@ -304,6 +306,8 @@ static void print_usage(void) {
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
+        "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
+        "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
         "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
         "  zaiq mem get <id|M#> [--dir D]         O(1) pread lookup of M<id>\n"
         "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
@@ -357,6 +361,8 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     ui_init(&rt->ui);
     ui_steer_init(&rt->steer);
     image_list_init(&rt->images);
+    ext_init(&rt->ext);
+    (void)ext_discover(&rt->ext, rt->ui.cwd);
     rt->thinking = opts->thinking;
     copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
     if (opts->effort && opts->effort[0]) {
@@ -369,11 +375,15 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
 
     if (!store_open(&rt->store, opts->dir)) {
         fprintf(stderr, "error: cannot open store dir '%s'\n", opts->dir);
+        ext_free(&rt->ext);
+        ui_steer_destroy(&rt->steer);
         return false;
     }
     if (!session_open(&rt->sess, opts->dir)) {
         fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
         store_close(&rt->store);
+        ext_free(&rt->ext);
+        ui_steer_destroy(&rt->steer);
         return false;
     }
 
@@ -413,6 +423,7 @@ static void rt_close(RuntimeState *rt) {
                             rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     }
     agy_close(&rt->agy);
+    ext_free(&rt->ext);
     image_list_clear(&rt->images);
     turns_free(&rt->turns);
     ui_steer_destroy(&rt->steer);
@@ -566,9 +577,10 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
     if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
     const char *cwd_bn = strrchr(rt->ui.cwd, '/');
     cwd_bn = (cwd_bn && cwd_bn[1]) ? cwd_bn + 1 : (rt->ui.cwd[0] ? rt->ui.cwd : ".");
-    printf(" iters=%u bpt=%.2f provider=%s model=%s effort=%s cwd=%s git=%s odd=%s\n",
+    printf(" iters=%u bpt=%.2f provider=%s model=%s effort=%s skills=%zu plugins=%zu cwd=%s git=%s odd=%s\n",
            rt->goal_iters, rt->calib.bytes_per_tok, provider_name(rt->provider), rt->model_buf,
            rt->effort_buf[0] ? rt->effort_buf : "-",
+           rt->ext.skill_len, rt->ext.plugin_len,
            cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
 }
@@ -1048,6 +1060,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                                "Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
                                "or `[GOAL_BLOCKED] <reason>` if stuck.\n");
             }
+            ext_append_system_block(&rt->ext, &rt->calib, true, &wire);
             buf_append_str(&wire, "\n[USER]\n");
             buf_free(&wm);
             rt->agy.seeded = true;
@@ -1377,11 +1390,18 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     rt_push_turn(rt, TURN_USER, eff_prompt, usum, false, 0, NULL, NULL, NULL);
 
     const char *api_key = (opts->key_env && opts->key_env[0]) ? getenv(opts->key_env) : NULL;
+    Buf sys_buf;
+    buf_init(&sys_buf);
+    buf_append_str(&sys_buf, DEFAULT_SYSTEM);
+    ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
+    const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
+
     Buf tools_json;
     buf_init(&tools_json);
-    tools_schema_json_opts(&tools_json, goal_mode,
-                           !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
-                           opts->read_only);
+    tools_schema_json_ext(&tools_json, goal_mode,
+                          !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
+                          rt->ext.skill_len > 0, false,
+                          opts->read_only);
 
     uint64_t last_tc_hash = 0;
     int tc_repeat = 0;
@@ -1412,7 +1432,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
         if (mm_step && rt->turns.len > 0) rt->turns.len--;
         CompactStats st;
         bool asm_ok = compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
-                                                   rt->objective, DEFAULT_SYSTEM, tools_tok + img_est_tok,
+                                                   rt->objective, sys_text, tools_tok + img_est_tok,
                                                    &msgs_json, &prompt_bytes, &st);
         rt->turns.len = saved_turns_len;
         if (!asm_ok) {
@@ -1438,7 +1458,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                 saved_turns_len = rt->turns.len;
                 if (mm_step && rt->turns.len > 0) rt->turns.len--;
                 asm_ok = compact_assemble_messages_ex(&rt->store, &rt->cfg, &rt->calib, &rt->turns,
-                                                      rt->objective, DEFAULT_SYSTEM, tools_tok + img_est_tok,
+                                                      rt->objective, sys_text, tools_tok + img_est_tok,
                                                       &msgs_json, &prompt_bytes, &st);
                 rt->turns.len = saved_turns_len;
                 if (!asm_ok) {
@@ -1790,6 +1810,20 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             } else if (strcmp(tname, "spawn_subagents") == 0) {
                 ui_spinner_stop(&tool_sp);
                 exec_spawn_subagents_tool(rt, opts, args, alen, &tout, &bid, &is_err);
+            } else if (strcmp(tname, "skill_find") == 0 || strcmp(tname, "skill_read") == 0) {
+                Arena ea;
+                arena_init(&ea, 2048u);
+                const JsonVal *av = json_parse(args ? args : "{}", alen, &ea, NULL);
+                if (strcmp(tname, "skill_find") == 0) {
+                    const char *q = av ? json_get_str(av, "query", "") : "";
+                    int lim = av ? (int)json_get_i64(av, "limit", 15) : 15;
+                    ext_tool_find(&rt->ext, q, lim, &tout);
+                } else {
+                    const char *sname = av ? json_get_str(av, "name", "") : "";
+                    ext_tool_read(&rt->ext, sname, &rt->store, &rt->cfg, &tout, &bid, &is_err);
+                }
+                arena_free(&ea);
+                ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                                  &step_sig, &sbuf, &g_cancel);
@@ -1871,6 +1905,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     buf_free(&stored_prompt);
     buf_free(&tools_json);
+    buf_free(&sys_buf);
     return outcome;
 }
 
@@ -2612,10 +2647,121 @@ static int cmd_chat(int argc, char **argv) {
                 ui_info(&rt.ui, "pinned constraint across rolls and resumes");
                 continue;
             }
+            if (strcmp(line, "/skills") == 0 || strncmp(line, "/skills ", 8) == 0) {
+                const char *q = (line[7] == ' ') ? (line + 8) : "";
+                while (*q == ' ' || *q == '\t') q++;
+                if (strcmp(q, "reload") == 0) {
+                    (void)ext_discover(&rt.ext, rt.ui.cwd);
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "reloaded %zu skills, %zu plugins",
+                             rt.ext.skill_len, rt.ext.plugin_len);
+                    ui_info(&rt.ui, msg);
+                    continue;
+                }
+                Buf sb;
+                buf_init(&sb);
+                ext_tool_find(&rt.ext, q, 30, &sb);
+                printf("%s\n", sb.data ? sb.data : "no skills installed");
+                buf_free(&sb);
+                continue;
+            }
+            if (strcmp(line, "/plugins") == 0 || strncmp(line, "/plugins ", 9) == 0) {
+                const char *arg = (line[8] == ' ') ? (line + 9) : "list";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (strcmp(arg, "list") == 0 || !arg[0]) {
+                    if (rt.ext.plugin_len == 0) {
+                        ui_info(&rt.ui, "no plugins discovered (checked .zaiq/.agents/.claude and ~/.zaiq/~/.claude/~/.gemini/config)");
+                    } else {
+                        for (size_t i = 0; i < rt.ext.plugin_len; i++) {
+                            const ExtPlugin *pl = &rt.ext.plugins[i];
+                            printf("  %-24s %-8s [%s/%s]%s%s%s\n",
+                                   pl->name, pl->enabled ? "enabled" : "disabled",
+                                   pl->scope == EXT_SCOPE_PROJECT ? "proj" : "glob",
+                                   pl->ecosystem,
+                                   pl->has_skills ? " skills" : "",
+                                   pl->has_mcp ? " mcp" : "",
+                                   pl->has_rules ? " rules" : "");
+                        }
+                    }
+                } else if (strcmp(arg, "reload") == 0) {
+                    (void)ext_discover(&rt.ext, rt.ui.cwd);
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "reloaded %zu plugins, %zu skills",
+                             rt.ext.plugin_len, rt.ext.skill_len);
+                    ui_info(&rt.ui, msg);
+                } else if (strncmp(arg, "enable ", 7) == 0 || strncmp(arg, "disable ", 8) == 0) {
+                    bool en = (arg[0] == 'e');
+                    const char *pn = en ? (arg + 7) : (arg + 8);
+                    while (*pn == ' ' || *pn == '\t') pn++;
+                    char perr[256];
+                    if (ext_plugin_set_enabled(&rt.ext, pn, en, perr, sizeof(perr))) {
+                        (void)ext_discover(&rt.ext, rt.ui.cwd);
+                        char msg[200];
+                        snprintf(msg, sizeof(msg), "plugin '%s' %s (%zu skills active)",
+                                 pn, en ? "enabled" : "disabled", rt.ext.skill_len);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, perr[0] ? perr : "failed updating plugin state");
+                    }
+                } else if (strncmp(arg, "install ", 8) == 0) {
+                    const char *url = arg + 8;
+                    while (*url == ' ' || *url == '\t') url++;
+                    char pname[96], perr[256];
+                    if (ext_plugin_install_git(&rt.ext, url, pname, sizeof(pname), perr, sizeof(perr))) {
+                        (void)ext_discover(&rt.ext, rt.ui.cwd);
+                        char msg[280];
+                        snprintf(msg, sizeof(msg), "installed plugin '%s' into ~/.zaiq/plugins/%s",
+                                 pname, pname);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, perr[0] ? perr : "plugin install failed");
+                    }
+                } else {
+                    ui_info(&rt.ui, "usage: /plugins [list | enable <name> | disable <name> | install <git-url> | reload]");
+                }
+                continue;
+            }
             if (strncmp(line, "/goal ", 6) == 0) {
                 (void)run_goal_loop(&rt, &opts, line + 6);
                 (void)drain_steer(&rt);
                 continue;
+            }
+            /* Explicit /<skill-name> [optional task] activation (works for both openrouter & agy). */
+            Buf skill_expanded;
+            buf_init(&skill_expanded);
+            if (line[0] == '/' && line[1] != '\0') {
+                const char *sp = line + 1;
+                size_t slen = 0;
+                while (sp[slen] && sp[slen] != ' ' && sp[slen] != '\t') slen++;
+                if (slen > 0 && slen < 96u) {
+                    char sname[96];
+                    memcpy(sname, sp, slen);
+                    sname[slen] = '\0';
+                    const ExtSkill *sk = ext_find_skill(&rt.ext, sname);
+                    if (sk) {
+                        const char *rest = sp + slen;
+                        while (*rest == ' ' || *rest == '\t') rest++;
+                        char serr[256];
+                        uint64_t sbid = 0;
+                        Buf sbody;
+                        buf_init(&sbody);
+                        if (ext_read_skill_body(sk, &rt.store, &rt.cfg, &sbody, &sbid, serr, sizeof(serr))) {
+                            buf_append(&skill_expanded, sbody.data, sbody.len);
+                            buf_append_str(&skill_expanded, "\n\n[USER REQUEST]\n");
+                            buf_append_str(&skill_expanded,
+                                           rest[0] ? rest : "Apply this skill to the current task.");
+                            char smsg[280];
+                            snprintf(smsg, sizeof(smsg), "loaded skill '%s' (%s)", sk->name, sk->source);
+                            ui_info(&rt.ui, smsg);
+                        } else {
+                            ui_err(&rt.ui, serr[0] ? serr : "failed loading skill");
+                            buf_free(&sbody);
+                            buf_free(&skill_expanded);
+                            continue;
+                        }
+                        buf_free(&sbody);
+                    }
+                }
             }
             if (rt.images.count > 0) {
                 char vreason[128];
@@ -2629,6 +2775,7 @@ static int cmd_chat(int argc, char **argv) {
                              rt.model_buf, vreason[0] ? vreason : "text-only");
                     ui_err(&rt.ui, emsg);
                     copy_single_line_utf8(next_draft, sizeof(next_draft), line, strlen(line));
+                    buf_free(&skill_expanded);
                     continue;
                 }
                 if (vc == VISION_UNKNOWN) {
@@ -2647,10 +2794,12 @@ static int cmd_chat(int argc, char **argv) {
                     rt.recovered_interrupted = false;
                 }
             }
-            const char *send_text = (n > 0) ? line : "Please analyze the attached image(s).";
+            const char *send_text = (skill_expanded.len > 0) ? skill_expanded.data
+                                  : ((n > 0) ? line : "Please analyze the attached image(s).");
             PromptOutcome po = run_agent_prompt_ex(&rt, &opts, send_text,
                                                    rt.images.count > 0 ? &rt.images : NULL,
                                                    false, NULL, NULL);
+            buf_free(&skill_expanded);
             image_list_clear(&rt.images);
             if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
             else if (po == PROMPT_BUDGET) ui_warn(&rt.ui, "token budget reached");
@@ -3111,6 +3260,106 @@ static int cmd_bench(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_skills(int argc, char **argv) {
+    ExtRegistry reg;
+    ext_init(&reg);
+    (void)ext_discover(&reg, NULL);
+
+    const char *sub = (argc >= 1) ? argv[0] : "list";
+    if (strcmp(sub, "list") == 0 || strcmp(sub, "find") == 0) {
+        const char *q = (strcmp(sub, "find") == 0 && argc >= 2) ? argv[1] : "";
+        Buf out;
+        buf_init(&out);
+        ext_tool_find(&reg, q, 50, &out);
+        printf("%s\n", out.data ? out.data : "");
+        buf_free(&out);
+        ext_free(&reg);
+        return 0;
+    }
+    if (strcmp(sub, "read") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq skills read <name>\n");
+            ext_free(&reg);
+            return 2;
+        }
+        const ExtSkill *sk = ext_find_skill(&reg, argv[1]);
+        if (!sk) {
+            fprintf(stderr, "error: skill '%s' not found\n", argv[1]);
+            ext_free(&reg);
+            return 1;
+        }
+        Buf out;
+        buf_init(&out);
+        char err[256];
+        bool ok = ext_read_skill_body(sk, NULL, NULL, &out, NULL, err, sizeof(err));
+        if (ok) printf("%s\n", out.data ? out.data : "");
+        else fprintf(stderr, "error: %s\n", err);
+        buf_free(&out);
+        ext_free(&reg);
+        return ok ? 0 : 1;
+    }
+    fprintf(stderr, "usage: zaiq skills [list | find <query> | read <name>]\n");
+    ext_free(&reg);
+    return 2;
+}
+
+static int cmd_plugin(int argc, char **argv) {
+    ExtRegistry reg;
+    ext_init(&reg);
+    (void)ext_discover(&reg, NULL);
+
+    const char *sub = (argc >= 1) ? argv[0] : "list";
+    if (strcmp(sub, "list") == 0) {
+        if (reg.plugin_len == 0) {
+            puts("no plugins discovered");
+        } else {
+            for (size_t i = 0; i < reg.plugin_len; i++) {
+                const ExtPlugin *pl = &reg.plugins[i];
+                printf("%-24s %-8s [%s/%s]%s%s%s  %s\n",
+                       pl->name, pl->enabled ? "enabled" : "disabled",
+                       pl->scope == EXT_SCOPE_PROJECT ? "proj" : "glob",
+                       pl->ecosystem,
+                       pl->has_skills ? " skills" : "",
+                       pl->has_mcp ? " mcp" : "",
+                       pl->has_rules ? " rules" : "",
+                       pl->dir_path);
+            }
+        }
+        ext_free(&reg);
+        return 0;
+    }
+    if (strcmp(sub, "enable") == 0 || strcmp(sub, "disable") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq plugin %s <name>\n", sub);
+            ext_free(&reg);
+            return 2;
+        }
+        char err[256];
+        bool en = (sub[0] == 'e');
+        bool ok = ext_plugin_set_enabled(&reg, argv[1], en, err, sizeof(err));
+        if (ok) printf("plugin '%s' %s\n", argv[1], en ? "enabled" : "disabled");
+        else fprintf(stderr, "error: %s\n", err);
+        ext_free(&reg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "install") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq plugin install <git-url>\n");
+            ext_free(&reg);
+            return 2;
+        }
+        char name[96], err[256];
+        bool ok = ext_plugin_install_git(&reg, argv[1], name, sizeof(name), err, sizeof(err));
+        if (ok) printf("installed plugin '%s' into ~/.zaiq/plugins/%s\n", name, name);
+        else fprintf(stderr, "error: %s\n", err);
+        ext_free(&reg);
+        return ok ? 0 : 1;
+    }
+    fprintf(stderr, "usage: zaiq plugin [list | enable <name> | disable <name> | install <git-url>]\n");
+    ext_free(&reg);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     install_sigint_handler();
@@ -3127,6 +3376,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "chat") == 0)     return cmd_chat(argc - 2, argv + 2);
     if (strcmp(cmd, "goal") == 0)     return cmd_goal(argc - 2, argv + 2);
     if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);
+    if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
+    if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);
     if (strcmp(cmd, "mem") == 0)      return cmd_mem(argc - 2, argv + 2);
     if (strcmp(cmd, "blob") == 0)    return cmd_blob(argc - 2, argv + 2);
     if (strcmp(cmd, "compact") == 0) return cmd_compact(argc - 2, argv + 2);

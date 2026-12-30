@@ -37,6 +37,8 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/mem",      "/mem <query>",      "Search mmap pointer memory index",           true  },
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd <path>",       "Attach active ODD markdown spec",            true  },
+    { "/skills",   "/skills [query]",   "List or search installed SKILL.md skills",   false },
+    { "/plugins",  "/plugins [cmd]",    "List, enable, disable, or install plugins",  false },
     { "/image",    "/image [path|cmd]", "Attach clipboard/file image (rm|clear|list)", false },
     { "/model",    "/model [id]",       "Pick model interactively or set by id",      false },
     { "/effort",   "/effort [level]",   "Set agy thinking effort (low..xhigh/max)",   false },
@@ -1420,6 +1422,20 @@ void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
         snprintf(raw, sizeof(raw), "%s", json_get_str(v, "summary", ""));
     } else if (strcmp(tool_name, "goal_blocked") == 0) {
         snprintf(raw, sizeof(raw), "%s", json_get_str(v, "reason", ""));
+    } else if (strcmp(tool_name, "skill_find") == 0) {
+        snprintf(raw, sizeof(raw), "\"%s\"", json_get_str(v, "query", ""));
+    } else if (strcmp(tool_name, "skill_read") == 0) {
+        snprintf(raw, sizeof(raw), "%s", json_get_str(v, "name", ""));
+    } else if (strcmp(tool_name, "mcp_list") == 0) {
+        const char *sv = json_get_str(v, "server", "");
+        const char *q  = json_get_str(v, "query", "");
+        if (sv[0] && q[0]) snprintf(raw, sizeof(raw), "%s \"%s\"", sv, q);
+        else if (sv[0]) snprintf(raw, sizeof(raw), "%s", sv);
+        else if (q[0]) snprintf(raw, sizeof(raw), "\"%s\"", q);
+    } else if (strcmp(tool_name, "mcp_call") == 0) {
+        const char *sv = json_get_str(v, "server", "");
+        const char *tl = json_get_str(v, "tool", "");
+        snprintf(raw, sizeof(raw), "%s::%s", sv, tl);
     }
 
     size_t n = copy_single_line_utf8(dst, dst_cap, raw, strlen(raw));
