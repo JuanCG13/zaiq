@@ -27,6 +27,7 @@
 
 static const UiCmd ZAIQ_CMDS[] = {
     { "/goal",     "/goal <objective>", "Run autonomous loop with <=5K rolls",        true  },
+    { "/agents",   "/agents <t1>|<t2>", "Run parallel isolated subagents (@m, --ro)", true  },
     { "/continue", "/continue",         "Continue from last step limit (/c)",         false },
     { "/compact",  "/compact",          "Roll history to fresh <=5K working memory",  false },
     { "/thinking", "/thinking",         "Toggle model reasoning display/request",     false },
@@ -1463,8 +1464,8 @@ void ui_banner(const UiState *ui, const char *provider, const char *model,
 
     const char *prov = (provider && provider[0]) ? provider : "agy";
     char l1_vis[128], l1_sty[256];
-    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.8   %s · yolo · live steer", prov);
-    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.8%s   %s%s%s %s· yolo · live steer%s",
+    snprintf(l1_vis, sizeof(l1_vis), "  ZaiQ · v0.9   %s · yolo · live steer", prov);
+    snprintf(l1_sty, sizeof(l1_sty), "  %s%sZaiQ%s %s· v0.9%s   %s%s%s %s· yolo · live steer%s",
              col(c, C_BOLD), col(c, C_ICE), col(c, C_RESET),
              col(c, C_BLUE), col(c, C_RESET),
              col(c, C_ICE), prov, col(c, C_RESET),
@@ -1558,9 +1559,11 @@ void ui_help(const UiState *ui) {
     fputc('\n', stdout);
 }
 
-void ui_prompt_status(const UiState *ui, size_t ctx_used, size_t max_ctx,
-                      size_t wm_used, size_t max_wm, uint32_t mem_cnt,
-                      uint64_t tok_tot) {
+void ui_prompt_status_ex(const UiState *ui, const char *provider,
+                         const char *model, const char *effort,
+                         size_t ctx_used, size_t max_ctx,
+                         size_t wm_used, size_t max_wm, uint32_t mem_cnt,
+                         uint64_t tok_tot) {
     if (!ui->tty_err) return;
     bool c = ui->color_err;
     char cu[16], cm[16], wu[16], wm[16], tt[16];
@@ -1570,10 +1573,131 @@ void ui_prompt_status(const UiState *ui, size_t ctx_used, size_t max_ctx,
     ui_fmt_tok(max_wm, wm, sizeof(wm));
     ui_fmt_tok(tok_tot, tt, sizeof(tt));
 
-    fprintf(stderr, "%s─%s %sctx %s/%s · wm %s/%s · mem %u · tok %s%s\n",
-            col(c, C_SOFT), col(c, C_RESET),
+    fprintf(stderr, "%s─%s ", col(c, C_SOFT), col(c, C_RESET));
+    if (model && model[0]) {
+        char mtrim[44];
+        copy_single_line_utf8(mtrim, sizeof(mtrim), model, strlen(model));
+        if (provider && provider[0] && strcmp(provider, "agy") != 0) {
+            fprintf(stderr, "%s%s/%s%s", col(c, C_BLUE), provider, mtrim, col(c, C_RESET));
+        } else {
+            fprintf(stderr, "%s%s%s", col(c, C_BLUE), mtrim, col(c, C_RESET));
+        }
+        if (effort && effort[0]) {
+            fprintf(stderr, " %s(%s)%s", col(c, C_SOFT), effort, col(c, C_RESET));
+        }
+        fprintf(stderr, " %s·%s ", col(c, C_SOFT), col(c, C_RESET));
+    }
+    fprintf(stderr, "%sctx %s/%s · wm %s/%s · mem %u · tok %s%s\n",
             col(c, C_MUTED), cu, cm, wu, wm, mem_cnt, tt, col(c, C_RESET));
     fflush(stderr);
+}
+
+void ui_prompt_status(const UiState *ui, size_t ctx_used, size_t max_ctx,
+                      size_t wm_used, size_t max_wm, uint32_t mem_cnt,
+                      uint64_t tok_tot) {
+    ui_prompt_status_ex(ui, NULL, NULL, NULL, ctx_used, max_ctx, wm_used, max_wm, mem_cnt, tok_tot);
+}
+
+void ui_subagent_progress(const UiState *ui, const char *const *names,
+                          const int *states, const uint64_t *elapsed_ms,
+                          size_t n, uint64_t batch_ms, size_t frame) {
+    if (!ui || !ui->tty_err || !names || !states || !elapsed_ms || n == 0) return;
+    static const char *frames[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+    const char *sp = frames[frame % (sizeof(frames) / sizeof(frames[0]))];
+    bool c = ui->color_err;
+    size_t done = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (states[i] >= 2) done++;
+    }
+    char bbuf[24];
+    ui_fmt_dur(batch_ms, bbuf, sizeof(bbuf));
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "  %s agents (%zu/%zu) %s", sp, done, n, bbuf);
+    size_t max_cols = term_cols_now(ui);
+    if (max_cols > 4u) max_cols -= 2u;
+    size_t used_cols = disp_cols(hdr);
+    fprintf(stderr, "\r\x1b[2K  %s%s%s %sagents (%zu/%zu)%s %s%s%s",
+            col(c, C_BLUE), sp, col(c, C_RESET),
+            col(c, C_ICE), done, n, col(c, C_RESET),
+            col(c, C_MUTED), bbuf, col(c, C_RESET));
+
+    size_t shown = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *ic = "·";
+        const char *ic_col = C_MUTED;
+        if (states[i] == 1)      { ic = sp;  ic_col = C_BLUE; }
+        else if (states[i] == 2) { ic = "✓"; ic_col = C_OK; }
+        else if (states[i] == 3) { ic = "✗"; ic_col = C_ERR; }
+        else if (states[i] >= 4) { ic = "!"; ic_col = C_WARN; }
+        char dbuf[20], ntrim[16], seg[64];
+        ui_fmt_dur(elapsed_ms[i], dbuf, sizeof(dbuf));
+        copy_single_line_utf8(ntrim, sizeof(ntrim), names[i] ? names[i] : "w",
+                              names[i] ? strlen(names[i]) : 1u);
+        snprintf(seg, sizeof(seg), " · %s %s %s", ic, ntrim, dbuf);
+        size_t sc = disp_cols(seg);
+        if (used_cols + sc + (i + 1u < n ? 5u : 0u) > max_cols) break;
+        fprintf(stderr, " %s·%s %s%s%s %s%s%s %s%s%s",
+                col(c, C_SOFT), col(c, C_RESET),
+                col(c, ic_col), ic, col(c, C_RESET),
+                col(c, C_ICE), ntrim, col(c, C_RESET),
+                col(c, C_MUTED), dbuf, col(c, C_RESET));
+        used_cols += sc;
+        shown++;
+    }
+    if (n > shown) {
+        fprintf(stderr, " %s+%zu%s", col(c, C_MUTED), n - shown, col(c, C_RESET));
+    }
+    fflush(stderr);
+}
+
+void ui_subagent_clear_progress(const UiState *ui) {
+    if (!ui || !ui->tty_err) return;
+    fputs("\r\x1b[2K", stderr);
+    fflush(stderr);
+}
+
+void ui_subagent_card(const UiState *ui, const char *name, const char *model,
+                      int state, uint64_t dt_ms, uint64_t mem_id, uint64_t blob_id,
+                      const char *preview, const char *err) {
+    if (!ui) return;
+    bool c = ui->color_err;
+    const char *mark = (state == 2) ? "✓" : (state >= 4 ? "!" : "✗");
+    const char *mcol = (state == 2) ? C_OK : (state >= 4 ? C_WARN : C_ERR);
+    char dbuf[24], ntrim[24], mtrim[36];
+    ui_fmt_dur(dt_ms, dbuf, sizeof(dbuf));
+    copy_single_line_utf8(ntrim, sizeof(ntrim), name ? name : "w", name ? strlen(name) : 1u);
+    copy_single_line_utf8(mtrim, sizeof(mtrim), model ? model : "", model ? strlen(model) : 0u);
+
+    fprintf(stderr, "  %s▸%s %s%-14s%s",
+            col(c, C_BLUE), col(c, C_RESET),
+            col(c, C_ICE), ntrim, col(c, C_RESET));
+    if (mtrim[0]) {
+        fprintf(stderr, " %s[%s]%s", col(c, C_MUTED), mtrim, col(c, C_RESET));
+    }
+    fprintf(stderr, "  %s%s%s %s%s%s",
+            col(c, mcol), mark, col(c, C_RESET),
+            col(c, C_MUTED), dbuf, col(c, C_RESET));
+    if (mem_id > 0) {
+        fprintf(stderr, " %s· M%llu%s", col(c, C_BLUE), (unsigned long long)mem_id, col(c, C_RESET));
+    }
+    if (blob_id > 0) {
+        fprintf(stderr, " %s· B%llu%s", col(c, C_BLUE), (unsigned long long)blob_id, col(c, C_RESET));
+    }
+    fputc('\n', stderr);
+
+    if (err && err[0]) {
+        char etrim[140];
+        copy_single_line_utf8(etrim, sizeof(etrim), err, strlen(err));
+        fprintf(stderr, "    %s└%s %s%s%s\n",
+                col(c, C_ERR), col(c, C_RESET),
+                col(c, C_ERR), etrim, col(c, C_RESET));
+    } else if (preview && preview[0]) {
+        char ptrim[140];
+        copy_single_line_utf8(ptrim, sizeof(ptrim), preview, strlen(preview));
+        fprintf(stderr, "    %s└%s %s%s%s\n",
+                col(c, C_SOFT), col(c, C_RESET),
+                col(c, C_MUTED), ptrim, col(c, C_RESET));
+    }
 }
 
 void ui_clear_line(const UiState *ui) {

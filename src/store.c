@@ -323,10 +323,10 @@ bool store_open(Store *s, const char *dir) {
         return false;
     }
 
-    s->mem_log_fd  = open(s->mem_log_path,  O_RDWR | O_CREAT, 0644);
-    s->mem_idx_fd  = open(s->mem_idx_path,  O_RDWR | O_CREAT, 0644);
-    s->blob_log_fd = open(s->blob_log_path, O_RDWR | O_CREAT, 0644);
-    s->blob_idx_fd = open(s->blob_idx_path, O_RDWR | O_CREAT, 0644);
+    s->mem_log_fd  = open(s->mem_log_path,  O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    s->mem_idx_fd  = open(s->mem_idx_path,  O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    s->blob_log_fd = open(s->blob_log_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    s->blob_idx_fd = open(s->blob_idx_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (s->mem_log_fd < 0 || s->mem_idx_fd < 0 ||
         s->blob_log_fd < 0 || s->blob_idx_fd < 0) {
         store_close(s);

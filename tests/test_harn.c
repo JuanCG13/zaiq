@@ -6,6 +6,7 @@
 #include "json.h"
 #include "session.h"
 #include "store.h"
+#include "subagent.h"
 #include "tools.h"
 #include "ui.h"
 
@@ -1282,12 +1283,203 @@ static void test_images_and_vision(void) {
     g_pass++;
 }
 
+static void test_subagents_and_ro(void) {
+    /* 1) Schema JSON validity across all combinations (read_only, subagents, goal). */
+    for (int g = 0; g <= 1; g++) {
+        for (int s = 0; s <= 1; s++) {
+            for (int ro = 0; ro <= 1; ro++) {
+                Buf sch;
+                buf_init(&sch);
+                tools_schema_json_opts(&sch, g != 0, s != 0, ro != 0);
+                Arena a;
+                arena_init(&a, 16384u);
+                const char *jerr = NULL;
+                const JsonVal *root = json_parse(sch.data, sch.len, &a, &jerr);
+                CHECK(root && root->type == JSON_ARR, "tools_schema_json_opts valid JSON array");
+                if (ro) {
+                    CHECK(strstr(sch.data, "write_atomic") == NULL &&
+                          strstr(sch.data, "shell_exec") == NULL &&
+                          strstr(sch.data, "odd_log") == NULL, "ro schema excludes mutating tools");
+                }
+                if (s) {
+                    CHECK(strstr(sch.data, "spawn_subagents") != NULL, "schema includes spawn_subagents");
+                }
+                arena_free(&a);
+                buf_free(&sch);
+            }
+        }
+    }
+    CHECK(tools_is_mutating("write_atomic") && tools_is_mutating("shell_exec") &&
+          tools_is_mutating("odd_log") && !tools_is_mutating("read_range"), "tools_is_mutating");
+
+    /* 2) Pipe-task parser + /agents slash filter. */
+    SubagentSpec pspecs[SUBAGENT_MAX_WORKERS];
+    bool pro = false;
+    char pmod[128];
+    size_t pn = subagent_parse_pipe_tasks("@gemini-helium-low --ro sec: audit auth | perf: check loops | plain task",
+                                          &pro, pmod, sizeof(pmod), pspecs, SUBAGENT_MAX_WORKERS);
+    CHECK(pn == 3 && pro && strcmp(pmod, "gemini-helium-low") == 0, "parse_pipe_tasks header flags");
+    CHECK(strcmp(pspecs[0].name, "sec") == 0 && strcmp(pspecs[0].prompt, "audit auth") == 0 && pspecs[0].read_only, "spec 0");
+    CHECK(strcmp(pspecs[1].name, "perf") == 0 && strcmp(pspecs[1].prompt, "check loops") == 0, "spec 1");
+    CHECK(strcmp(pspecs[2].name, "w3") == 0 && strcmp(pspecs[2].prompt, "plain task") == 0, "spec 2");
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/ag", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/agents") == 0, "/agents slash cmd");
+
+    /* 3) Isolated parallel batch with partial failure, blob externalization, timeout, cancel & depth guard. */
+    char dir[] = "/tmp/zaiq_sub_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp subagent test");
+    char mock[512];
+    snprintf(mock, sizeof(mock), "%s/mock_zaiq.py", dir);
+    const char *py =
+        "#!/usr/bin/env python3\n"
+        "import os, sys, time\n"
+        "p = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else ''\n"
+        "m = sys.argv[sys.argv.index('--model') + 1] if '--model' in sys.argv else ''\n"
+        "d = sys.argv[sys.argv.index('--dir') + 1] if '--dir' in sys.argv else ''\n"
+        "ro = '--ro' in sys.argv\n"
+        "depth = os.environ.get('ZAIQ_SUBAGENT_DEPTH', '0')\n"
+        "if 'SYMLINK:' in p:\n"
+        "    tgt = p.split('SYMLINK:', 1)[1].strip().splitlines()[0]\n"
+        "    os.symlink(tgt, os.path.join(d, 'images'))\n"
+        "    fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())\n"
+        "    leaked = []\n"
+        "    for x in fds:\n"
+        "        if x <= 2: continue\n"
+        "        try:\n"
+        "            lk = os.readlink(f'/proc/self/fd/{x}')\n"
+        "            if any(k in lk for k in ('mem.jsonl','mem.idx','blobs.log','blobs.idx','session.jsonl')): leaked.append(lk)\n"
+        "        except OSError: pass\n"
+        "    print(f'SYM_OK LEAKED={len(leaked)}', flush=True)\n"
+        "    sys.exit(0)\n"
+        "if 'MIDSIZE' in p:\n"
+        "    print('M' * 1500 + 'TAIL_END', flush=True)\n"
+        "    sys.exit(0)\n"
+        "if 'PARTIAL_ERR' in p:\n"
+        "    print('partial stdout before crash', flush=True)\n"
+        "    sys.stderr.write('FATAL_AFTER_STDOUT\\n'); sys.stderr.flush(); sys.exit(7)\n"
+        "if 'HANG' in p:\n"
+        "    time.sleep(10)\n"
+        "if 'FAIL' in p:\n"
+        "    sys.stderr.write('worker exploded\\n'); sys.stderr.flush(); sys.exit(2)\n"
+        "if 'BIG' in p:\n"
+        "    time.sleep(0.15)\n"
+        "    print('X' * 3000 + f' M={m} RO={ro} D={depth} DIR={os.path.basename(d)}', flush=True)\n"
+        "    sys.exit(0)\n"
+        "time.sleep(0.15)\n"
+        "print(f'OK M={m} RO={ro} D={depth} DIR={os.path.basename(d)}', flush=True)\n";
+    CHECK(atomic_write_file(mock, py, strlen(py)) && chmod(mock, 0755) == 0, "write mock zaiq");
+
+    Store st;
+    CHECK(store_open(&st, dir), "open parent store");
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+
+    SubagentCfg scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.zaiq_bin = mock;
+    scfg.provider = "agy";
+    scfg.model = "m-default";
+    scfg.store_dir = dir;
+    scfg.max_parallel = 2;
+    scfg.timeout_sec = 5;
+
+    SubagentSpec specs[3];
+    memset(specs, 0, sizeof(specs));
+    strcpy(specs[0].name, "big");  strcpy(specs[0].prompt, "BIG task");  specs[0].read_only = true;
+    strcpy(specs[1].name, "bad");  strcpy(specs[1].prompt, "FAIL task");
+    strcpy(specs[2].name, "good"); strcpy(specs[2].prompt, "NORM task"); strcpy(specs[2].model, "m-fast");
+
+    SubagentResult res[3];
+    subagent_results_init(res, 3);
+    volatile sig_atomic_t cancel = 0;
+    char err[256];
+    CHECK(subagent_run_batch(&scfg, specs, 3, &st, &ccfg, &cancel, NULL, NULL, res, err, sizeof(err)), "batch ran");
+    CHECK(res[0].ok && res[0].blob_id > 0 && res[0].mem_id > 0 &&
+          strstr(res[0].output.data, "RO=True D=1") != NULL, "big worker blob + mem + ro + depth");
+    CHECK(!res[1].ok && res[1].state == SUB_STATE_ERR && strstr(res[1].err, "worker exploded") != NULL,
+          "partial failure isolated with stderr tail");
+    CHECK(res[2].ok && res[2].mem_id > 0 && strstr(res[2].output.data, "M=m-fast") != NULL,
+          "sibling succeeded with per-worker model");
+    subagent_results_free(res, 3);
+
+    /* Per-worker timeout kills only hanging worker, sibling finishes cleanly. */
+    scfg.timeout_sec = 1;
+    SubagentSpec tspecs[2];
+    memset(tspecs, 0, sizeof(tspecs));
+    strcpy(tspecs[0].name, "slow"); strcpy(tspecs[0].prompt, "HANG");
+    strcpy(tspecs[1].name, "fast"); strcpy(tspecs[1].prompt, "FAST");
+    SubagentResult tres[2];
+    subagent_results_init(tres, 2);
+    CHECK(subagent_run_batch(&scfg, tspecs, 2, &st, &ccfg, &cancel, NULL, NULL, tres, err, sizeof(err)), "timeout batch ran");
+    CHECK(tres[0].timed_out && tres[0].state == SUB_STATE_TIMEOUT && tres[1].ok, "timeout isolated to slow worker");
+    subagent_results_free(tres, 2);
+
+    /* Cancel flag kills hanging worker promptly (<1s). */
+    scfg.timeout_sec = 10;
+    cancel = 1;
+    SubagentResult cres[1];
+    subagent_results_init(cres, 1);
+    uint64_t ct0 = now_mono_ns();
+    CHECK(subagent_run_batch(&scfg, tspecs, 1, &st, &ccfg, &cancel, NULL, NULL, cres, err, sizeof(err)), "cancel batch ran");
+    CHECK(cres[0].cancelled && ((now_mono_ns() - ct0) / 1000000ULL) < 1000u, "cancel fast cleanup");
+    subagent_results_free(cres, 1);
+
+    /* Recursion depth guard rejects depth >= SUBAGENT_MAX_DEPTH. */
+    cancel = 0;
+    CHECK(setenv("ZAIQ_SUBAGENT_DEPTH", "2", 1) == 0, "set depth 2");
+    SubagentResult dres[1];
+    subagent_results_init(dres, 1);
+    CHECK(!subagent_run_batch(&scfg, tspecs, 1, &st, &ccfg, &cancel, NULL, NULL, dres, err, sizeof(err)) &&
+          strstr(err, "recursion depth") != NULL, "recursion depth guard blocks");
+    subagent_results_free(dres, 1);
+    unsetenv("ZAIQ_SUBAGENT_DEPTH");
+
+    /* Regression checks: symlink cleanup safety, zero leaked parent FDs, 1500B blob, partial-stdout error. */
+    char victim_dir[512], victim_file[560];
+    snprintf(victim_dir, sizeof(victim_dir), "%s/victim", dir);
+    snprintf(victim_file, sizeof(victim_file), "%s/keep.txt", victim_dir);
+    CHECK(mkdir_p(victim_dir) && atomic_write_file(victim_file, "safe", 4), "create victim file");
+    SubagentSpec rspecs[3];
+    memset(rspecs, 0, sizeof(rspecs));
+    strcpy(rspecs[0].name, "sym");
+    snprintf(rspecs[0].prompt, sizeof(rspecs[0].prompt), "SYMLINK:%s", victim_dir);
+    strcpy(rspecs[1].name, "mid");  strcpy(rspecs[1].prompt, "MIDSIZE");
+    strcpy(rspecs[2].name, "perr"); strcpy(rspecs[2].prompt, "PARTIAL_ERR");
+    SubagentResult rres[3];
+    subagent_results_init(rres, 3);
+    scfg.timeout_sec = 5;
+    cancel = 0;
+    CHECK(subagent_run_batch(&scfg, rspecs, 3, &st, &ccfg, &cancel, NULL, NULL, rres, err, sizeof(err)), "reg batch ran");
+    struct stat vst;
+    CHECK(stat(victim_file, &vst) == 0, "symlink in worker images did not delete victim file");
+    CHECK(rres[0].ok && strstr(rres[0].output.data, "LEAKED=0") != NULL, "zero leaked parent store fds");
+    CHECK(rres[1].ok && rres[1].blob_id > 0, "1500B output externalized to real blob (no B0)");
+    Buf perr_mem; buf_init(&perr_mem);
+    CHECK(!rres[2].ok && rres[2].mem_id > 0 && store_mem_get_raw(&st, rres[2].mem_id, &perr_mem) &&
+          strstr(perr_mem.data, "FATAL_AFTER_STDOUT") != NULL &&
+          strstr(perr_mem.data, "partial stdout before crash") != NULL,
+          "failing worker preserves both error and partial stdout in M#");
+    buf_free(&perr_mem);
+    subagent_results_free(rres, 3);
+    unlink(victim_file);
+    rmdir(victim_dir);
+
+    store_close(&st);
+    unlink(mock);
+    char sub_root[512];
+    snprintf(sub_root, sizeof(sub_root), "%s/subagents", dir);
+    rmdir(sub_root);
+    rm_store_dir(dir);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
     test_ui_helpers();
     test_agy_provider();
     test_images_and_vision();
+    test_subagents_and_ro();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

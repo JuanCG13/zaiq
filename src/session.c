@@ -51,7 +51,7 @@ bool session_open(Session *sess, const char *dir) {
     sess->fd = -1;
     if (!dir || !mkdir_p(dir)) return false;
     if (!path_join(sess->path, sizeof(sess->path), dir, "session.jsonl")) return false;
-    sess->fd = open(sess->path, O_RDWR | O_CREAT, 0644);
+    sess->fd = open(sess->path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (sess->fd < 0) return false;
     struct stat st;
     if (fstat(sess->fd, &st) != 0) {

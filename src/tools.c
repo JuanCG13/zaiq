@@ -16,7 +16,15 @@
 
 #define SHELL_MAX_CAPTURE (1024u * 1024u)
 
-void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
+bool tools_is_mutating(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "write_atomic") == 0 ||
+           strcmp(name, "shell_exec") == 0 ||
+           strcmp(name, "odd_log") == 0;
+}
+
+void tools_schema_json_opts(Buf *out, bool include_goal_tools,
+                            bool include_subagents, bool read_only) {
     buf_append_str(out,
         "["
         "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
@@ -26,21 +34,25 @@ void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
         "\"start_line\":{\"type\":\"integer\"},"
         "\"end_line\":{\"type\":\"integer\"}"
         "},\"required\":[\"path\"]}}},"
+    );
+    if (!read_only) {
+        buf_append_str(out,
+            "{\"type\":\"function\",\"function\":{\"name\":\"write_atomic\","
+            "\"description\":\"Atomically write full file contents (mkstemp + fsync + rename).\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"path\":{\"type\":\"string\"},"
+            "\"content\":{\"type\":\"string\"}"
+            "},\"required\":[\"path\",\"content\"]}}},"
 
-        "{\"type\":\"function\",\"function\":{\"name\":\"write_atomic\","
-        "\"description\":\"Atomically write full file contents (mkstemp + fsync + rename).\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"path\":{\"type\":\"string\"},"
-        "\"content\":{\"type\":\"string\"}"
-        "},\"required\":[\"path\",\"content\"]}}},"
-
-        "{\"type\":\"function\",\"function\":{\"name\":\"shell_exec\","
-        "\"description\":\"Execute a shell command and capture stdout+stderr (auto-externalized above threshold).\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"command\":{\"type\":\"string\"},"
-        "\"timeout_sec\":{\"type\":\"integer\"}"
-        "},\"required\":[\"command\"]}}},"
-
+            "{\"type\":\"function\",\"function\":{\"name\":\"shell_exec\","
+            "\"description\":\"Execute a shell command and capture stdout+stderr (auto-externalized above threshold).\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"command\":{\"type\":\"string\"},"
+            "\"timeout_sec\":{\"type\":\"integer\"}"
+            "},\"required\":[\"command\"]}}},"
+        );
+    }
+    buf_append_str(out,
         "{\"type\":\"function\",\"function\":{\"name\":\"mem_put\","
         "\"description\":\"Save a durable memory entry and update the mmap pointer index.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -71,15 +83,34 @@ void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
         "\"id\":{\"type\":\"integer\"},"
         "\"offset\":{\"type\":\"integer\"},"
         "\"max_bytes\":{\"type\":\"integer\"}"
-        "},\"required\":[\"id\"]}}},"
-
-        "{\"type\":\"function\",\"function\":{\"name\":\"odd_log\","
-        "\"description\":\"Append a timestamped log entry under ## Log in an ODD markdown file atomically.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"path\":{\"type\":\"string\"},"
-        "\"entry\":{\"type\":\"string\"}"
-        "},\"required\":[\"path\",\"entry\"]}}}"
+        "},\"required\":[\"id\"]}}}"
     );
+    if (!read_only) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"odd_log\","
+            "\"description\":\"Append a timestamped log entry under ## Log in an ODD markdown file atomically.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"path\":{\"type\":\"string\"},"
+            "\"entry\":{\"type\":\"string\"}"
+            "},\"required\":[\"path\",\"entry\"]}}}"
+        );
+    }
+    if (include_subagents) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"spawn_subagents\","
+            "\"description\":\"Run up to 6 isolated parallel subagent workers and return concise handoffs with M#/B# pointers.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+            "\"name\":{\"type\":\"string\"},"
+            "\"prompt\":{\"type\":\"string\"},"
+            "\"model\":{\"type\":\"string\"},"
+            "\"read_only\":{\"type\":\"boolean\"}"
+            "},\"required\":[\"prompt\"]}},"
+            "\"read_only\":{\"type\":\"boolean\"},"
+            "\"timeout_sec\":{\"type\":\"integer\"}"
+            "},\"required\":[\"tasks\"]}}}"
+        );
+    }
     if (include_goal_tools) {
         buf_append_str(out,
             ",{\"type\":\"function\",\"function\":{\"name\":\"goal_done\","
@@ -96,6 +127,10 @@ void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
         );
     }
     buf_append_ch(out, ']');
+}
+
+void tools_schema_json_ex(Buf *out, bool include_goal_tools) {
+    tools_schema_json_opts(out, include_goal_tools, false, false);
 }
 
 void tools_schema_json(Buf *out) {

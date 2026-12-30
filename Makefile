@@ -6,11 +6,11 @@ PREFIX  ?= $(HOME)/.local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
 
 BUILD   := build
-LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c src/ui.c src/agy.c src/image.c
+LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c src/ui.c src/agy.c src/image.c src/subagent.c
 CLI_SRC := src/main.c
 TST_SRC := tests/test_harn.c
 
-LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/image.h
+LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/image.h src/subagent.h
 
 .PHONY: all install uninstall test asan bench clean
 

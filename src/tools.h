@@ -13,6 +13,9 @@ typedef enum {
 
 void tools_schema_json(Buf *out);
 void tools_schema_json_ex(Buf *out, bool include_goal_tools);
+void tools_schema_json_opts(Buf *out, bool include_goal_tools,
+                            bool include_subagents, bool read_only);
+bool tools_is_mutating(const char *name);
 
 bool tools_execute(Store *s, const CompactCfg *cfg,
                    const char *name, const char *args_json, size_t args_len,

@@ -149,9 +149,22 @@ void ui_banner(const UiState *ui, const char *provider, const char *model,
 
 void ui_help(const UiState *ui);
 
+void ui_prompt_status_ex(const UiState *ui, const char *provider,
+                         const char *model, const char *effort,
+                         size_t ctx_used, size_t max_ctx,
+                         size_t wm_used, size_t max_wm, uint32_t mem_cnt,
+                         uint64_t tok_tot);
 void ui_prompt_status(const UiState *ui, size_t ctx_used, size_t max_ctx,
                       size_t wm_used, size_t max_wm, uint32_t mem_cnt,
                       uint64_t tok_tot);
+
+void ui_subagent_progress(const UiState *ui, const char *const *names,
+                          const int *states, const uint64_t *elapsed_ms,
+                          size_t n, uint64_t batch_ms, size_t frame);
+void ui_subagent_clear_progress(const UiState *ui);
+void ui_subagent_card(const UiState *ui, const char *name, const char *model,
+                      int state, uint64_t dt_ms, uint64_t mem_id, uint64_t blob_id,
+                      const char *preview, const char *err);
 
 void ui_clear_line(const UiState *ui);
 

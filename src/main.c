@@ -6,9 +6,12 @@
 #include "json.h"
 #include "session.h"
 #include "store.h"
+#include "subagent.h"
 #include "tools.h"
 #include "ui.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,6 +183,7 @@ typedef struct {
     bool         resume;
     bool         thinking;
     bool         verbose;
+    bool         read_only;
 } CliOpts;
 
 typedef struct {
@@ -262,18 +266,19 @@ static void opts_finalize(CliOpts *o) {
 
 static void print_usage(void) {
     puts(
-        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.8)\n"
+        "ZaiQ (zaiq) — zero-dependency C11 agent harness (v0.9)\n"
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
+        "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
         "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
-        "  zaiq mem get <id> [--dir D]            O(1) pread lookup of M<id>\n"
+        "  zaiq mem get <id|M#> [--dir D]         O(1) pread lookup of M<id>\n"
         "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
         "  zaiq mem list [--dir D]                List active memory pointers\n"
         "  zaiq mem catalog [--max-tokens N] [--pinned] [--dir D]\n"
         "  zaiq mem rebuild [--dir D]             Rebuild mem.idx and blobs.idx\n"
-        "  zaiq blob get <id> [--offset N] [--len N] [--dir D]\n"
+        "  zaiq blob get <id|B#> [--offset N] [--len N] [--dir D]\n"
         "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
         "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
         "\n"
@@ -297,7 +302,8 @@ static void print_usage(void) {
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
-        "  --timeout <sec>         HTTP timeout (default: 120s); agy idle timeout (default: 600s, 0=off)\n"
+        "  --timeout <sec>         HTTP timeout (120s); agy idle (0=off in chat, 600s in goal/-p)\n"
+        "  --ro, --read-only       Block mutating tools (for safe read-only workers)\n"
         "  --verbose               Log token budget, retries, and tool timings to stderr"
     );
 }
@@ -532,6 +538,183 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
            rt->effort_buf[0] ? rt->effort_buf : "-",
            cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
+}
+
+static uint64_t parse_prefixed_id(const char *s, char prefix) {
+    if (!s || !s[0]) return 0;
+    if ((s[0] == prefix || s[0] == (char)tolower((unsigned char)prefix)) && s[1]) {
+        s++;
+    }
+    if (!isdigit((unsigned char)s[0])) return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return 0;
+    return (uint64_t)v;
+}
+
+typedef struct {
+    const UiState *ui;
+    size_t         frame;
+} SubagentUiState;
+
+static void on_subagent_progress(void *ctx, const SubagentSnap *snaps, size_t n, uint64_t batch_ms) {
+    SubagentUiState *su = (SubagentUiState *)ctx;
+    if (!su || !su->ui) return;
+    const char *names[SUBAGENT_MAX_WORKERS];
+    int states[SUBAGENT_MAX_WORKERS];
+    uint64_t elapsed[SUBAGENT_MAX_WORKERS];
+    size_t lim = n > SUBAGENT_MAX_WORKERS ? SUBAGENT_MAX_WORKERS : n;
+    for (size_t i = 0; i < lim; i++) {
+        names[i] = snaps[i].name;
+        states[i] = (int)snaps[i].state;
+        elapsed[i] = snaps[i].elapsed_ms;
+    }
+    ui_subagent_progress(su->ui, names, states, elapsed, lim, batch_ms, su->frame++);
+}
+
+static void build_subagent_cfg(const RuntimeState *rt, const CliOpts *opts,
+                               int timeout_override, SubagentCfg *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->provider     = provider_name(rt->provider);
+    cfg->model        = rt->model_buf;
+    cfg->effort       = rt->effort_buf[0] ? rt->effort_buf : NULL;
+    cfg->url          = opts->url;
+    cfg->key_env      = opts->key_env;
+    cfg->store_dir    = opts->dir;
+    cfg->odd_path     = rt->odd_buf[0] ? rt->odd_buf : NULL;
+    cfg->max_ctx      = rt->cfg.max_ctx_tokens;
+    cfg->max_workmem  = rt->cfg.max_workmem_tokens;
+    cfg->max_parallel = SUBAGENT_DEFAULT_PARALLEL;
+    cfg->max_steps    = opts->max_steps > 0 ? opts->max_steps : SUBAGENT_DEFAULT_STEPS;
+    cfg->max_tokens   = opts->max_tokens;
+    cfg->timeout_sec  = (timeout_override < 0) ? -1
+                      : (timeout_override > 0 ? timeout_override : SUBAGENT_DEFAULT_TIMEOUT);
+}
+
+static void format_subagent_handoff(const SubagentResult *res, size_t n, Buf *out) {
+    size_t ok_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (res[i].ok) ok_n++;
+    }
+    buf_append_f(out, "[SUBAGENT BATCH: %zu/%zu succeeded]\n", ok_n, n);
+    for (size_t i = 0; i < n; i++) {
+        const SubagentResult *r = &res[i];
+        const char *st = r->ok ? "ok" : (r->timed_out ? "timeout" : (r->cancelled ? "cancelled" : "err"));
+        buf_append_f(out, "\n### %s (%s, %llums", r->name, st, (unsigned long long)r->dt_ms);
+        if (r->mem_id > 0) buf_append_f(out, ", M%llu", (unsigned long long)r->mem_id);
+        if (r->blob_id > 0) buf_append_f(out, ", B%llu", (unsigned long long)r->blob_id);
+        buf_append_str(out, ")\n");
+        if (!r->ok && r->err[0]) {
+            buf_append_f(out, "error: %s\n", r->err);
+        }
+        if (r->output.len > 0) {
+            size_t take = r->output.len;
+            if (r->blob_id > 0 && take > SUBAGENT_HANDOFF_PREVIEW_MAX) {
+                take = SUBAGENT_HANDOFF_PREVIEW_MAX;
+                while (take > 0 && take < r->output.len &&
+                       ((unsigned char)r->output.data[take] & 0xC0u) == 0x80u) {
+                    take--;
+                }
+            }
+            buf_append(out, r->output.data, take);
+            if (take < r->output.len && r->blob_id > 0) {
+                buf_append_f(out, "\n...(truncated, read full output via B%llu)",
+                             (unsigned long long)r->blob_id);
+            }
+            buf_append_ch(out, '\n');
+        } else if (r->ok) {
+            buf_append_str(out, "(empty output)\n");
+        }
+    }
+}
+
+static bool exec_spawn_subagents_tool(RuntimeState *rt, const CliOpts *opts,
+                                      const char *args_json, size_t args_len,
+                                      Buf *out, uint64_t *blob_id_out, bool *is_err_out) {
+    *is_err_out = false;
+    *blob_id_out = 0;
+    Arena a;
+    arena_init(&a, 16384u);
+    const char *jerr = NULL;
+    const JsonVal *args = json_parse(args_json && args_len ? args_json : "{}",
+                                     args_json && args_len ? args_len : 2u, &a, &jerr);
+    if (!args || args->type != JSON_OBJ) {
+        buf_append_f(out, "error: invalid spawn_subagents JSON (%s)", jerr ? jerr : "expected object");
+        *is_err_out = true;
+        arena_free(&a);
+        return true;
+    }
+    const JsonVal *tasks = json_get(args, "tasks");
+    size_t n = json_arr_len(tasks);
+    if (n == 0 || n > SUBAGENT_MAX_WORKERS) {
+        buf_append_f(out, "error: tasks array must contain 1..%u items (got %zu)",
+                     (unsigned)SUBAGENT_MAX_WORKERS, n);
+        *is_err_out = true;
+        arena_free(&a);
+        return true;
+    }
+    bool batch_ro = json_get_bool(args, "read_only", false);
+    int to_sec = (int)json_get_i64(args, "timeout_sec", SUBAGENT_DEFAULT_TIMEOUT);
+    if (to_sec < 10) to_sec = SUBAGENT_DEFAULT_TIMEOUT;
+
+    SubagentSpec specs[SUBAGENT_MAX_WORKERS];
+    memset(specs, 0, sizeof(specs));
+    for (size_t i = 0; i < n; i++) {
+        const JsonVal *t = json_arr_get(tasks, i);
+        const char *nm = json_get_str(t, "name", "");
+        const char *pr = json_get_str(t, "prompt", "");
+        const char *md = json_get_str(t, "model", "");
+        bool ro = json_get_bool(t, "read_only", batch_ro) || opts->read_only;
+        if (!pr[0]) {
+            buf_append_f(out, "error: task[%zu] missing prompt", i);
+            *is_err_out = true;
+            arena_free(&a);
+            return true;
+        }
+        if (nm[0]) copy_single_line_utf8(specs[i].name, sizeof(specs[i].name), nm, strlen(nm));
+        else snprintf(specs[i].name, sizeof(specs[i].name), "w%zu", i + 1u);
+        size_t plen = strlen(pr);
+        if (plen >= sizeof(specs[i].prompt)) plen = sizeof(specs[i].prompt) - 1u;
+        memcpy(specs[i].prompt, pr, plen);
+        specs[i].prompt[plen] = '\0';
+        if (md[0]) copy_single_line_utf8(specs[i].model, sizeof(specs[i].model), md, strlen(md));
+        specs[i].read_only = ro;
+    }
+    arena_free(&a);
+
+    SubagentCfg scfg;
+    build_subagent_cfg(rt, opts, to_sec, &scfg);
+    SubagentResult res[SUBAGENT_MAX_WORKERS];
+    subagent_results_init(res, n);
+    SubagentUiState su = { .ui = &rt->ui, .frame = 0u };
+    char berr[256];
+    berr[0] = '\0';
+    bool ran = subagent_run_batch(&scfg, specs, n, &rt->store, &rt->cfg,
+                                  &g_cancel, on_subagent_progress, &su, res, berr, sizeof(berr));
+    ui_subagent_clear_progress(&rt->ui);
+    if (!ran) {
+        buf_append_f(out, "error: %s", berr[0] ? berr : "subagent batch failed");
+        *is_err_out = true;
+        subagent_results_free(res, n);
+        return true;
+    }
+    size_t ok_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (res[i].ok) ok_n++;
+        ui_subagent_card(&rt->ui, res[i].name, res[i].model, (int)res[i].state,
+                         res[i].dt_ms, res[i].mem_id, res[i].blob_id,
+                         res[i].output.data, res[i].err);
+    }
+    Buf full;
+    buf_init(&full);
+    format_subagent_handoff(res, n, &full);
+    compact_externalize(&rt->store, rt->cfg.blob_threshold_bytes, "spawn_subagents",
+                        full.data ? full.data : "", full.len, blob_id_out, out);
+    buf_free(&full);
+    if (ok_n == 0) *is_err_out = true;
+    subagent_results_free(res, n);
+    return true;
 }
 
 static bool text_is_blank(const char *s) {
@@ -816,11 +999,17 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
             buf_append_f(&wire,
                          "[ZAIQ MEMORY CONTRACT]\n"
                          "Store dir: %s (pointer-indexed via `zaiq mem` / `zaiq blob`).\n"
-                         "On status questions, check `zaiq mem list --dir %s` and `zaiq mem get <id> --dir %s` first.\n"
+                         "On status questions, check `zaiq mem list --dir %s` and `zaiq mem get <id|M#> --dir %s` first.\n"
                          "Before finishing any non-trivial fix/feature or decision, save a short pointer:\n"
                          "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
+                         "For parallel isolated fan-out workers (<=6), you may run:\n"
+                         "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+            if (opts->read_only) {
+                buf_append_str(&wire,
+                               "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
+            }
             if (goal_mode) {
                 buf_append_str(&wire,
                                "Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
@@ -865,13 +1054,24 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
         buf_init(&resp);
         AgyTurnResult res;
         agy_cb_start_llm(&actx);
-        /* agy emits no stdout while thinking or generating large tool edits; use a higher default idle cap. */
-        int agy_timeout = opts->timeout_explicit ? opts->timeout_sec : AGY_DEFAULT_IDLE_TIMEOUT_SEC;
+        /* Interactive agy has no artificial idle cap (Ctrl+C cancels instantly); goal/-p keep 600s safety cap. */
+        bool interactive_agy = (!goal_mode && !opts->prompt && rt->ui.tty_in);
+        int agy_timeout = opts->timeout_explicit
+            ? opts->timeout_sec
+            : (interactive_agy ? 0 : AGY_DEFAULT_IDLE_TIMEOUT_SEC);
         bool ok = agy_send_turn(&rt->agy, wire.data, agy_timeout, &g_cancel, &cbs, &res, &resp);
         agy_cb_stop_spinners(&actx);
         buf_free(&wire);
 
         if (res.cancelled || g_cancel) {
+            if (actx.tool_count > 0) {
+                size_t cur_ctx = actx.live.ctx_used ? actx.live.ctx_used : rt->last_stats.total_tokens;
+                size_t pct = rt->cfg.max_ctx_tokens > 0
+                    ? (cur_ctx * 100u) / rt->cfg.max_ctx_tokens : 0u;
+                agy_save_checkpoint(rt, &actx, user_prompt, "Cancelled checkpoint",
+                                    actx.tool_count, pct);
+            }
+            rt->last_stats.total_tokens = 0;
             buf_free(&actx.step_text);
             buf_free(&actx.pending_text);
             buf_free(&actx.streamed_commentary);
@@ -1146,7 +1346,9 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     const char *api_key = (opts->key_env && opts->key_env[0]) ? getenv(opts->key_env) : NULL;
     Buf tools_json;
     buf_init(&tools_json);
-    tools_schema_json_ex(&tools_json, goal_mode);
+    tools_schema_json_opts(&tools_json, goal_mode,
+                           !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
+                           opts->read_only);
 
     uint64_t last_tc_hash = 0;
     int tc_repeat = 0;
@@ -1548,10 +1750,19 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             UiSpinner tool_sp;
             ui_spinner_start(&tool_sp, &rt->ui, live_steer, true, tname, preview, 0, 0, &live);
             uint64_t tt0 = now_mono_ns();
-            tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
-                             &step_sig, &sbuf, &g_cancel);
+            if (opts->read_only && tools_is_mutating(tname)) {
+                ui_spinner_stop(&tool_sp);
+                buf_append_f(&tout, "error: tool '%s' is blocked in read-only (--ro) mode", tname);
+                is_err = true;
+            } else if (strcmp(tname, "spawn_subagents") == 0) {
+                ui_spinner_stop(&tool_sp);
+                exec_spawn_subagents_tool(rt, opts, args, alen, &tout, &bid, &is_err);
+            } else {
+                tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
+                                 &step_sig, &sbuf, &g_cancel);
+                ui_spinner_stop(&tool_sp);
+            }
             uint64_t tus = (now_mono_ns() - tt0) / 1000ULL;
-            ui_spinner_stop(&tool_sp);
 
             ui_tool_line(&rt->ui, tname, preview, is_err, tus, bid);
             ui_tool_detail(&rt->ui, tname, tout.data ? tout.data : "", is_err);
@@ -1863,6 +2074,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--max-iters") == 0 && *i + 1 < argc)  { opts->max_iters = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--max-retries") == 0 && *i + 1 < argc){ opts->max_retries = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); opts->timeout_explicit = true; return true; }
+    if (strcmp(a, "--ro") == 0 || strcmp(a, "--read-only") == 0) { opts->read_only = true; return true; }
     if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
     if (strcmp(a, "--thinking") == 0)                    { opts->thinking = true; return true; }
     if (strcmp(a, "--verbose") == 0)                     { opts->verbose = true; return true; }
@@ -1964,9 +2176,10 @@ static int cmd_chat(int argc, char **argv) {
             if (rt.images.count > 0) {
                 (void)show_image_card(&rt, opts.dir, true);
             }
-            ui_prompt_status(&rt.ui, rt.last_stats.total_tokens, rt.cfg.max_ctx_tokens,
-                             rt.last_stats.workmem_tokens, rt.cfg.max_workmem_tokens,
-                             store_mem_count(&rt.store), rt.total_in_tok + rt.total_out_tok);
+            ui_prompt_status_ex(&rt.ui, provider_name(rt.provider), rt.model_buf, rt.effort_buf,
+                                rt.last_stats.total_tokens, rt.cfg.max_ctx_tokens,
+                                rt.last_stats.workmem_tokens, rt.cfg.max_workmem_tokens,
+                                store_mem_count(&rt.store), rt.total_in_tok + rt.total_out_tok);
             int n = ui_readline_ex(&rt.ui, line, sizeof(line), draft,
                                    paste_buf, sizeof(paste_buf), hist, &hist_len, &g_cancel);
             if (n == UI_READ_PASTE_IMG) {
@@ -2118,9 +2331,17 @@ static int cmd_chat(int argc, char **argv) {
                     snprintf(title, sizeof(title), "Model (%s)", provider_name(rt.provider));
                     int pick = ui_select_menu(&rt.ui, title, ids, descs, cnt, cur, &g_cancel);
                     if (pick >= 0 && (size_t)pick < cnt) {
+                        bool changed = (strcmp(rt.model_buf, ids[pick]) != 0);
                         copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), ids[pick], strlen(ids[pick]));
-                        char msg[320];
-                        snprintf(msg, sizeof(msg), "model = %s", rt.model_buf);
+                        bool restarted = false;
+                        if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                            agy_close(&rt.agy);
+                            rt.last_stats.total_tokens = 0;
+                            restarted = true;
+                        }
+                        char msg[360];
+                        snprintf(msg, sizeof(msg), "model = %s%s", rt.model_buf,
+                                 restarted ? " (fresh agy session on next turn)" : "");
                         ui_info(&rt.ui, msg);
                     }
                 } else {
@@ -2140,12 +2361,20 @@ static int cmd_chat(int argc, char **argv) {
                     int pick = ui_select_menu(&rt.ui, "Thinking effort (agy)",
                                               EFFORT_IDS, EFFORT_DESCS, cnt, cur, &g_cancel);
                     if (pick >= 0 && (size_t)pick < cnt) {
+                        const char *ne = (pick == 0) ? "" : EFFORT_IDS[pick];
+                        bool changed = (strcmp(rt.effort_buf, ne) != 0);
                         if (pick == 0) rt.effort_buf[0] = '\0';
-                        else copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf),
-                                                   EFFORT_IDS[pick], strlen(EFFORT_IDS[pick]));
-                        char msg[128];
-                        snprintf(msg, sizeof(msg), "effort = %s",
-                                 rt.effort_buf[0] ? rt.effort_buf : "default");
+                        else copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf), ne, strlen(ne));
+                        bool restarted = false;
+                        if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                            agy_close(&rt.agy);
+                            rt.last_stats.total_tokens = 0;
+                            restarted = true;
+                        }
+                        char msg[160];
+                        snprintf(msg, sizeof(msg), "effort = %s%s",
+                                 rt.effort_buf[0] ? rt.effort_buf : "default",
+                                 restarted ? " (fresh agy session on next turn)" : "");
                         ui_info(&rt.ui, msg);
                     }
                 } else {
@@ -2156,14 +2385,27 @@ static int cmd_chat(int argc, char **argv) {
             if (strncmp(line, "/effort ", 8) == 0) {
                 const char *ev = line + 8;
                 if (strcmp(ev, "default") == 0) {
+                    bool changed = (rt.effort_buf[0] != '\0');
                     rt.effort_buf[0] = '\0';
+                    if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                        agy_close(&rt.agy);
+                        rt.last_stats.total_tokens = 0;
+                    }
                     ui_info(&rt.ui, "effort = default");
                 } else if (!valid_effort(ev)) {
                     ui_err(&rt.ui, "usage: /effort <default|none|low|medium|high|xhigh|max>");
                 } else {
+                    bool changed = (strcmp(rt.effort_buf, ev) != 0);
                     copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf), ev, strlen(ev));
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "effort = %s", rt.effort_buf);
+                    bool restarted = false;
+                    if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                        agy_close(&rt.agy);
+                        rt.last_stats.total_tokens = 0;
+                        restarted = true;
+                    }
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "effort = %s%s", rt.effort_buf,
+                             restarted ? " (fresh agy session on next turn)" : "");
                     ui_info(&rt.ui, msg);
                 }
                 continue;
@@ -2196,10 +2438,93 @@ static int cmd_chat(int argc, char **argv) {
                 ui_info(&rt.ui, msg);
                 continue;
             }
+            if (strcmp(line, "/agents") == 0 || strcmp(line, "/sub") == 0 || strcmp(line, "/swarm") == 0) {
+                ui_info(&rt.ui, "usage: /agents [@model] [--ro] <task1> | <task2> ...  (or /agents list)");
+                continue;
+            }
+            if (strcmp(line, "/agents list") == 0 || strcmp(line, "/sub list") == 0 || strcmp(line, "/swarm list") == 0) {
+                uint64_t ids[16];
+                size_t found = store_mem_find(&rt.store, "subagent/", false, ids, 16);
+                for (size_t i = 0; i < found; i++) {
+                    const MemIdxEntry *e = store_mem_entry(&rt.store, ids[i]);
+                    if (e) {
+                        printf("  [M%llu] %s | %ut — %s\n",
+                               (unsigned long long)e->id, e->key, e->body_tokens, e->title);
+                    }
+                }
+                if (found == 0) ui_info(&rt.ui, "no subagent results saved yet");
+                continue;
+            }
+            if (strncmp(line, "/agents ", 8) == 0 || strncmp(line, "/sub ", 5) == 0 ||
+                strncmp(line, "/swarm ", 7) == 0) {
+                const char *arg = (line[1] == 'a') ? (line + 8)
+                                : (line[2] == 'w') ? (line + 7) : (line + 5);
+                SubagentSpec specs[SUBAGENT_MAX_WORKERS];
+                bool batch_ro = false;
+                char wmodel[256];
+                size_t ntasks = subagent_parse_pipe_tasks(arg, &batch_ro, wmodel, sizeof(wmodel),
+                                                          specs, SUBAGENT_MAX_WORKERS);
+                if (ntasks == 0) {
+                    ui_err(&rt.ui, "usage: /agents [@model] [--ro] [role:]task1 | [role2:]task2 ...");
+                    continue;
+                }
+                if (opts.read_only) {
+                    for (size_t i = 0; i < ntasks; i++) specs[i].read_only = true;
+                }
+                SubagentCfg scfg;
+                int sto = opts.timeout_explicit ? (opts.timeout_sec == 0 ? -1 : opts.timeout_sec)
+                                                : SUBAGENT_DEFAULT_TIMEOUT;
+                build_subagent_cfg(&rt, &opts, sto, &scfg);
+                SubagentResult sres[SUBAGENT_MAX_WORKERS];
+                subagent_results_init(sres, ntasks);
+                SubagentUiState su = { .ui = &rt.ui, .frame = 0u };
+                char berr[256];
+                berr[0] = '\0';
+                bool ran = subagent_run_batch(&scfg, specs, ntasks, &rt.store, &rt.cfg,
+                                              &g_cancel, on_subagent_progress, &su, sres,
+                                              berr, sizeof(berr));
+                ui_subagent_clear_progress(&rt.ui);
+                if (!ran) {
+                    ui_err(&rt.ui, berr[0] ? berr : "subagent batch failed");
+                    subagent_results_free(sres, ntasks);
+                    continue;
+                }
+                for (size_t i = 0; i < ntasks; i++) {
+                    ui_subagent_card(&rt.ui, sres[i].name, sres[i].model, (int)sres[i].state,
+                                     sres[i].dt_ms, sres[i].mem_id, sres[i].blob_id,
+                                     sres[i].output.data, sres[i].err);
+                }
+                Buf handoff;
+                buf_init(&handoff);
+                format_subagent_handoff(sres, ntasks, &handoff);
+                if (handoff.len > 0) {
+                    ui_print_assistant(&rt.ui, handoff.data);
+                    char hsum[180];
+                    snprintf(hsum, sizeof(hsum), "[T%u] subagent batch (%zu workers)",
+                             rt.turns.next_id, ntasks);
+                    rt_push_turn(&rt, TURN_USER, handoff.data, hsum, false, 0, NULL, NULL, NULL);
+                    if (rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                        /* Re-seed warm agy with fresh <=5K working memory containing new M#/B# pointers. */
+                        agy_close(&rt.agy);
+                        rt.last_stats.total_tokens = 0;
+                    }
+                }
+                buf_free(&handoff);
+                subagent_results_free(sres, ntasks);
+                continue;
+            }
             if (strncmp(line, "/model ", 7) == 0) {
+                bool changed = (strcmp(rt.model_buf, line + 7) != 0);
                 copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), line + 7, strlen(line + 7));
-                char msg[300];
-                snprintf(msg, sizeof(msg), "model = %.250s", rt.model_buf);
+                bool restarted = false;
+                if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
+                    agy_close(&rt.agy);
+                    rt.last_stats.total_tokens = 0;
+                    restarted = true;
+                }
+                char msg[360];
+                snprintf(msg, sizeof(msg), "model = %.250s%s", rt.model_buf,
+                         restarted ? " (fresh agy session on next turn)" : "");
                 ui_info(&rt.ui, msg);
                 continue;
             }
@@ -2210,7 +2535,9 @@ static int cmd_chat(int argc, char **argv) {
                     continue;
                 }
                 agy_close(&rt.agy);
+                rt.last_stats.total_tokens = 0;
                 rt.provider = np;
+                if (np != PROVIDER_AGY) rt.effort_buf[0] = '\0';
                 const char *dm = provider_default_model(np);
                 copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
                 char msg[384];
@@ -2319,7 +2646,7 @@ static int cmd_mem(int argc, char **argv) {
         else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) limit = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tok = (size_t)strtoull(argv[++i], NULL, 10);
         else if (pos_arg == 0) {
-            if (strcmp(sub, "get") == 0) id = strtoull(argv[i], NULL, 10);
+            if (strcmp(sub, "get") == 0) id = parse_prefixed_id(argv[i], 'M');
             else query = argv[i];
             pos_arg++;
         } else {
@@ -2395,10 +2722,10 @@ static int cmd_mem(int argc, char **argv) {
 
 static int cmd_blob(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[0], "get") != 0) {
-        fprintf(stderr, "usage: zaiq blob get <id> [--offset N] [--len N] [--dir D]\n");
+        fprintf(stderr, "usage: zaiq blob get <id|B#> [--offset N] [--len N] [--dir D]\n");
         return 2;
     }
-    uint64_t id = strtoull(argv[1], NULL, 10);
+    uint64_t id = parse_prefixed_id(argv[1], 'B');
     uint64_t off = 0;
     size_t max_b = 2048;
     const char *dir = ".zaiq";
@@ -2428,6 +2755,162 @@ static int cmd_blob(int argc, char **argv) {
     buf_free(&raw);
     store_close(&s);
     return rc;
+}
+
+static int cmd_subagent(int argc, char **argv) {
+    if (argc < 1 || strcmp(argv[0], "run") != 0) {
+        fprintf(stderr,
+                "usage: zaiq subagent run --task \"[role:]prompt\" [--task ...] "
+                "[--provider P] [--model M] [--effort E] [--dir D] [--parallel N] "
+                "[--max-steps N] [--max-tokens N] [--timeout S] [--ro]\n");
+        return 2;
+    }
+    CliOpts opts;
+    opts_init(&opts);
+    SubagentSpec specs[SUBAGENT_MAX_WORKERS];
+    memset(specs, 0, sizeof(specs));
+    size_t ntasks = 0;
+    size_t max_par = SUBAGENT_DEFAULT_PARALLEL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage();
+            return 0;
+        }
+        if (strcmp(argv[i], "--task") == 0 && i + 1 < argc) {
+            if (ntasks >= SUBAGENT_MAX_WORKERS) {
+                fprintf(stderr, "error: max %u --task workers supported\n", (unsigned)SUBAGENT_MAX_WORKERS);
+                return 2;
+            }
+            const char *raw = argv[++i];
+            while (*raw == ' ' || *raw == '\t') raw++;
+            if (!*raw) {
+                fprintf(stderr, "error: empty --task\n");
+                return 2;
+            }
+            SubagentSpec *sp = &specs[ntasks];
+            memset(sp, 0, sizeof(*sp));
+            size_t rlen_all = strlen(raw);
+            const char *colon = (const char *)memchr(raw, ':', rlen_all < 26u ? rlen_all : 26u);
+            bool has_role = false;
+            if (colon && colon > raw) {
+                has_role = true;
+                for (const char *c = raw; c < colon; c++) {
+                    if (!(isalnum((unsigned char)*c) || *c == '-' || *c == '_')) {
+                        has_role = false;
+                        break;
+                    }
+                }
+            }
+            if (has_role) {
+                size_t nl = (size_t)(colon - raw);
+                if (nl >= sizeof(sp->name)) nl = sizeof(sp->name) - 1u;
+                memcpy(sp->name, raw, nl);
+                sp->name[nl] = '\0';
+                const char *ps = colon + 1;
+                while (*ps == ' ' || *ps == '\t') ps++;
+                size_t pl = strlen(ps);
+                if (pl >= sizeof(sp->prompt)) pl = sizeof(sp->prompt) - 1u;
+                memcpy(sp->prompt, ps, pl);
+                sp->prompt[pl] = '\0';
+            } else {
+                snprintf(sp->name, sizeof(sp->name), "w%zu", ntasks + 1u);
+                size_t pl = rlen_all < sizeof(sp->prompt) - 1u ? rlen_all : sizeof(sp->prompt) - 1u;
+                memcpy(sp->prompt, raw, pl);
+                sp->prompt[pl] = '\0';
+            }
+            if (!sp->prompt[0]) {
+                fprintf(stderr, "error: empty --task prompt\n");
+                return 2;
+            }
+            ntasks++;
+            continue;
+        }
+        if (strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) {
+            max_par = (size_t)strtoull(argv[++i], NULL, 10);
+            continue;
+        }
+        if (parse_common_opt(argc, argv, &i, &opts)) continue;
+        fprintf(stderr, "error: unknown subagent option '%s'\n", argv[i]);
+        return 2;
+    }
+    if (ntasks == 0) {
+        fprintf(stderr, "error: at least one --task is required\n");
+        return 2;
+    }
+    opts_finalize(&opts);
+    for (size_t i = 0; i < ntasks; i++) {
+        specs[i].read_only = specs[i].read_only || opts.read_only;
+    }
+
+    Store s;
+    if (!store_open(&s, opts.dir)) {
+        fprintf(stderr, "error: cannot open store '%s'\n", opts.dir);
+        return 1;
+    }
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+    ccfg.max_ctx_tokens = opts.max_ctx;
+    ccfg.max_workmem_tokens = opts.max_workmem;
+    ccfg.blob_threshold_bytes = opts.blob_thresh;
+    compact_cfg_clamp(&ccfg);
+
+    UiState ui;
+    ui_init(&ui);
+    SubagentCfg scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.provider     = provider_name(opts.provider);
+    scfg.model        = opts.model;
+    scfg.effort       = opts.effort;
+    scfg.url          = opts.url;
+    scfg.key_env      = opts.key_env;
+    scfg.store_dir    = opts.dir;
+    scfg.odd_path     = opts.odd_path;
+    scfg.max_ctx      = ccfg.max_ctx_tokens;
+    scfg.max_workmem  = ccfg.max_workmem_tokens;
+    scfg.max_parallel = max_par;
+    scfg.max_steps    = opts.max_steps > 0 ? opts.max_steps : SUBAGENT_DEFAULT_STEPS;
+    scfg.max_tokens   = opts.max_tokens;
+    scfg.timeout_sec  = opts.timeout_explicit ? (opts.timeout_sec == 0 ? -1 : opts.timeout_sec)
+                                              : SUBAGENT_DEFAULT_TIMEOUT;
+
+    SubagentResult res[SUBAGENT_MAX_WORKERS];
+    subagent_results_init(res, ntasks);
+    SubagentUiState su = { .ui = &ui, .frame = 0u };
+    char berr[256];
+    berr[0] = '\0';
+    g_cancel = 0;
+    bool ran = subagent_run_batch(&scfg, specs, ntasks, &s, &ccfg, &g_cancel,
+                                  ui.tty_err ? on_subagent_progress : NULL, &su,
+                                  res, berr, sizeof(berr));
+    ui_subagent_clear_progress(&ui);
+    if (!ran) {
+        fprintf(stderr, "error: %s\n", berr[0] ? berr : "subagent batch failed");
+        subagent_results_free(res, ntasks);
+        store_close(&s);
+        return 1;
+    }
+
+    size_t ok_n = 0;
+    bool any_cancel = false;
+    for (size_t i = 0; i < ntasks; i++) {
+        if (res[i].ok) ok_n++;
+        if (res[i].cancelled) any_cancel = true;
+        if (ui.tty_err) {
+            ui_subagent_card(&ui, res[i].name, res[i].model, (int)res[i].state,
+                             res[i].dt_ms, res[i].mem_id, res[i].blob_id,
+                             res[i].output.data, res[i].err);
+        }
+    }
+    Buf handoff;
+    buf_init(&handoff);
+    format_subagent_handoff(res, ntasks, &handoff);
+    if (handoff.data) fputs(handoff.data, stdout);
+    buf_free(&handoff);
+    subagent_results_free(res, ntasks);
+    store_close(&s);
+    if (any_cancel || g_cancel) return 130;
+    return (ok_n == ntasks) ? 0 : 1;
 }
 
 static int cmd_compact(int argc, char **argv) {
@@ -2595,9 +3078,10 @@ int main(int argc, char **argv) {
         print_usage();
         return 0;
     }
-    if (strcmp(cmd, "chat") == 0)    return cmd_chat(argc - 2, argv + 2);
-    if (strcmp(cmd, "goal") == 0)    return cmd_goal(argc - 2, argv + 2);
-    if (strcmp(cmd, "mem") == 0)     return cmd_mem(argc - 2, argv + 2);
+    if (strcmp(cmd, "chat") == 0)     return cmd_chat(argc - 2, argv + 2);
+    if (strcmp(cmd, "goal") == 0)     return cmd_goal(argc - 2, argv + 2);
+    if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);
+    if (strcmp(cmd, "mem") == 0)      return cmd_mem(argc - 2, argv + 2);
     if (strcmp(cmd, "blob") == 0)    return cmd_blob(argc - 2, argv + 2);
     if (strcmp(cmd, "compact") == 0) return cmd_compact(argc - 2, argv + 2);
     if (strcmp(cmd, "bench") == 0)   return cmd_bench(argc - 2, argv + 2);
