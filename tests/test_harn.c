@@ -1596,7 +1596,9 @@ static void test_ext_skills_and_plugins(void) {
     ExtRegistry reg;
     ext_init(&reg);
     CHECK(ext_discover(&reg, sub), "ext_discover from nested subdir");
-    CHECK(strcmp(reg.repo_root, repo) == 0, "walked up to .git root");
+    char repo_real[4096];
+    const char *exp_repo = realpath(repo, repo_real) ? repo_real : repo;
+    CHECK(strcmp(reg.repo_root, exp_repo) == 0, "walked up to .git root");
 
     /* Precedence: project shared overrides global claude shared. */
     const ExtSkill *sh = ext_find_skill(&reg, "shared");

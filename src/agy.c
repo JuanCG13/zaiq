@@ -200,7 +200,8 @@ bool agy_ensure_started(AgySession *as, const char *model, const char *effort,
     if (!as) return false;
     const char *m = (model && model[0]) ? model : AGY_DEFAULT_MODEL;
     const char *ef = (effort && effort[0]) ? effort : "";
-    const char *c = (cwd && cwd[0]) ? cwd : "";
+    char real_cwd[4096];
+    const char *c = (cwd && cwd[0]) ? (realpath(cwd, real_cwd) ? real_cwd : cwd) : "";
 
     if (agy_is_alive(as)) {
         int st = 0;
