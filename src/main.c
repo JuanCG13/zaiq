@@ -5,6 +5,7 @@
 #include "http.h"
 #include "image.h"
 #include "json.h"
+#include "mcp.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -210,6 +211,7 @@ typedef struct {
     bool         recovered_interrupted;
     HarnImageList images;
     ExtRegistry  ext;
+    McpPool      mcp;
 } RuntimeState;
 
 typedef enum {
@@ -308,6 +310,7 @@ static void print_usage(void) {
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
         "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
+        "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
         "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
         "  zaiq mem get <id|M#> [--dir D]         O(1) pread lookup of M<id>\n"
         "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
@@ -363,6 +366,8 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     image_list_init(&rt->images);
     ext_init(&rt->ext);
     (void)ext_discover(&rt->ext, rt->ui.cwd);
+    mcp_init(&rt->mcp);
+    (void)mcp_load_from_ext(&rt->mcp, &rt->ext, opts->dir);
     rt->thinking = opts->thinking;
     copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), opts->model, strlen(opts->model));
     if (opts->effort && opts->effort[0]) {
@@ -375,6 +380,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
 
     if (!store_open(&rt->store, opts->dir)) {
         fprintf(stderr, "error: cannot open store dir '%s'\n", opts->dir);
+        mcp_free(&rt->mcp);
         ext_free(&rt->ext);
         ui_steer_destroy(&rt->steer);
         return false;
@@ -382,6 +388,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     if (!session_open(&rt->sess, opts->dir)) {
         fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
         store_close(&rt->store);
+        mcp_free(&rt->mcp);
         ext_free(&rt->ext);
         ui_steer_destroy(&rt->steer);
         return false;
@@ -423,6 +430,7 @@ static void rt_close(RuntimeState *rt) {
                             rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     }
     agy_close(&rt->agy);
+    mcp_free(&rt->mcp);
     ext_free(&rt->ext);
     image_list_clear(&rt->images);
     turns_free(&rt->turns);
@@ -577,10 +585,10 @@ static void print_stats(const RuntimeState *rt, const CliOpts *opts) {
     if (opts->max_tokens > 0) printf("/%llu", (unsigned long long)opts->max_tokens);
     const char *cwd_bn = strrchr(rt->ui.cwd, '/');
     cwd_bn = (cwd_bn && cwd_bn[1]) ? cwd_bn + 1 : (rt->ui.cwd[0] ? rt->ui.cwd : ".");
-    printf(" iters=%u bpt=%.2f provider=%s model=%s effort=%s skills=%zu plugins=%zu cwd=%s git=%s odd=%s\n",
+    printf(" iters=%u bpt=%.2f provider=%s model=%s effort=%s skills=%zu plugins=%zu mcp=%zu cwd=%s git=%s odd=%s\n",
            rt->goal_iters, rt->calib.bytes_per_tok, provider_name(rt->provider), rt->model_buf,
            rt->effort_buf[0] ? rt->effort_buf : "-",
-           rt->ext.skill_len, rt->ext.plugin_len,
+           rt->ext.skill_len, rt->ext.plugin_len, rt->mcp.len,
            cwd_bn, rt->ui.git_branch[0] ? rt->ui.git_branch : "-",
            rt->odd_buf[0] ? rt->odd_buf : "-");
 }
@@ -1394,13 +1402,15 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     buf_init(&sys_buf);
     buf_append_str(&sys_buf, DEFAULT_SYSTEM);
     ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
+    mcp_append_system_block(&rt->mcp, false, &sys_buf);
     const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
 
     Buf tools_json;
     buf_init(&tools_json);
     tools_schema_json_ext(&tools_json, goal_mode,
                           !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
-                          rt->ext.skill_len > 0, false,
+                          rt->ext.skill_len > 0,
+                          mcp_active_server_count(&rt->mcp, false) > 0,
                           opts->read_only);
 
     uint64_t last_tc_hash = 0;
@@ -1823,6 +1833,19 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                     ext_tool_read(&rt->ext, sname, &rt->store, &rt->cfg, &tout, &bid, &is_err);
                 }
                 arena_free(&ea);
+                ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "mcp_list") == 0) {
+                Arena ea;
+                arena_init(&ea, 2048u);
+                const JsonVal *av = json_parse(args ? args : "{}", alen, &ea, NULL);
+                const char *sv = av ? json_get_str(av, "server", "") : "";
+                const char *q  = av ? json_get_str(av, "query", "") : "";
+                mcp_tool_list(&rt->mcp, sv[0] ? sv : NULL, q[0] ? q : NULL, false, &g_cancel, &tout, &is_err);
+                arena_free(&ea);
+                ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "mcp_call") == 0) {
+                mcp_tool_call_json(&rt->mcp, args, alen, opts->read_only, false,
+                                   &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
                 ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
@@ -2652,9 +2675,10 @@ static int cmd_chat(int argc, char **argv) {
                 while (*q == ' ' || *q == '\t') q++;
                 if (strcmp(q, "reload") == 0) {
                     (void)ext_discover(&rt.ext, rt.ui.cwd);
+                    (void)mcp_load_from_ext(&rt.mcp, &rt.ext, opts.dir);
                     char msg[160];
-                    snprintf(msg, sizeof(msg), "reloaded %zu skills, %zu plugins",
-                             rt.ext.skill_len, rt.ext.plugin_len);
+                    snprintf(msg, sizeof(msg), "reloaded %zu skills, %zu plugins, %zu mcp",
+                             rt.ext.skill_len, rt.ext.plugin_len, rt.mcp.len);
                     ui_info(&rt.ui, msg);
                     continue;
                 }
@@ -2685,9 +2709,10 @@ static int cmd_chat(int argc, char **argv) {
                     }
                 } else if (strcmp(arg, "reload") == 0) {
                     (void)ext_discover(&rt.ext, rt.ui.cwd);
+                    (void)mcp_load_from_ext(&rt.mcp, &rt.ext, opts.dir);
                     char msg[160];
-                    snprintf(msg, sizeof(msg), "reloaded %zu plugins, %zu skills",
-                             rt.ext.plugin_len, rt.ext.skill_len);
+                    snprintf(msg, sizeof(msg), "reloaded %zu plugins, %zu skills, %zu mcp",
+                             rt.ext.plugin_len, rt.ext.skill_len, rt.mcp.len);
                     ui_info(&rt.ui, msg);
                 } else if (strncmp(arg, "enable ", 7) == 0 || strncmp(arg, "disable ", 8) == 0) {
                     bool en = (arg[0] == 'e');
@@ -2696,9 +2721,10 @@ static int cmd_chat(int argc, char **argv) {
                     char perr[256];
                     if (ext_plugin_set_enabled(&rt.ext, pn, en, perr, sizeof(perr))) {
                         (void)ext_discover(&rt.ext, rt.ui.cwd);
+                        (void)mcp_load_from_ext(&rt.mcp, &rt.ext, opts.dir);
                         char msg[200];
-                        snprintf(msg, sizeof(msg), "plugin '%s' %s (%zu skills active)",
-                                 pn, en ? "enabled" : "disabled", rt.ext.skill_len);
+                        snprintf(msg, sizeof(msg), "plugin '%s' %s (%zu skills, %zu mcp active)",
+                                 pn, en ? "enabled" : "disabled", rt.ext.skill_len, rt.mcp.len);
                         ui_info(&rt.ui, msg);
                     } else {
                         ui_err(&rt.ui, perr[0] ? perr : "failed updating plugin state");
@@ -2709,6 +2735,7 @@ static int cmd_chat(int argc, char **argv) {
                     char pname[96], perr[256];
                     if (ext_plugin_install_git(&rt.ext, url, pname, sizeof(pname), perr, sizeof(perr))) {
                         (void)ext_discover(&rt.ext, rt.ui.cwd);
+                        (void)mcp_load_from_ext(&rt.mcp, &rt.ext, opts.dir);
                         char msg[280];
                         snprintf(msg, sizeof(msg), "installed plugin '%s' into ~/.zaiq/plugins/%s",
                                  pname, pname);
@@ -2718,6 +2745,65 @@ static int cmd_chat(int argc, char **argv) {
                     }
                 } else {
                     ui_info(&rt.ui, "usage: /plugins [list | enable <name> | disable <name> | install <git-url> | reload]");
+                }
+                continue;
+            }
+            if (strcmp(line, "/mcp") == 0 || strncmp(line, "/mcp ", 5) == 0) {
+                const char *arg = (line[4] == ' ') ? (line + 5) : "list";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                bool is_agy_p = (rt.provider == PROVIDER_AGY);
+                if (strcmp(arg, "list") == 0 || !arg[0]) {
+                    Buf mb;
+                    buf_init(&mb);
+                    bool merr = false;
+                    mcp_tool_list(&rt.mcp, NULL, NULL, is_agy_p, &g_cancel, &mb, &merr);
+                    printf("%s\n", mb.data ? mb.data : "no MCP servers configured");
+                    buf_free(&mb);
+                } else if (strcmp(arg, "tools") == 0 || strncmp(arg, "tools ", 6) == 0) {
+                    const char *sv = (arg[5] == ' ') ? (arg + 6) : "";
+                    while (*sv == ' ' || *sv == '\t') sv++;
+                    Buf mb;
+                    buf_init(&mb);
+                    bool merr = false;
+                    mcp_tool_list(&rt.mcp, sv[0] ? sv : NULL, sv[0] ? NULL : "",
+                                  is_agy_p, &g_cancel, &mb, &merr);
+                    printf("%s\n", mb.data ? mb.data : "");
+                    buf_free(&mb);
+                } else if (strcmp(arg, "trust") == 0 || strncmp(arg, "trust ", 6) == 0) {
+                    const char *sv = (arg[5] == ' ') ? (arg + 6) : NULL;
+                    if (sv) { while (*sv == ' ' || *sv == '\t') sv++; if (!sv[0]) sv = NULL; }
+                    char merr[256];
+                    if (mcp_trust_project(&rt.mcp, sv, merr, sizeof(merr))) {
+                        ui_info(&rt.ui, sv ? "trusted project MCP server" : "trusted project MCP servers for current repo");
+                    } else {
+                        ui_err(&rt.ui, merr[0] ? merr : "failed trusting project MCP server");
+                    }
+                } else if (strcmp(arg, "refresh") == 0 || strncmp(arg, "refresh ", 8) == 0) {
+                    const char *sv = (arg[7] == ' ') ? (arg + 8) : NULL;
+                    if (sv) { while (*sv == ' ' || *sv == '\t') sv++; if (!sv[0]) sv = NULL; }
+                    size_t ok_n = 0;
+                    for (size_t i = 0; i < rt.mcp.len; i++) {
+                        McpServer *s = &rt.mcp.servers[i];
+                        if (sv && strcasecmp(s->name, sv) != 0) continue;
+                        if (!sv && (s->disabled || !s->trusted || (is_agy_p && s->agy_native))) continue;
+                        char merr[256];
+                        if (mcp_refresh_server(&rt.mcp, s, &g_cancel, merr, sizeof(merr))) {
+                            ok_n++;
+                        } else {
+                            ui_err(&rt.ui, merr);
+                        }
+                    }
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "refreshed %zu MCP server(s)", ok_n);
+                    ui_info(&rt.ui, msg);
+                } else if (strcmp(arg, "restart") == 0 || strncmp(arg, "restart ", 8) == 0) {
+                    const char *sv = (arg[7] == ' ') ? (arg + 8) : NULL;
+                    if (sv) { while (*sv == ' ' || *sv == '\t') sv++; if (!sv[0]) sv = NULL; }
+                    mcp_restart(&rt.mcp, sv);
+                    ui_info(&rt.ui, sv ? "restarted MCP server (will lazy-boot on next call)"
+                                       : "restarted all active MCP servers");
+                } else {
+                    ui_info(&rt.ui, "usage: /mcp [list | tools [server] | trust [server] | refresh [server] | restart [server]]");
                 }
                 continue;
             }
@@ -3360,6 +3446,99 @@ static int cmd_plugin(int argc, char **argv) {
     return 2;
 }
 
+static int cmd_mcp(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *pos[8];
+    size_t npos = 0;
+    bool read_only = false;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--ro") == 0 || strcmp(argv[i], "--read-only") == 0) {
+            read_only = true;
+        } else if (npos < 8u) {
+            pos[npos++] = argv[i];
+        }
+    }
+    const char *sub = npos > 0 ? pos[0] : "list";
+
+    ExtRegistry reg;
+    ext_init(&reg);
+    (void)ext_discover(&reg, NULL);
+    McpPool pool;
+    mcp_init(&pool);
+    (void)mcp_load_from_ext(&pool, &reg, dir);
+
+    int rc = 0;
+    if (strcmp(sub, "list") == 0) {
+        Buf out;
+        buf_init(&out);
+        bool err = false;
+        mcp_tool_list(&pool, NULL, NULL, false, &g_cancel, &out, &err);
+        printf("%s\n", out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "tools") == 0) {
+        const char *sv = npos > 1 ? pos[1] : NULL;
+        const char *q  = npos > 2 ? pos[2] : NULL;
+        Buf out;
+        buf_init(&out);
+        bool err = false;
+        mcp_tool_list(&pool, sv, q ? q : (sv ? NULL : ""), false, &g_cancel, &out, &err);
+        printf("%s\n", out.data ? out.data : "");
+        buf_free(&out);
+        rc = err ? 1 : 0;
+    } else if (strcmp(sub, "trust") == 0) {
+        const char *sv = npos > 1 ? pos[1] : NULL;
+        char err[256];
+        if (mcp_trust_project(&pool, sv, err, sizeof(err))) {
+            printf("trusted project MCP %s\n", sv ? sv : "servers");
+        } else {
+            fprintf(stderr, "error: %s\n", err);
+            rc = 1;
+        }
+    } else if (strcmp(sub, "refresh") == 0) {
+        const char *sv = npos > 1 ? pos[1] : NULL;
+        size_t ok_n = 0;
+        for (size_t i = 0; i < pool.len; i++) {
+            McpServer *s = &pool.servers[i];
+            if (sv && strcasecmp(s->name, sv) != 0) continue;
+            if (!sv && (s->disabled || !s->trusted)) continue;
+            char err[256];
+            if (mcp_refresh_server(&pool, s, &g_cancel, err, sizeof(err))) ok_n++;
+            else { fprintf(stderr, "error: %s\n", err); rc = 1; }
+        }
+        printf("refreshed %zu MCP server(s)\n", ok_n);
+    } else if (strcmp(sub, "call") == 0) {
+        if (npos < 3) {
+            fprintf(stderr, "usage: zaiq mcp call <server> <tool> [json-args] [--ro] [--dir D]\n");
+            rc = 2;
+        } else {
+            Store st;
+            CompactCfg ccfg;
+            compact_cfg_init(&ccfg);
+            bool has_st = store_open(&st, dir);
+            Buf out;
+            buf_init(&out);
+            uint64_t bid = 0;
+            bool is_err = false;
+            mcp_tool_call(&pool, pos[1], pos[2], npos > 3 ? pos[3] : NULL,
+                          read_only, false, has_st ? &st : NULL, &ccfg,
+                          &g_cancel, &out, &bid, &is_err);
+            printf("%s\n", out.data ? out.data : "");
+            buf_free(&out);
+            if (has_st) store_close(&st);
+            rc = is_err ? 1 : 0;
+        }
+    } else {
+        fprintf(stderr, "usage: zaiq mcp [list | tools [server] [query] | call <server> <tool> [json] | trust [server] | refresh [server]]\n");
+        rc = 2;
+    }
+
+    mcp_free(&pool);
+    ext_free(&reg);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     install_sigint_handler();
@@ -3378,6 +3557,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);
+    if (strcmp(cmd, "mcp") == 0)      return cmd_mcp(argc - 2, argv + 2);
     if (strcmp(cmd, "mem") == 0)      return cmd_mem(argc - 2, argv + 2);
     if (strcmp(cmd, "blob") == 0)    return cmd_blob(argc - 2, argv + 2);
     if (strcmp(cmd, "compact") == 0) return cmd_compact(argc - 2, argv + 2);

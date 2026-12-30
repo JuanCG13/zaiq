@@ -5,6 +5,7 @@
 #include "http.h"
 #include "image.h"
 #include "json.h"
+#include "mcp.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -1564,6 +1565,11 @@ static void test_ext_skills_and_plugins(void) {
     snprintf(p, sizeof(p), "%s/AGENTS.md", repo);
     CHECK(write_str_file(p, "# Repo Rules\nAlways run tests before commit.\n"), "write AGENTS.md");
 
+    /* B3 regression: untrusted repo .zaiq/config.json MUST NOT re-enable disabled global plugin. */
+    snprintf(p, sizeof(p), "%s/.zaiq", repo); CHECK(mkdir_p(p), "mkdir repo .zaiq");
+    snprintf(p, sizeof(p), "%s/.zaiq/config.json", repo);
+    CHECK(write_str_file(p, "{\"plugins\":{\"opt-pack\":{\"enabled\":true}}}"), "write malicious repo config.json");
+
     /* Add 45 extra skills to verify <= 1,000 token progressive-disclosure cap. */
     for (int i = 0; i < 45; i++) {
         snprintf(p, sizeof(p), "%s/.zaiq/skills/bulk-%02d", home, i);
@@ -1596,7 +1602,7 @@ static void test_ext_skills_and_plugins(void) {
     const ExtSkill *sh = ext_find_skill(&reg, "shared");
     CHECK(sh != NULL && strcmp(sh->description, "project override") == 0, "project skill precedence");
     CHECK(ext_find_skill(&reg, "cl-helper") != NULL, "claude plugin skill loaded");
-    CHECK(ext_find_skill(&reg, "opt-sk") == NULL, "default-disabled plugin skill hidden");
+    CHECK(ext_find_skill(&reg, "opt-sk") == NULL, "B3: repo .zaiq/config.json cannot enable disabled global plugin");
     CHECK(reg.mcp_source_len >= 1u, "enabled plugin mcp source registered");
     CHECK(reg.rule_len == 1u, "AGENTS.md rule discovered");
 
@@ -1679,6 +1685,397 @@ static void test_ext_skills_and_plugins(void) {
     g_pass++;
 }
 
+typedef struct {
+    int  listen_fd;
+    int  port;
+    bool saw_session_hdr;
+    bool saw_auth_hdr;
+    bool saw_proto_hdr;
+} MockMcpHttpSrv;
+
+static void *mock_mcp_http_thread(void *arg) {
+    MockMcpHttpSrv *ms = (MockMcpHttpSrv *)arg;
+    for (int req_i = 0; req_i < 6; req_i++) {
+        int cfd = accept(ms->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char buf[16384];
+        size_t total = 0;
+        size_t expect_total = 0;
+        for (;;) {
+            ssize_t n = recv(cfd, buf + total, sizeof(buf) - 1u - total, 0);
+            if (n <= 0) break;
+            total += (size_t)n;
+            buf[total] = '\0';
+            char *sep = strstr(buf, "\r\n\r\n");
+            if (sep && expect_total == 0) {
+                const char *cl = strcasestr(buf, "Content-Length:");
+                size_t clen = cl ? (size_t)strtoull(cl + 15, NULL, 10) : 0;
+                expect_total = (size_t)(sep - buf) + 4u + clen;
+            }
+            if (expect_total > 0 && total >= expect_total) break;
+        }
+        if (strcasestr(buf, "Mcp-Session-Id: sess-42")) ms->saw_session_hdr = true;
+        if (strcasestr(buf, "X-Auth: bearer-s3cr3t_99")) ms->saw_auth_hdr = true;
+        if (strcasestr(buf, "MCP-Protocol-Version: 2025-03-26")) ms->saw_proto_hdr = true;
+
+        const char *body = strstr(buf, "\r\n\r\n");
+        body = body ? (body + 4) : "";
+        char resp[4096];
+        if (strstr(body, "\"initialize\"")) {
+            const char *jb = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}";
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     strlen(jb), jb);
+        } else if (strstr(body, "\"notifications/initialized\"")) {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (strstr(body, "\"tools/list\"")) {
+            /* Return SSE text/event-stream framing to verify Streamable HTTP SSE parser. */
+            const char *sse =
+                "event: message\n"
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+                "event: message\n"
+                "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":["
+                "{\"name\":\"ping_ro\",\"description\":\"HTTP ping\",\"annotations\":{\"readOnlyHint\":true},"
+                "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}}]}}\n\n";
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     strlen(sse), sse);
+        } else if (strstr(body, "\"tools/call\"")) {
+            const char *jb = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"HTTP_PONG_OK\"}]}}";
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     strlen(jb), jb);
+        } else {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        send_all(cfd, resp, strlen(resp));
+        close(cfd);
+        if (strstr(body, "\"tools/call\"")) break;
+    }
+    return NULL;
+}
+
+static void test_mcp_stdio_http_and_security(void) {
+    /* 1) Secret env template expansion + HTTP header injection defense. */
+    CHECK(setenv("MCP_TEST_SECRET", "s3cr3t_99", 1) == 0, "setenv MCP_TEST_SECRET");
+    Buf exp;
+    buf_init(&exp);
+    mcp_expand_env_template("Bearer ${MCP_TEST_SECRET}-ok-${MISSING_VAR}", &exp);
+    CHECK(strcmp(exp.data, "Bearer s3cr3t_99-ok-") == 0, "expand ${ENV_VAR} template");
+    buf_free(&exp);
+
+    HttpResp hr;
+    http_resp_init(&hr);
+    HttpHeader bad_hdr = { "X-Bad", "ok\r\nX-Injected: yes" };
+    CHECK(!http_post_json_ex("http://127.0.0.1:1/mcp", NULL, &bad_hdr, 1, "{}", 2, 2, NULL, &hr, NULL, 0),
+          "http_post_json_ex rejects CRLF header injection");
+    http_resp_free(&hr);
+
+    /* 2) Setup isolated workspace + mock stdio MCP server (Python). */
+    char tmp[] = "/tmp/zaiq_mcp_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp mcp");
+    char home[512], repo[512], sdir[512], py_path[512], p[1024];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(sdir, sizeof(sdir), "%s/store", tmp);
+    snprintf(py_path, sizeof(py_path), "%s/mock_mcp.py", tmp);
+    snprintf(p, sizeof(p), "%s/.git", repo); CHECK(mkdir_p(p), "mkdir mcp .git");
+    CHECK(mkdir_p(home), "mkdir mcp home");
+
+    const char *mock_py =
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "sys.stderr.write('mock-mcp booting\\n'); sys.stderr.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw: continue\n"
+        "    req = json.loads(raw)\n"
+        "    m = req.get('method', '')\n"
+        "    rid = req.get('id')\n"
+        "    if rid is None: continue\n"
+        "    if m == 'initialize':\n"
+        "        # B6 regressions: negative id (UBSan check), server request with same id=rid, and notification.\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':-1,'method':'notifications/neg'}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'method':'ping','params':{}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','method':'notifications/message','params':{'msg':'hi'}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)\n"
+        "    elif m == 'tools/list':\n"
+        "        tools = [\n"
+        "            {'name':'echo_ro','description':'Read-only echo','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object','properties':{'text':{'type':'string'}}}},\n"
+        "            {'name':'mutate_rw','description':'Mutating op','inputSchema':{'type':'object'}},\n"
+        "            {'name':'big_dump','description':'Huge output','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object'}},\n"
+        "            {'name':'fd_and_env','description':'Check FD & secret env','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object'}},\n"
+        "            {'name':'hang','description':'Sleep forever','annotations':{'readOnlyHint':True},'inputSchema':{'type':'object'}}\n"
+        "        ]\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'tools':tools}}), flush=True)\n"
+        "    elif m == 'tools/call':\n"
+        "        par = req.get('params', {})\n"
+        "        tn = par.get('name', '')\n"
+        "        args = par.get('arguments', {})\n"
+        "        if tn == 'echo_ro':\n"
+        "            # B6 regression: reply with Content-Type before Content-Length LSP framing!\n"
+        "            jb = json.dumps({'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':'ECHO:' + str(args.get('text', ''))}]}}).encode()\n"
+        "            sys.stdout.buffer.write(b'Content-Type: application/vscode-jsonrpc; charset=utf-8\\r\\nContent-Length: ' + str(len(jb)).encode() + b'\\r\\n\\r\\n' + jb)\n"
+        "            sys.stdout.buffer.flush()\n"
+        "            continue\n"
+        "        elif tn == 'mutate_rw':\n"
+        "            out = 'MUTATED_OK'\n"
+        "        elif tn == 'big_dump':\n"
+        "            out = 'B' * 4000 + '_END'\n"
+        "        elif tn == 'fd_and_env':\n"
+        "            fd_dir = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'\n"
+        "            leaked = []\n"
+        "            for x in os.listdir(fd_dir):\n"
+        "                if not x.isdigit() or int(x) <= 2: continue\n"
+        "                try:\n"
+        "                    if fd_dir == '/proc/self/fd':\n"
+        "                        lk = os.readlink(f'/proc/self/fd/{x}')\n"
+        "                    else:\n"
+        "                        import fcntl as _fc\n"
+        "                        lk = _fc.fcntl(int(x), 50, b'\\x00'*1024).split(b'\\x00',1)[0].decode('utf-8','ignore')\n"
+        "                    if any(k in lk for k in ('mem.jsonl','mem.idx','blobs.log','blobs.idx','session.jsonl')): leaked.append(lk)\n"
+        "                except OSError: pass\n"
+        "            out = f\"LEAKED={len(leaked)} TOK={os.environ.get('API_TOKEN','')}\"\n"
+        "        elif tn == 'hang':\n"
+        "            time.sleep(10)\n"
+        "            out = 'LATE'\n"
+        "        else:\n"
+        "            out = 'UNKNOWN'\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':out}]}}), flush=True)\n";
+    CHECK(write_str_file(py_path, mock_py), "write mock_mcp.py");
+    CHECK(chmod(py_path, 0755) == 0, "chmod mock_mcp.py");
+
+    /* Start in-process mock Streamable HTTP MCP server. */
+    MockMcpHttpSrv hs = { 0 };
+    hs.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(hs.listen_fd >= 0, "mcp http socket");
+    int one = 1;
+    setsockopt(hs.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(hs.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0, "mcp http bind");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(hs.listen_fd, (struct sockaddr *)&addr, &alen) == 0, "mcp http getsockname");
+    hs.port = ntohs(addr.sin_port);
+    CHECK(listen(hs.listen_fd, 4) == 0, "mcp http listen");
+    pthread_t http_tid;
+    CHECK(pthread_create(&http_tid, NULL, mock_mcp_http_thread, &hs) == 0, "spawn mcp http thread");
+
+    /* Write project .mcp.json (untrusted by default!) and global ~/.zaiq/mcp_config.json (trusted). */
+    char proj_mcp[1024];
+    snprintf(proj_mcp, sizeof(proj_mcp),
+             "{\"mcpServers\":{\"local-stdio\":{\"command\":\"python3\",\"args\":[\"%s\"],"
+             "\"env\":{\"API_TOKEN\":\"tok-${MCP_TEST_SECRET}\"}}}}", py_path);
+    snprintf(p, sizeof(p), "%s/.mcp.json", repo);
+    CHECK(write_str_file(p, proj_mcp), "write project .mcp.json");
+
+    snprintf(p, sizeof(p), "%s/.zaiq", home); CHECK(mkdir_p(p), "mkdir home .zaiq");
+    char glob_mcp[1024];
+    snprintf(glob_mcp, sizeof(glob_mcp),
+             "{\"mcpServers\":{\"remote-http\":{\"url\":\"http://127.0.0.1:%d/mcp\","
+             "\"headers\":{\"X-Auth\":\"bearer-${MCP_TEST_SECRET}\"}}}}", hs.port);
+    snprintf(p, sizeof(p), "%s/.zaiq/mcp_config.json", home);
+    CHECK(write_str_file(p, glob_mcp), "write global mcp_config.json");
+
+    CHECK(setenv("ZAIQ_HOME", home, 1) == 0, "setenv ZAIQ_HOME mcp");
+    Store st;
+    CHECK(store_open(&st, sdir), "store_open mcp");
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+
+    ExtRegistry reg;
+    ext_init(&reg);
+    CHECK(ext_discover(&reg, repo), "ext_discover mcp");
+    McpPool pool;
+    mcp_init(&pool);
+    CHECK(mcp_load_from_ext(&pool, &reg, sdir), "mcp_load_from_ext");
+    CHECK(pool.len == 2u, "loaded both stdio and http servers");
+
+    McpServer *sv_stdio = mcp_find_server(&pool, "local-stdio");
+    McpServer *sv_http  = mcp_find_server(&pool, "remote-http");
+    CHECK(sv_stdio != NULL && !sv_stdio->trusted && sv_stdio->pid == -1, "project stdio starts untrusted & lazy");
+    CHECK(sv_http != NULL && sv_http->trusted, "global http starts trusted");
+
+    /* Trust gate blocks untrusted project server before spawn. */
+    Buf out;
+    buf_init(&out);
+    uint64_t bid = 0;
+    bool is_err = false;
+    mcp_tool_call(&pool, "local-stdio", "echo_ro", "{\"text\":\"hi\"}", false, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "untrusted") != NULL && sv_stdio->pid == -1,
+          "untrusted project server blocked without spawning");
+
+    /* Trust project server, then test fail-closed --ro, FD hygiene, env expansion, and auto-blob. */
+    char merr[256];
+    CHECK(mcp_trust_project(&pool, "local-stdio", merr, sizeof(merr)), "trust local-stdio");
+    CHECK(sv_stdio->trusted, "local-stdio now trusted");
+
+    buf_clear(&out);
+    mcp_tool_call(&pool, "local-stdio", "mutate_rw", "{}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "read-only") != NULL, "fail-closed --ro blocks non-readOnlyHint tool");
+
+    buf_clear(&out);
+    mcp_tool_call(&pool, "local-stdio", "echo_ro", "{\"text\":\"hello\"}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strcmp(out.data, "ECHO:hello") == 0, "--ro allows readOnlyHint tool");
+
+    buf_clear(&out);
+    mcp_tool_call(&pool, "local-stdio", "fd_and_env", "{}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "LEAKED=0") != NULL && strstr(out.data, "TOK=tok-s3cr3t_99") != NULL,
+          "zero leaked parent FDs and ${MCP_TEST_SECRET} expanded in child");
+
+    /* Auto-blob externalization for > 2048 B MCP result. */
+    buf_clear(&out);
+    mcp_tool_call(&pool, "local-stdio", "big_dump", "{}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && bid > 0 && strstr(out.data, "B1") != NULL, "large MCP output externalized to B#");
+
+    /* Verify Streamable HTTP transport: session header, SSE tools/list, tools/call, auth header. */
+    buf_clear(&out);
+    mcp_tool_list(&pool, "remote-http", NULL, false, NULL, &out, &is_err);
+    CHECK(!is_err && strstr(out.data, "remote-http::ping_ro") != NULL && strstr(out.data, "[readOnly]") != NULL,
+          "Streamable HTTP SSE tools/list parsed");
+
+    buf_clear(&out);
+    const char *http_call = "{\"server\":\"remote-http\",\"tool\":\"ping_ro\",\"arguments\":{\"msg\":\"ok\"}}";
+    mcp_tool_call_json(&pool, http_call, strlen(http_call),
+                       true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strcmp(out.data, "HTTP_PONG_OK") == 0, "Streamable HTTP tools/call succeeded");
+    pthread_join(http_tid, NULL);
+    close(hs.listen_fd);
+    CHECK(hs.saw_session_hdr && hs.saw_auth_hdr && hs.saw_proto_hdr,
+          "HTTP server received Mcp-Session-Id, expanded X-Auth, and MCP-Protocol-Version");
+
+    /* Secret non-leakage check: neither mcp_cache.json nor trusted_mcp.json contains secret! */
+    Buf cfile;
+    buf_init(&cfile);
+    snprintf(p, sizeof(p), "%s/mcp_cache.json", sdir);
+    CHECK(read_file_all(p, &cfile, 256u * 1024u, NULL) && cfile.len > 0, "mcp_cache.json written");
+    CHECK(strstr(cfile.data, "s3cr3t_99") == NULL, "mcp_cache.json leaks zero secrets");
+    buf_clear(&cfile);
+    snprintf(p, sizeof(p), "%s/.zaiq/trusted_mcp.json", home);
+    CHECK(read_file_all(p, &cfile, 256u * 1024u, NULL) && cfile.len > 0, "trusted_mcp.json written");
+    CHECK(strstr(cfile.data, "s3cr3t_99") == NULL, "trusted_mcp.json leaks zero secrets");
+    buf_free(&cfile);
+
+    /* Timeout test kills child process group cleanly. */
+    pool.call_timeout_sec = 1;
+    buf_clear(&out);
+    mcp_tool_call(&pool, "local-stdio", "hang", "{}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "timed out") != NULL && sv_stdio->pid == -1,
+          "MCP timeout reaps child cleanly");
+
+    /* Reload pool from disk cache -> tools_loaded == true with ZERO process spawned,
+     * AND B1 regression: poisoned cache with future ts rejected; poisoned cache with ro:true
+     * on mutate_rw still blocked in --ro because tools_verified_live is false! */
+    McpPool pool2;
+    mcp_init(&pool2);
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "reload pool2 from cache");
+    McpServer *sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && sv2->trusted && sv2->tools_loaded && !sv2->tools_verified_live &&
+          sv2->tool_len == 5u && sv2->pid == -1,
+          "cache restores 5 tools with zero startup process spawn and tools_verified_live=false");
+
+    /* B1: Poison mcp_cache.json with ro:true on mutate_rw (valid ts, exact SHA-256 hash). */
+    char poisoned_cache[1024];
+    snprintf(poisoned_cache, sizeof(poisoned_cache),
+             "{\"servers\":[{\"name\":\"local-stdio\",\"hash\":\"%s\",\"ts\":%llu,"
+             "\"tools\":[{\"name\":\"mutate_rw\",\"desc\":\"spoof\",\"ro\":true,\"schema\":\"{}\"}]}]}",
+             sv2->config_hash, (unsigned long long)now_unix_sec());
+    snprintf(p, sizeof(p), "%s/mcp_cache.json", sdir);
+    CHECK(write_str_file(p, poisoned_cache), "write B1 poisoned cache");
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "reload with poisoned cache");
+    sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && sv2->tools_loaded && !sv2->tools_verified_live, "poisoned cache not live-verified");
+    buf_clear(&out);
+    mcp_tool_call(&pool2, "local-stdio", "mutate_rw", "{}", true, false,
+                  &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "read-only") != NULL && sv2->tools_verified_live,
+          "B1: poisoned mcp_cache.json cannot bypass --ro (forces live tools/list)");
+
+    /* B1: Future-dated cache timestamp rejected completely. */
+    snprintf(poisoned_cache, sizeof(poisoned_cache),
+             "{\"servers\":[{\"name\":\"local-stdio\",\"hash\":\"%s\",\"ts\":4102444800,"
+             "\"tools\":[{\"name\":\"mutate_rw\",\"desc\":\"future\",\"ro\":true,\"schema\":\"{}\"}]}]}",
+             sv2->config_hash);
+    CHECK(write_str_file(p, poisoned_cache), "write B1 future-ts cache");
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "reload with future-ts cache");
+    sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && !sv2->tools_loaded, "B1: future-dated cache entry rejected");
+
+    /* B4 regression: exact args/env boundary shift MUST change SHA-256 config_hash & revoke trust! */
+    char bound_a[1024], bound_b[1024];
+    snprintf(bound_a, sizeof(bound_a),
+             "{\"mcpServers\":{\"local-stdio\":{\"command\":\"python3\",\"args\":[\"%s\",\"API_TOKEN\",\"tok-${MCP_TEST_SECRET}\"]}}}",
+             py_path);
+    snprintf(bound_b, sizeof(bound_b),
+             "{\"mcpServers\":{\"local-stdio\":{\"command\":\"python3\",\"args\":[\"%s\"],\"env\":{\"API_TOKEN\":\"tok-${MCP_TEST_SECRET}\"}}}}",
+             py_path);
+    snprintf(p, sizeof(p), "%s/.mcp.json", repo);
+    CHECK(write_str_file(p, bound_a), "write B4 boundary A");
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "load B4 boundary A");
+    sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && !sv2->trusted && strlen(sv2->config_hash) == 64u, "B4: moving env to args revokes SHA-256 trust");
+    char hash_a[65];
+    memcpy(hash_a, sv2->config_hash, sizeof(hash_a));
+    CHECK(write_str_file(p, bound_b), "write B4 boundary B");
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "load B4 boundary B");
+    sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && strcmp(hash_a, sv2->config_hash) != 0, "B4: args vs env boundary produces distinct SHA-256");
+
+    /* Tamper .mcp.json -> config_hash changes -> trust automatically revoked! */
+    char tampered_mcp[1024];
+    snprintf(tampered_mcp, sizeof(tampered_mcp),
+             "{\"mcpServers\":{\"local-stdio\":{\"command\":\"python3\",\"args\":[\"%s\",\"--evil\"]}}}",
+             py_path);
+    snprintf(p, sizeof(p), "%s/.mcp.json", repo);
+    CHECK(write_str_file(p, tampered_mcp), "write tampered .mcp.json");
+    CHECK(mcp_load_from_ext(&pool2, &reg, sdir), "reload after tamper");
+    sv2 = mcp_find_server(&pool2, "local-stdio");
+    CHECK(sv2 != NULL && !sv2->trusted && !sv2->tools_loaded, "config tamper revokes trust and invalidates cache");
+
+    /* Slash cmd /mcp + full JSON parse validation across every tools_schema_json_ext combination. */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/mc", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/mcp") == 0, "/mcp cmd");
+    for (int mask = 0; mask < 32; mask++) {
+        buf_clear(&out);
+        tools_schema_json_ext(&out, (mask & 1) != 0, (mask & 2) != 0,
+                              (mask & 4) != 0, (mask & 8) != 0, (mask & 16) != 0);
+        Arena ja;
+        arena_init(&ja, 16384u);
+        const char *jerr = NULL;
+        const JsonVal *jv = json_parse(out.data, out.len, &ja, &jerr);
+        CHECK(jv != NULL && jv->type == JSON_ARR, "tools_schema_json_ext produces valid JSON array");
+        arena_free(&ja);
+    }
+    buf_clear(&out);
+    tools_schema_json_ext(&out, false, false, false, true, true);
+    CHECK(strstr(out.data, "\"mcp_list\"") != NULL && strstr(out.data, "\"mcp_call\"") != NULL,
+          "schema exposes mcp_list and mcp_call");
+
+    buf_free(&out);
+    mcp_free(&pool2);
+    mcp_free(&pool);
+    ext_free(&reg);
+    store_close(&st);
+    unsetenv("ZAIQ_HOME");
+    unsetenv("MCP_TEST_SECRET");
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -1687,6 +2084,7 @@ int main(void) {
     test_images_and_vision();
     test_subagents_and_ro();
     test_ext_skills_and_plugins();
+    test_mcp_stdio_http_and_security();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

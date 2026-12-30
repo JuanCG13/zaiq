@@ -39,6 +39,7 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/odd",      "/odd <path>",       "Attach active ODD markdown spec",            true  },
     { "/skills",   "/skills [query]",   "List or search installed SKILL.md skills",   false },
     { "/plugins",  "/plugins [cmd]",    "List, enable, disable, or install plugins",  false },
+    { "/mcp",      "/mcp [cmd]",        "List, trust, inspect, or restart MCP servers", false },
     { "/image",    "/image [path|cmd]", "Attach clipboard/file image (rm|clear|list)", false },
     { "/model",    "/model [id]",       "Pick model interactively or set by id",      false },
     { "/effort",   "/effort [level]",   "Set agy thinking effort (low..xhigh/max)",   false },

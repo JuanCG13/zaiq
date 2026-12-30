@@ -146,6 +146,7 @@ All state lives inside `--dir` (default `.zaiq/`) in transparent, git-friendly a
 | `blobs.log` + `blobs.idx` | Outputs exceeding `--blob-thresh` (default `2048 B`) externalize automatically into `B<id>` pointers with head+tail stubs. |
 | `session.jsonl` | Append-only turn/metadata/roll log with torn-tail repair on open for instant `--resume` and interrupted-request recovery. |
 | `images/` | Content-hashed (`fnv1a64`) deduplicated image attachments for `Ctrl+V` / drag-and-drop / `/image`. |
+| `mcp_cache.json` | 24h SHA-256-validated MCP tool metadata cache (zero secrets, zero startup process spawns). |
 
 Deleting `.idx` files transparently rebuilds them (`zaiq mem rebuild`). Both bare IDs (`29`) and pointer prefixes (`M29`, `B12`) are accepted everywhere.
 
@@ -179,7 +180,16 @@ zaiq subagent run --ro --parallel 4 \
 - **Pure-C header parser** validates magic bytes and extracts exact `W×H` dimensions for **PNG** (`IHDR`), **JPEG** (`SOF`), **GIF** (`87a`/`89a`), and **WebP** (`VP8X`/`VP8L`/`VP8`) up to `20 MiB`.
 - **Automatic vision check**: OpenRouter lazily fetches and caches `/api/v1/models` `input_modalities` for 24 h (with 10-minute offline backoff); `agy` routes saved absolute paths via `read_file`. Sending images to a text-only model (`vision ✗`) is blocked cleanly without losing your typed prompt.
 
-### 5. Real-Time Terminal UX
+### 5. Drop-In Skills, Plugins & Native MCP Client (Claude Code + Antigravity Compatible)
+Zero-migration compatibility with existing setups — no files to rewrite and zero startup/context bloat:
+- **Skills (`SKILL.md`) & Rules (`AGENTS.md`/`CLAUDE.md`)**: Auto-discovers `.zaiq/`, `.agents/`, `.claude/` (walking up to `.git`) and `~/.zaiq/`, `~/.agents/`, `~/.claude/`, `~/.gemini/config/`. Parses only the first `2 KB` YAML frontmatter per skill (~12 ms across 150+ skills), caps the progressive-disclosure index at **`<= 1,000` tokens**, and loads full bodies on demand via `skill_read(name)` or `/<skill-name>`.
+- **Plugins**: Supports `plugin.json`, `.claude-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, and `.gemini-plugin/plugin.json` bundles (skills + rules + MCP). Enable/disable overrides persist in `~/.zaiq/config.json` without mutating plugin directories (repo configs can never re-enable disabled global plugins).
+- **Native MCP Client (Stdio JSON-RPC 2.0 + Streamable HTTP 2025-03-26)**:
+  - Reads `mcpServers` from `.mcp.json`, `mcp_config.json`, `~/.claude.json`, and enabled plugins with **0 processes spawned at startup**.
+  - **Meta-Tool Gateway (`mcp_list` + `mcp_call`)**: ~250 fixed tokens regardless of how many MCP servers you connect; large outputs (`> 2048 B`) automatically externalize to `B#` pointers.
+  - **Hardened for YOLO mode**: Project-local MCP servers require explicit SHA-256-pinned trust (`/mcp trust` / `zaiq mcp trust`) before execution; `${ENV_VAR}` secrets expand strictly in wiped memory (and pass via `/dev/fd` pipe to `curl`, never `argv`/stderr/cache); `--ro` mode enforces live-verified `annotations.readOnlyHint: true` (fail-closed); under `agy`, ZaiQ avoids duplicating Antigravity-managed global MCP servers.
+
+### 6. Real-Time Terminal UX
 - Minimalist pastel-blue ANSI 256 palette (`NO_COLOR` and `isatty` aware; clean raw output when piped).
 - Opens clean on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and text selection always work.
 - Wrapped multi-row `termios` editor, live `/` command dropdown, interactive arrow-key `/model` & `/effort` selectors, live active-model status bar, real-time mid-run steering (`↳ type to steer…`) with microsecond self-pipe spinner wakeup, live commentary (`◆`), and `thinking_tokens` telemetry.
@@ -215,6 +225,9 @@ make OPT="-O3"
 | `zaiq [chat] [options]` | Interactive REPL (or single-shot with `-p "<prompt>"`) |
 | `zaiq goal "<objective>" [options]` | Autonomous loop with `<=5K` rolls, `--verify-cmd`, `--max-iters`, `--max-tokens` |
 | `zaiq subagent run --task "[role:]brief" ...` | Run up to 6 isolated parallel workers (`--ro`, `--parallel N`, `--timeout S`) |
+| `zaiq skills [list\|find Q\|read NAME]` | Discover, search, and read `SKILL.md` skills across ZaiQ/Claude/Antigravity roots |
+| `zaiq plugin [list\|enable\|disable\|install URL]` | Manage compatible plugin bundles and install from Git |
+| `zaiq mcp [list\|tools\|call\|trust\|refresh]` | Inspect, trust, refresh, or invoke Stdio & Streamable HTTP MCP servers |
 | `zaiq mem put\|get\|find\|list\|catalog\|rebuild` | Direct CLI access to the pointer-indexed memory store (`get` accepts `29` or `M29`) |
 | `zaiq blob get <id\|B#> [--offset N] [--len N]` | O(1) `pread` slice of an externalized tool/subagent blob |
 | `zaiq compact [--odd F] [--objective T]` | Preview the deterministic `<=5K` working-memory block |
@@ -226,6 +239,9 @@ make OPT="-O3"
 | Command | Action |
 | :--- | :--- |
 | `/agents [@model] [--ro] <t1> \| <t2>` | Fan out isolated parallel subagents (`/sub`, `/swarm`, `/agents list`) |
+| `/skills [query\|reload]` / `/<skill-name>` | List/search installed skills or activate a skill directly in your prompt |
+| `/plugins [list\|enable\|disable\|install\|reload]` | Manage ZaiQ, Claude Code, and Antigravity plugins live |
+| `/mcp [list\|tools\|trust\|refresh\|restart]` | Inspect, trust project `.mcp.json`, refresh schemas, or restart MCP servers |
 | `/goal <objective>` | Run autonomous goal loop inside the REPL |
 | `/model [id]` / `/effort [level]` | Interactive arrow-key selector or direct override (restarts `agy` cleanly) |
 | `/provider <agy\|openrouter>` | Switch active backend live |

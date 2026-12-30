@@ -119,7 +119,7 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
             "\"parameters\":{\"type\":\"object\",\"properties\":{"
             "\"query\":{\"type\":\"string\"},"
             "\"limit\":{\"type\":\"integer\"}"
-            "}}},"
+            "}}}},"
 
             "{\"type\":\"function\",\"function\":{\"name\":\"skill_read\","
             "\"description\":\"Load the full instructions of an installed skill by exact name.\","
@@ -135,7 +135,7 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
             "\"parameters\":{\"type\":\"object\",\"properties\":{"
             "\"server\":{\"type\":\"string\"},"
             "\"query\":{\"type\":\"string\"}"
-            "}}},"
+            "}}}},"
 
             "{\"type\":\"function\",\"function\":{\"name\":\"mcp_call\","
             "\"description\":\"Invoke a tool on a trusted MCP server (large outputs auto-externalize to B#).\","

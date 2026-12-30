@@ -213,6 +213,61 @@ static bool decode_chunked(const char *src, size_t len, Buf *out) {
     return false;
 }
 
+static bool is_valid_header_name(const char *s) {
+    if (!s || !s[0]) return false;
+    if (strcasecmp(s, "Host") == 0 ||
+        strcasecmp(s, "Content-Type") == 0 ||
+        strcasecmp(s, "Content-Length") == 0 ||
+        strcasecmp(s, "Transfer-Encoding") == 0 ||
+        strcasecmp(s, "Connection") == 0) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20u || *p >= 0x7Fu || *p == ':' || *p == '"' || *p == '\\') return false;
+    }
+    return true;
+}
+
+static void http_wipe_free(Buf *b) {
+    if (b->data && b->cap > 0) {
+        volatile unsigned char *p = (volatile unsigned char *)b->data;
+        for (size_t i = 0; i < b->cap; i++) p[i] = 0;
+    }
+    buf_free(b);
+}
+
+static bool is_valid_header_value(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\r' || *p == '\n' || (*p < 0x20u && *p != '\t') || *p == 0x7Fu) return false;
+    }
+    return true;
+}
+
+static void header_extract_value(const char *hdrs, size_t hdr_len,
+                                 const char *name, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    size_t nlen = strlen(name);
+    size_t pos = 0;
+    while (pos < hdr_len) {
+        size_t end = pos;
+        while (end < hdr_len && hdrs[end] != '\n') end++;
+        size_t llen = end - pos;
+        if (llen > 0 && hdrs[pos + llen - 1u] == '\r') llen--;
+        if (llen > nlen + 1u && strncasecmp(hdrs + pos, name, nlen) == 0 &&
+            hdrs[pos + nlen] == ':') {
+            const char *v = hdrs + pos + nlen + 1u;
+            size_t vl = llen - nlen - 1u;
+            while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+            while (vl > 0 && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+            copy_single_line_utf8(out, out_cap, v, vl);
+            return;
+        }
+        pos = (end < hdr_len) ? (end + 1u) : hdr_len;
+    }
+}
+
 static bool header_is_chunked(const char *hdrs, size_t hdr_len) {
     size_t pos = 0;
     while (pos < hdr_len) {
@@ -232,9 +287,11 @@ static bool header_is_chunked(const char *hdrs, size_t hdr_len) {
 }
 
 static bool post_http_posix(const ParsedUrl *u, const char *api_key,
+                            const HttpHeader *headers, size_t n_headers,
                             const char *body, size_t body_len,
                             int timeout_sec, volatile sig_atomic_t *cancel_flag,
-                            HttpResp *resp) {
+                            HttpResp *resp,
+                            char *mcp_session_out, size_t mcp_session_cap) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = SOCK_STREAM;
@@ -248,8 +305,11 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         if (cancel_flag && *cancel_flag) break;
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK, ai->ai_protocol);
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) break;
         if (errno == EINPROGRESS) {
@@ -309,6 +369,11 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
                            u->path, u->host, u->port, body_len);
     if (ok && api_key && api_key[0]) {
         ok = buf_append_f(&req, "Authorization: Bearer %s\r\n", api_key);
+    }
+    for (size_t i = 0; ok && i < n_headers; i++) {
+        if (headers[i].name && headers[i].value) {
+            ok = buf_append_f(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
+        }
     }
     if (ok) ok = buf_append_str(&req, "\r\n");
     if (ok && body_len <= (1024u * 1024u)) {
@@ -390,6 +455,9 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
         resp->status = code;
     }
     resp->retry_after_sec = header_retry_after(raw.data, hdr_len);
+    if (mcp_session_out && mcp_session_cap > 0) {
+        header_extract_value(raw.data, hdr_len, "Mcp-Session-Id", mcp_session_out, mcp_session_cap);
+    }
     const char *rbody = sep + 4;
     size_t rbody_len = raw.len - (size_t)(rbody - raw.data);
 
@@ -409,41 +477,57 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
 }
 
 static bool post_https_curl(const char *url, const char *api_key,
+                            const HttpHeader *headers, size_t n_headers,
                             const char *body, size_t body_len,
                             int timeout_sec, volatile sig_atomic_t *cancel_flag,
-                            HttpResp *resp) {
+                            HttpResp *resp,
+                            char *mcp_session_out, size_t mcp_session_cap) {
     Buf cfg;
     buf_init(&cfg);
-    bool cok = buf_append_str(&cfg, "header = \"Content-Type: application/json\"\n");
+    bool cok = buf_append_str(&cfg, "globoff\nurl = \"") &&
+               buf_append_curl_escaped(&cfg, url) &&
+               buf_append_str(&cfg, "\"\nheader = \"Content-Type: application/json\"\n");
     if (cok && api_key && api_key[0]) {
         cok = buf_append_str(&cfg, "header = \"Authorization: Bearer ") &&
               buf_append_curl_escaped(&cfg, api_key) &&
               buf_append_str(&cfg, "\"\n");
     }
-    if (!cok || cfg.len > 32768u) {
-        buf_free(&cfg);
+    for (size_t i = 0; cok && i < n_headers; i++) {
+        if (headers[i].name && headers[i].value) {
+            cok = buf_append_str(&cfg, "header = \"") &&
+                  buf_append_curl_escaped(&cfg, headers[i].name) &&
+                  buf_append_str(&cfg, ": ") &&
+                  buf_append_curl_escaped(&cfg, headers[i].value) &&
+                  buf_append_str(&cfg, "\"\n");
+        }
+    }
+    /* Keep cfg <= 16 KiB so pre-fork pipe write never blocks on macOS PIPE_SIZE (16 KiB). */
+    if (!cok || cfg.len > 16384u) {
+        http_wipe_free(&cfg);
         snprintf(resp->err, sizeof(resp->err), "curl config too large or oom");
         return false;
     }
 
-    /* Pass curl config over an anonymous kernel pipe fd (/dev/fd/<N>) — never disk or argv. */
-    int cfg_pipe[2], in_pipe[2], out_pipe[2];
-    if (pipe(cfg_pipe) != 0) {
-        buf_free(&cfg);
+    /* Pass curl URL + headers over an anonymous kernel pipe fd (/dev/fd/<N>) — never disk or argv. */
+    int cfg_pipe[2] = { -1, -1 }, in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 };
+    if (!pipe_cloexec(cfg_pipe, false)) {
+        http_wipe_free(&cfg);
         snprintf(resp->err, sizeof(resp->err), "cfg pipe failed");
         return false;
     }
     if (!write_all_fd(cfg_pipe[1], cfg.data, cfg.len)) {
         close(cfg_pipe[0]); close(cfg_pipe[1]);
-        buf_free(&cfg);
+        http_wipe_free(&cfg);
         snprintf(resp->err, sizeof(resp->err), "failed writing curl config pipe");
         return false;
     }
     close(cfg_pipe[1]);
-    buf_free(&cfg);
+    http_wipe_free(&cfg);
 
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+    if (!pipe_cloexec(in_pipe, false) || !pipe_cloexec(out_pipe, false)) {
         close(cfg_pipe[0]);
+        if (in_pipe[0] >= 0)  { close(in_pipe[0]);  close(in_pipe[1]);  }
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         snprintf(resp->err, sizeof(resp->err), "pipe failed");
         return false;
     }
@@ -462,16 +546,23 @@ static bool post_https_curl(const char *url, const char *api_key,
     if (pid == 0) {
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        /* Keep cfg_pipe[0] open across execvp for -K /dev/fd/<N>. */
+        (void)fcntl(cfg_pipe[0], F_SETFD, 0);
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         char cfg_fd_path[32];
         snprintf(cfg_fd_path, sizeof(cfg_fd_path), "/dev/fd/%d", cfg_pipe[0]);
         char *argv[] = {
-            "curl", "-sS", "--max-time", to_buf,
+            "curl", "-s", "--max-time", to_buf,
             "-X", "POST", "-K", cfg_fd_path,
             "--data-binary", "@-",
-            "-w", "\n__ZAIQ_HTTP_META:%{http_code}|%header{retry-after}",
-            (char *)url, NULL
+            "-w", "\n__ZAIQ_HTTP_META:%{http_code}|%header{retry-after}|%header{mcp-session-id}",
+            NULL
         };
         execvp("curl", argv);
         _exit(127);
@@ -597,7 +688,16 @@ static bool post_https_curl(const char *url, const char *api_key,
         const char *meta = found + strlen(marker);
         resp->status = atoi(meta);
         const char *bar = strchr(meta, '|');
-        if (bar) resp->retry_after_sec = parse_retry_after_val(bar + 1);
+        if (bar) {
+            resp->retry_after_sec = parse_retry_after_val(bar + 1);
+            const char *bar2 = strchr(bar + 1, '|');
+            if (bar2 && mcp_session_out && mcp_session_cap > 0) {
+                const char *sv = bar2 + 1;
+                size_t sl = strlen(sv);
+                while (sl > 0 && (sv[sl - 1u] == '\r' || sv[sl - 1u] == '\n' || sv[sl - 1u] == ' ')) sl--;
+                copy_single_line_utf8(mcp_session_out, mcp_session_cap, sv, sl);
+            }
+        }
         buf_append(&resp->body, raw.data, (size_t)(found - raw.data));
     } else {
         buf_append(&resp->body, raw.data ? raw.data : "", raw.len);
@@ -621,6 +721,44 @@ static bool sleep_interruptible_ms(int ms, volatile sig_atomic_t *cancel_flag) {
         rem -= step;
     }
     return !(cancel_flag && *cancel_flag);
+}
+
+bool http_post_json_ex(const char *url, const char *api_key,
+                       const HttpHeader *headers, size_t n_headers,
+                       const char *body, size_t body_len,
+                       int timeout_sec, volatile sig_atomic_t *cancel_flag,
+                       HttpResp *resp,
+                       char *mcp_session_out, size_t mcp_session_cap) {
+    if (mcp_session_out && mcp_session_cap > 0) mcp_session_out[0] = '\0';
+    if (!url || !resp) return false;
+    if (timeout_sec <= 0) timeout_sec = 30;
+    if (timeout_sec > 3600) timeout_sec = 3600;
+    if (has_bad_header_chars(api_key)) {
+        snprintf(resp->err, sizeof(resp->err), "invalid control character or whitespace in api key");
+        return false;
+    }
+    if (n_headers > 0 && !headers) {
+        snprintf(resp->err, sizeof(resp->err), "null headers array");
+        return false;
+    }
+    for (size_t i = 0; i < n_headers; i++) {
+        if (!is_valid_header_name(headers[i].name) || !is_valid_header_value(headers[i].value)) {
+            snprintf(resp->err, sizeof(resp->err), "invalid or forbidden HTTP header");
+            return false;
+        }
+    }
+    ParsedUrl u;
+    if (!parse_url(url, &u)) {
+        snprintf(resp->err, sizeof(resp->err), "unsupported or invalid url: %.128s", url);
+        return false;
+    }
+    http_resp_free(resp);
+    http_resp_init(resp);
+    return u.is_https
+        ? post_https_curl(url, api_key, headers, n_headers, body, body_len,
+                          timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap)
+        : post_http_posix(&u, api_key, headers, n_headers, body, body_len,
+                          timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap);
 }
 
 bool http_post_json_retry(const char *url, const char *api_key,
@@ -648,8 +786,8 @@ bool http_post_json_retry(const char *url, const char *api_key,
         http_resp_free(resp);
         http_resp_init(resp);
         bool ok = u.is_https
-            ? post_https_curl(url, api_key, body, body_len, timeout_sec, cancel_flag, resp)
-            : post_http_posix(&u, api_key, body, body_len, timeout_sec, cancel_flag, resp);
+            ? post_https_curl(url, api_key, NULL, 0, body, body_len, timeout_sec, cancel_flag, resp, NULL, 0)
+            : post_http_posix(&u, api_key, NULL, 0, body, body_len, timeout_sec, cancel_flag, resp, NULL, 0);
 
         if (cancel_flag && *cancel_flag) return false;
         if (ok && !is_retryable_status(resp->status)) return true;

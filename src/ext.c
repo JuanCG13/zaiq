@@ -39,7 +39,7 @@ static void cmap_free(ConfigMap *m) {
 
 static bool cmap_set(ConfigMap *m, const char *name, bool enabled) {
     for (size_t i = 0; i < m->len; i++) {
-        if (strcmp(m->items[i].name, name) == 0) {
+        if (strcasecmp(m->items[i].name, name) == 0) {
             m->items[i].enabled = enabled;
             return true;
         }
@@ -59,7 +59,7 @@ static bool cmap_set(ConfigMap *m, const char *name, bool enabled) {
 
 static bool cmap_get(const ConfigMap *m, const char *name, bool *enabled_out) {
     for (size_t i = 0; i < m->len; i++) {
-        if (strcmp(m->items[i].name, name) == 0) {
+        if (strcasecmp(m->items[i].name, name) == 0) {
             *enabled_out = m->items[i].enabled;
             return true;
         }
@@ -101,7 +101,7 @@ static void cmap_load_file(ConfigMap *m, const char *path) {
 }
 
 static bool is_valid_ident(const char *s) {
-    if (!s || !s[0]) return false;
+    if (!s || !s[0] || s[0] == '.') return false;
     if (strstr(s, "..") != NULL) return false;
     size_t n = 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++, n++) {
@@ -657,18 +657,21 @@ bool ext_discover(ExtRegistry *reg, const char *cwd) {
     char ancestors[EXT_MAX_ANCESTORS][4096];
     size_t n_anc = collect_ancestors(reg->cwd, ancestors, reg->repo_root, sizeof(reg->repo_root));
 
-    /* Load plugin enable/disable overrides (global first, then project overrides win). */
-    ConfigMap cmap = { 0 };
+    /* Keep global and project plugin enable/disable maps strictly separated:
+     * an untrusted repo's .zaiq/config.json MUST NEVER re-enable disabled global plugins. */
+    ConfigMap global_cmap = { 0 };
+    ConfigMap proj_cmap   = { 0 };
     if (reg->home_dir[0]) {
         char gcfg[4096];
         if (path_join(gcfg, sizeof(gcfg), reg->home_dir, ".zaiq/config.json")) {
-            cmap_load_file(&cmap, gcfg);
+            cmap_load_file(&global_cmap, gcfg);
+            cmap_load_file(&proj_cmap, gcfg);
         }
     }
     for (size_t i = n_anc; i > 0; i--) {
         char pcfg[4096];
         if (path_join(pcfg, sizeof(pcfg), ancestors[i - 1u], ".zaiq/config.json")) {
-            cmap_load_file(&cmap, pcfg);
+            cmap_load_file(&proj_cmap, pcfg);
         }
     }
 
@@ -711,7 +714,7 @@ bool ext_discover(ExtRegistry *reg, const char *cwd) {
         for (size_t r = 0; r < sizeof(proj_plug_roots) / sizeof(proj_plug_roots[0]); r++) {
             char p[4096];
             if (path_join(p, sizeof(p), ancestors[a], proj_plug_roots[r].rel)) {
-                scan_plugins_root(reg, p, proj_plug_roots[r].eco, &cmap,
+                scan_plugins_root(reg, p, proj_plug_roots[r].eco, &proj_cmap,
                                   EXT_SCOPE_PROJECT, proj_plug_roots[r].agy_nat);
             }
         }
@@ -772,13 +775,14 @@ bool ext_discover(ExtRegistry *reg, const char *cwd) {
         for (size_t r = 0; r < sizeof(glob_plug_roots) / sizeof(glob_plug_roots[0]); r++) {
             char p[4096];
             if (path_join(p, sizeof(p), reg->home_dir, glob_plug_roots[r].rel)) {
-                scan_plugins_root(reg, p, glob_plug_roots[r].eco, &cmap,
+                scan_plugins_root(reg, p, glob_plug_roots[r].eco, &global_cmap,
                                   EXT_SCOPE_GLOBAL, glob_plug_roots[r].agy_nat);
             }
         }
     }
 
-    cmap_free(&cmap);
+    cmap_free(&global_cmap);
+    cmap_free(&proj_cmap);
     return true;
 }
 
@@ -918,7 +922,10 @@ bool ext_plugin_install_git(const ExtRegistry *reg, const char *git_url,
             dup2(dn, STDERR_FILENO);
             if (dn > 2) close(dn);
         }
-        char *argv[] = { "git", "clone", "--depth", "1", "--", (char *)git_url, dst, NULL };
+        char *argv[] = {
+            "git", "-c", "core.askPass=true", "clone", "--depth", "1", "--",
+            (char *)git_url, dst, NULL
+        };
         execvp("git", argv);
         _exit(127);
     }
@@ -944,9 +951,19 @@ bool ext_plugin_install_git(const ExtRegistry *reg, const char *git_url,
 }
 
 static size_t clamp_utf8_prefix(const char *s, size_t len, size_t max_bytes) {
-    if (len <= max_bytes) return len;
-    size_t n = max_bytes;
-    while (n > 0 && ((unsigned char)s[n] & 0xC0u) == 0x80u) n--;
+    size_t n = (len > max_bytes) ? max_bytes : len;
+    if (n == 0) return 0;
+    /* Strip trailing incomplete multi-byte UTF-8 sequence (even when read_file_all cut at len == max_bytes). */
+    size_t back = n;
+    while (back > 0 && ((unsigned char)s[back - 1u] & 0xC0u) == 0x80u) back--;
+    if (back > 0) {
+        unsigned char lead = (unsigned char)s[back - 1u];
+        size_t expect = 1u;
+        if ((lead & 0xE0u) == 0xC0u) expect = 2u;
+        else if ((lead & 0xF0u) == 0xE0u) expect = 3u;
+        else if ((lead & 0xF8u) == 0xF0u) expect = 4u;
+        if (n - (back - 1u) < expect) n = back - 1u;
+    }
     return n;
 }
 
@@ -963,25 +980,32 @@ void ext_append_system_block(const ExtRegistry *reg, const TokenCalib *calib,
     if (!is_agy_provider && reg->rule_len > 0) {
         size_t max_rule_bytes = calib_max_bytes_for_tokens(calib, EXT_RULES_BUDGET_TOK);
         if (max_rule_bytes < 512u) max_rule_bytes = 512u;
+        static const char trunc_note[] = "\n...(truncated to rules budget; use read_range for full file)\n";
         Buf rbuf;
         buf_init(&rbuf);
-        for (size_t i = 0; i < reg->rule_len && rbuf.len < max_rule_bytes; i++) {
+        buf_append_str(&rbuf, "\n\n[PROJECT RULES]");
+        size_t hdr_base = rbuf.len;
+        for (size_t i = 0; i < reg->rule_len; i++) {
+            char rhdr[200];
+            int rn = snprintf(rhdr, sizeof(rhdr), "\n--- %.150s ---\n", reg->rules[i].label);
+            if (rn <= 0) continue;
+            size_t overhead = (size_t)rn + sizeof(trunc_note);
+            if (rbuf.len + overhead >= max_rule_bytes) break;
+            size_t avail = max_rule_bytes - rbuf.len - overhead;
             Buf fb;
             buf_init(&fb);
             bool trunc = false;
-            size_t rem = max_rule_bytes - rbuf.len;
-            if (read_file_all(reg->rules[i].path, &fb, rem, &trunc) && fb.data && fb.len > 0) {
-                size_t keep = clamp_utf8_prefix(fb.data, fb.len, rem);
-                buf_append_f(&rbuf, "\n--- %s ---\n", reg->rules[i].label);
+            if (read_file_all(reg->rules[i].path, &fb, avail, &trunc) && fb.data && fb.len > 0) {
+                size_t keep = clamp_utf8_prefix(fb.data, fb.len, avail);
+                buf_append(&rbuf, rhdr, (size_t)rn);
                 buf_append(&rbuf, fb.data, keep);
                 if (trunc || keep < fb.len) {
-                    buf_append_str(&rbuf, "\n...(truncated to rules budget; use read_range for full file)\n");
+                    buf_append_str(&rbuf, trunc_note);
                 }
             }
             buf_free(&fb);
         }
-        if (rbuf.len > 0) {
-            buf_append_str(out, "\n\n[PROJECT RULES]");
+        if (rbuf.len > hdr_base) {
             buf_append(out, rbuf.data, rbuf.len);
         }
         buf_free(&rbuf);
@@ -1030,8 +1054,13 @@ void ext_append_system_block(const ExtRegistry *reg, const TokenCalib *calib,
     }
     buf_free(&lbuf);
     if (shown < eligible) {
-        buf_append_f(&sbuf, "... (+%zu more skills; use skill_find(query) to search all %zu)\n",
-                     eligible - shown, eligible);
+        if (is_agy_provider) {
+            buf_append_f(&sbuf, "... (+%zu more extra skills; run `zaiq skills find <query>` to search all %zu)\n",
+                         eligible - shown, eligible);
+        } else {
+            buf_append_f(&sbuf, "... (+%zu more skills; use skill_find(query) to search all %zu)\n",
+                         eligible - shown, eligible);
+        }
     }
     buf_append(out, sbuf.data, sbuf.len);
     buf_free(&sbuf);
