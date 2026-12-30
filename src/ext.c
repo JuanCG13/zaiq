@@ -802,42 +802,81 @@ const ExtPlugin *ext_find_plugin(const ExtRegistry *reg, const char *name) {
     return NULL;
 }
 
-bool ext_plugin_set_enabled(const ExtRegistry *reg, const char *plugin_name, bool enabled,
-                            char *err_out, size_t err_cap) {
-    if (err_out && err_cap) err_out[0] = '\0';
-    if (!reg || !reg->home_dir[0] || !is_valid_ident(plugin_name)) {
-        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid plugin name or missing HOME");
-        return false;
+static void prefs_load_file(ExtUserPrefs *prefs, const char *path) {
+    memset(prefs, 0, sizeof(*prefs));
+    Buf b;
+    buf_init(&b);
+    bool trunc = false;
+    if (!read_file_all(path, &b, 256u * 1024u, &trunc) || trunc || !b.data || b.len == 0) {
+        buf_free(&b);
+        return;
     }
+    Arena a;
+    arena_init(&a, 8192u);
+    const JsonVal *root = json_parse(b.data, b.len, &a, NULL);
+    const JsonVal *def  = root ? json_get(root, "defaults") : NULL;
+    if (def && def->type == JSON_OBJ) {
+        const char *pv = json_get_str(def, "provider", NULL);
+        const char *am = json_get_str(def, "agy_model", NULL);
+        const char *om = json_get_str(def, "openrouter_model", NULL);
+        const char *ef = json_get_str(def, "effort", NULL);
+        if (pv && pv[0]) copy_single_line_utf8(prefs->provider, sizeof(prefs->provider), pv, strlen(pv));
+        if (am && am[0]) copy_single_line_utf8(prefs->agy_model, sizeof(prefs->agy_model), am, strlen(am));
+        if (om && om[0]) copy_single_line_utf8(prefs->openrouter_model, sizeof(prefs->openrouter_model), om, strlen(om));
+        if (ef && ef[0]) copy_single_line_utf8(prefs->effort, sizeof(prefs->effort), ef, strlen(ef));
+    }
+    arena_free(&a);
+    buf_free(&b);
+}
 
+static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
+                                const ExtUserPrefs *prefs, char *err_out, size_t err_cap) {
     char zdir[4096], cfg_path[4096];
-    if (!path_join(zdir, sizeof(zdir), reg->home_dir, ".zaiq") ||
+    if (!home_dir || !home_dir[0] ||
+        !path_join(zdir, sizeof(zdir), home_dir, ".zaiq") ||
         !path_join(cfg_path, sizeof(cfg_path), zdir, "config.json") ||
         !mkdir_p(zdir)) {
         if (err_out && err_cap) snprintf(err_out, err_cap, "failed creating ~/.zaiq directory");
         return false;
     }
 
-    ConfigMap cmap = { 0 };
-    cmap_load_file(&cmap, cfg_path);
-    if (!cmap_set(&cmap, plugin_name, enabled)) {
-        cmap_free(&cmap);
-        if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory");
-        return false;
-    }
-
     Buf out;
     buf_init(&out);
     bool ok = buf_append_str(&out, "{\n  \"plugins\": {\n");
-    for (size_t i = 0; ok && i < cmap.len; i++) {
+    for (size_t i = 0; ok && cmap && i < cmap->len; i++) {
         ok = buf_append_str(&out, "    ") &&
-             buf_append_json_str(&out, cmap.items[i].name, strlen(cmap.items[i].name)) &&
+             buf_append_json_str(&out, cmap->items[i].name, strlen(cmap->items[i].name)) &&
              buf_append_f(&out, ": { \"enabled\": %s }%s\n",
-                          cmap.items[i].enabled ? "true" : "false",
-                          (i + 1u < cmap.len) ? "," : "");
+                          cmap->items[i].enabled ? "true" : "false",
+                          (i + 1u < cmap->len) ? "," : "");
     }
-    ok = ok && buf_append_str(&out, "  }\n}\n");
-    cmap_free(&cmap);
+    ok = ok && buf_append_str(&out, "  }");
+    if (ok && prefs && (prefs->provider[0] || prefs->agy_model[0] ||
+                        prefs->openrouter_model[0] || prefs->effort[0])) {
+        ok = buf_append_str(&out, ",\n  \"defaults\": {");
+        bool first = true;
+        if (ok && prefs->provider[0]) {
+            ok = buf_append_str(&out, "\n    \"provider\": ") &&
+                 buf_append_json_str(&out, prefs->provider, strlen(prefs->provider));
+            first = false;
+        }
+        if (ok && prefs->agy_model[0]) {
+            ok = buf_append_str(&out, first ? "\n    \"agy_model\": " : ",\n    \"agy_model\": ") &&
+                 buf_append_json_str(&out, prefs->agy_model, strlen(prefs->agy_model));
+            first = false;
+        }
+        if (ok && prefs->openrouter_model[0]) {
+            ok = buf_append_str(&out, first ? "\n    \"openrouter_model\": " : ",\n    \"openrouter_model\": ") &&
+                 buf_append_json_str(&out, prefs->openrouter_model, strlen(prefs->openrouter_model));
+            first = false;
+        }
+        if (ok && prefs->effort[0]) {
+            ok = buf_append_str(&out, first ? "\n    \"effort\": " : ",\n    \"effort\": ") &&
+                 buf_append_json_str(&out, prefs->effort, strlen(prefs->effort));
+        }
+        ok = ok && buf_append_str(&out, "\n  }");
+    }
+    ok = ok && buf_append_str(&out, "\n}\n");
 
     if (!ok || !atomic_write_file(cfg_path, out.data, out.len)) {
         buf_free(&out);
@@ -846,6 +885,70 @@ bool ext_plugin_set_enabled(const ExtRegistry *reg, const char *plugin_name, boo
     }
     buf_free(&out);
     return true;
+}
+
+bool ext_prefs_load(const char *home_dir, ExtUserPrefs *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    char hbuf[4096];
+    const char *h = home_dir;
+    if (!h || !h[0]) {
+        if (!ext_resolve_home(hbuf, sizeof(hbuf))) return false;
+        h = hbuf;
+    }
+    char cfg_path[4096];
+    if (!path_join(cfg_path, sizeof(cfg_path), h, ".zaiq/config.json")) return false;
+    prefs_load_file(out, cfg_path);
+    return true;
+}
+
+bool ext_prefs_save(const char *home_dir, const ExtUserPrefs *prefs,
+                    char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!prefs) return false;
+    char hbuf[4096];
+    const char *h = home_dir;
+    if (!h || !h[0]) {
+        if (!ext_resolve_home(hbuf, sizeof(hbuf))) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "HOME directory unavailable");
+            return false;
+        }
+        h = hbuf;
+    }
+    char cfg_path[4096];
+    ConfigMap cmap = { 0 };
+    if (path_join(cfg_path, sizeof(cfg_path), h, ".zaiq/config.json")) {
+        cmap_load_file(&cmap, cfg_path);
+    }
+    bool ok = write_global_config(h, &cmap, prefs, err_out, err_cap);
+    cmap_free(&cmap);
+    return ok;
+}
+
+bool ext_plugin_set_enabled(const ExtRegistry *reg, const char *plugin_name, bool enabled,
+                            char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!reg || !reg->home_dir[0] || !is_valid_ident(plugin_name)) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid plugin name or missing HOME");
+        return false;
+    }
+
+    char cfg_path[4096];
+    ConfigMap cmap = { 0 };
+    ExtUserPrefs prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    if (path_join(cfg_path, sizeof(cfg_path), reg->home_dir, ".zaiq/config.json")) {
+        cmap_load_file(&cmap, cfg_path);
+        prefs_load_file(&prefs, cfg_path);
+    }
+    if (!cmap_set(&cmap, plugin_name, enabled)) {
+        cmap_free(&cmap);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory");
+        return false;
+    }
+    bool ok = write_global_config(reg->home_dir, &cmap, &prefs, err_out, err_cap);
+    cmap_free(&cmap);
+    return ok;
 }
 
 static bool derive_plugin_name_from_url(const char *url, char *out, size_t out_cap) {

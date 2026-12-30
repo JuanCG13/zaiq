@@ -248,7 +248,7 @@ make OPT="-O3"
 | `/image [paste\|<path>\|list\|rm N\|clear]` | Manage attached images (also `Ctrl+V` or drag-and-drop; alias `/img`) |
 | `/compact` / `/wm` / `/stats` | Roll to `<=5K` working memory, inspect working memory, or print full metrics |
 | `/mem <query>` / `/pin <constraint>` / `/odd <file>` | Search `mmap` index, pin invariant across rolls, or attach ODD spec |
-| `/thinking` / `/continue` (`/c`) / `/resume` | Toggle reasoning display, resume after limit/stop, or reload `session.jsonl` (resets default model) |
+| `/thinking` / `/continue` (`/c`) / `/resume` | Toggle reasoning display, resume after limit/stop, or reload `session.jsonl` |
 
 ---
 

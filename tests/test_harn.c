@@ -1665,6 +1665,27 @@ static void test_ext_skills_and_plugins(void) {
     CHECK(!ext_plugin_install_git(&reg, "--upload-pack=evil", iname, sizeof(iname), perr, sizeof(perr)),
           "reject leading-dash git url");
 
+    /* User defaults persistence in ~/.zaiq/config.json coexists cleanly with plugin overrides. */
+    ExtUserPrefs wp = { 0 }, rp = { 0 };
+    strcpy(wp.provider, "agy");
+    strcpy(wp.agy_model, "gemini-helium-xhigh");
+    strcpy(wp.openrouter_model, "anthropic/claude-sonnet-4.5");
+    strcpy(wp.effort, "high");
+    CHECK(ext_prefs_save(home, &wp, perr, sizeof(perr)), "save user model prefs");
+    CHECK(ext_prefs_load(home, &rp), "load user model prefs");
+    CHECK(strcmp(rp.provider, "agy") == 0 &&
+          strcmp(rp.agy_model, "gemini-helium-xhigh") == 0 &&
+          strcmp(rp.openrouter_model, "anthropic/claude-sonnet-4.5") == 0 &&
+          strcmp(rp.effort, "high") == 0,
+          "user model prefs round-trip");
+    /* Verify saving prefs preserved plugin enable/disable state, and plugin toggle preserves prefs! */
+    CHECK(ext_discover(&reg, sub) && ext_find_skill(&reg, "opt-sk") != NULL && ext_find_skill(&reg, "cl-helper") == NULL,
+          "saving prefs preserves plugin overrides");
+    CHECK(ext_plugin_set_enabled(&reg, "cl-pack", true, perr, sizeof(perr)), "re-enable cl-pack");
+    memset(&rp, 0, sizeof(rp));
+    CHECK(ext_prefs_load(home, &rp) && strcmp(rp.agy_model, "gemini-helium-xhigh") == 0,
+          "toggling plugin preserves saved model prefs");
+
     /* Slash menu includes /skills and /plugins. */
     size_t idx[8];
     CHECK(ui_filter_cmds("/sk", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/skills") == 0, "/skills cmd");

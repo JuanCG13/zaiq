@@ -168,6 +168,8 @@ typedef struct {
     const char  *url;
     const char  *model;
     const char  *effort;
+    char         saved_model_buf[256];
+    char         saved_effort_buf[16];
     const char  *key_env;
     const char  *dir;
     const char  *odd_path;
@@ -261,6 +263,9 @@ static void opts_init(CliOpts *o) {
     const char *env_agy  = getenv("ZAIQ_AGY_BIN");
     const char *agy_bin  = (env_agy && env_agy[0]) ? env_agy : "agy";
     o->provider = PROVIDER_OPENROUTER;
+    ExtUserPrefs prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    (void)ext_prefs_load(NULL, &prefs);
     if (env_prov && env_prov[0]) {
         ProviderKind pk;
         if (!parse_provider(env_prov, &pk)) {
@@ -271,6 +276,14 @@ static void opts_init(CliOpts *o) {
         o->provider_explicit = true;
     } else if (env_url && env_url[0]) {
         o->provider = PROVIDER_OPENROUTER;
+    } else if (prefs.provider[0]) {
+        ProviderKind pk;
+        if (parse_provider(prefs.provider, &pk)) {
+            if (pk == PROVIDER_AGY && !bin_in_path(agy_bin)) o->provider = PROVIDER_OPENROUTER;
+            else o->provider = pk;
+        } else if (bin_in_path(agy_bin)) {
+            o->provider = PROVIDER_AGY;
+        }
     } else if (bin_in_path(agy_bin)) {
         o->provider = PROVIDER_AGY;
     }
@@ -295,9 +308,60 @@ static void opts_finalize(CliOpts *o) {
     if (o->url_explicit && !o->provider_explicit) {
         o->provider = PROVIDER_OPENROUTER;
     }
+    ExtUserPrefs prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    (void)ext_prefs_load(NULL, &prefs);
     if (!o->model || !o->model[0]) {
-        o->model = provider_default_model(o->provider);
+        const char *saved = (o->provider == PROVIDER_AGY) ? prefs.agy_model : prefs.openrouter_model;
+        if (saved && saved[0]) {
+            copy_single_line_utf8(o->saved_model_buf, sizeof(o->saved_model_buf), saved, strlen(saved));
+            o->model = o->saved_model_buf;
+        } else {
+            o->model = provider_default_model(o->provider);
+        }
     }
+    if ((!o->effort || !o->effort[0]) && o->provider == PROVIDER_AGY &&
+        prefs.effort[0] && valid_effort(prefs.effort)) {
+        copy_single_line_utf8(o->saved_effort_buf, sizeof(o->saved_effort_buf), prefs.effort, strlen(prefs.effort));
+        o->effort = o->saved_effort_buf;
+    }
+}
+
+static void save_runtime_prefs(const RuntimeState *rt) {
+    if (!rt) return;
+    ExtUserPrefs prefs;
+    (void)ext_prefs_load(rt->ext.home_dir, &prefs);
+    const char *pname = provider_name(rt->provider);
+    copy_single_line_utf8(prefs.provider, sizeof(prefs.provider), pname, strlen(pname));
+    if (rt->provider == PROVIDER_AGY) {
+        copy_single_line_utf8(prefs.agy_model, sizeof(prefs.agy_model),
+                              rt->model_buf, strlen(rt->model_buf));
+        copy_single_line_utf8(prefs.effort, sizeof(prefs.effort),
+                              rt->effort_buf, strlen(rt->effort_buf));
+    } else {
+        copy_single_line_utf8(prefs.openrouter_model, sizeof(prefs.openrouter_model),
+                              rt->model_buf, strlen(rt->model_buf));
+    }
+    (void)ext_prefs_save(rt->ext.home_dir, &prefs, NULL, 0);
+}
+
+static void format_banner_model(const RuntimeState *rt, char *dst, size_t cap) {
+    if (rt->provider == PROVIDER_AGY && rt->effort_buf[0]) {
+        snprintf(dst, cap, "%.200s · effort %.16s", rt->model_buf, rt->effort_buf);
+    } else {
+        copy_single_line_utf8(dst, cap, rt->model_buf, strlen(rt->model_buf));
+    }
+}
+
+static void refresh_repl_header(RuntimeState *rt, const CliOpts *opts, bool had_prior) {
+    char bmod[256];
+    format_banner_model(rt, bmod, sizeof(bmod));
+    if (rt->turns.len == 0 && rt->ui.tty_err) {
+        ui_enter_fullscreen(&rt->ui);
+    }
+    ui_banner(&rt->ui, provider_name(rt->provider), bmod, opts->dir,
+              rt->cfg.max_ctx_tokens, rt->cfg.max_workmem_tokens, opts->max_steps,
+              rt->odd_buf, had_prior);
 }
 
 static void print_usage(void) {
@@ -2240,9 +2304,13 @@ static int cmd_chat(int argc, char **argv) {
         rc = (po == PROMPT_OK) ? 0 : (po == PROMPT_CANCELLED ? 130 : 1);
     } else {
         ui_enter_fullscreen(&rt.ui);
-        ui_banner(&rt.ui, provider_name(rt.provider), rt.model_buf, opts.dir,
-                  rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
-                  rt.odd_buf, had_prior);
+        {
+            char bmod[256];
+            format_banner_model(&rt, bmod, sizeof(bmod));
+            ui_banner(&rt.ui, provider_name(rt.provider), bmod, opts.dir,
+                      rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
+                      rt.odd_buf, had_prior);
+        }
         if (rt.provider == PROVIDER_OPENROUTER &&
             strcmp(opts.url, OPENROUTER_DEFAULT_URL) == 0) {
             const char *k = (opts.key_env && opts.key_env[0]) ? getenv(opts.key_env) : NULL;
@@ -2362,9 +2430,6 @@ static int cmd_chat(int argc, char **argv) {
                                  rt.objective, sizeof(rt.objective),
                                  rt.odd_buf, sizeof(rt.odd_buf),
                                  &rt.calib, &rt.total_in_tok, &rt.total_out_tok, &rt.goal_iters)) {
-                    const char *dm = provider_default_model(rt.provider);
-                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
-                    rt.effort_buf[0] = '\0';
                     if (rt.odd_buf[0]) rt.cfg.odd_path = rt.odd_buf;
                     char msg[320];
                     snprintf(msg, sizeof(msg), "resumed · turns=%zu tok=%llu iters=%u model=%s",
@@ -2433,15 +2498,17 @@ static int cmd_chat(int argc, char **argv) {
                     if (pick >= 0 && (size_t)pick < cnt) {
                         bool changed = (strcmp(rt.model_buf, ids[pick]) != 0);
                         copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), ids[pick], strlen(ids[pick]));
+                        save_runtime_prefs(&rt);
                         bool restarted = false;
                         if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
                             agy_close(&rt.agy);
                             rt.last_stats.total_tokens = 0;
                             restarted = true;
                         }
+                        if (changed) refresh_repl_header(&rt, &opts, had_prior);
                         char msg[360];
-                        snprintf(msg, sizeof(msg), "model = %s%s", rt.model_buf,
-                                 restarted ? " (fresh agy session on next turn)" : "");
+                        snprintf(msg, sizeof(msg), "model = %s%s (saved as default)", rt.model_buf,
+                                 restarted ? " · fresh agy session on next turn" : "");
                         ui_info(&rt.ui, msg);
                     }
                 } else {
@@ -2465,16 +2532,18 @@ static int cmd_chat(int argc, char **argv) {
                         bool changed = (strcmp(rt.effort_buf, ne) != 0);
                         if (pick == 0) rt.effort_buf[0] = '\0';
                         else copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf), ne, strlen(ne));
+                        save_runtime_prefs(&rt);
                         bool restarted = false;
                         if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
                             agy_close(&rt.agy);
                             rt.last_stats.total_tokens = 0;
                             restarted = true;
                         }
-                        char msg[160];
-                        snprintf(msg, sizeof(msg), "effort = %s%s",
+                        if (changed) refresh_repl_header(&rt, &opts, had_prior);
+                        char msg[180];
+                        snprintf(msg, sizeof(msg), "effort = %s%s (saved)",
                                  rt.effort_buf[0] ? rt.effort_buf : "default",
-                                 restarted ? " (fresh agy session on next turn)" : "");
+                                 restarted ? " · fresh agy session on next turn" : "");
                         ui_info(&rt.ui, msg);
                     }
                 } else {
@@ -2484,28 +2553,32 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strncmp(line, "/effort ", 8) == 0) {
                 const char *ev = line + 8;
-                if (strcmp(ev, "default") == 0) {
+                if (strcmp(ev, "default") == 0 || strcmp(ev, "auto") == 0) {
                     bool changed = (rt.effort_buf[0] != '\0');
                     rt.effort_buf[0] = '\0';
+                    save_runtime_prefs(&rt);
                     if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
                         agy_close(&rt.agy);
                         rt.last_stats.total_tokens = 0;
                     }
-                    ui_info(&rt.ui, "effort = default");
+                    if (changed) refresh_repl_header(&rt, &opts, had_prior);
+                    ui_info(&rt.ui, "effort = default (saved)");
                 } else if (!valid_effort(ev)) {
                     ui_err(&rt.ui, "usage: /effort <default|none|low|medium|high|xhigh|max>");
                 } else {
                     bool changed = (strcmp(rt.effort_buf, ev) != 0);
                     copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf), ev, strlen(ev));
+                    save_runtime_prefs(&rt);
                     bool restarted = false;
                     if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
                         agy_close(&rt.agy);
                         rt.last_stats.total_tokens = 0;
                         restarted = true;
                     }
-                    char msg[160];
-                    snprintf(msg, sizeof(msg), "effort = %s%s", rt.effort_buf,
-                             restarted ? " (fresh agy session on next turn)" : "");
+                    if (changed) refresh_repl_header(&rt, &opts, had_prior);
+                    char msg[180];
+                    snprintf(msg, sizeof(msg), "effort = %s%s (saved)", rt.effort_buf,
+                             restarted ? " · fresh agy session on next turn" : "");
                     ui_info(&rt.ui, msg);
                 }
                 continue;
@@ -2616,15 +2689,17 @@ static int cmd_chat(int argc, char **argv) {
             if (strncmp(line, "/model ", 7) == 0) {
                 bool changed = (strcmp(rt.model_buf, line + 7) != 0);
                 copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), line + 7, strlen(line + 7));
+                save_runtime_prefs(&rt);
                 bool restarted = false;
                 if (changed && rt.provider == PROVIDER_AGY && agy_is_alive(&rt.agy)) {
                     agy_close(&rt.agy);
                     rt.last_stats.total_tokens = 0;
                     restarted = true;
                 }
+                if (changed) refresh_repl_header(&rt, &opts, had_prior);
                 char msg[360];
-                snprintf(msg, sizeof(msg), "model = %.250s%s", rt.model_buf,
-                         restarted ? " (fresh agy session on next turn)" : "");
+                snprintf(msg, sizeof(msg), "model = %.250s%s (saved as default)", rt.model_buf,
+                         restarted ? " · fresh agy session on next turn" : "");
                 ui_info(&rt.ui, msg);
                 continue;
             }
@@ -2637,11 +2712,26 @@ static int cmd_chat(int argc, char **argv) {
                 agy_close(&rt.agy);
                 rt.last_stats.total_tokens = 0;
                 rt.provider = np;
-                if (np != PROVIDER_AGY) rt.effort_buf[0] = '\0';
-                const char *dm = provider_default_model(np);
-                copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
+                ExtUserPrefs sprefs;
+                (void)ext_prefs_load(rt.ext.home_dir, &sprefs);
+                if (np == PROVIDER_AGY) {
+                    const char *dm = sprefs.agy_model[0] ? sprefs.agy_model : provider_default_model(np);
+                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
+                    if (sprefs.effort[0] && valid_effort(sprefs.effort)) {
+                        copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf),
+                                              sprefs.effort, strlen(sprefs.effort));
+                    } else {
+                        rt.effort_buf[0] = '\0';
+                    }
+                } else {
+                    rt.effort_buf[0] = '\0';
+                    const char *dm = sprefs.openrouter_model[0] ? sprefs.openrouter_model : provider_default_model(np);
+                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
+                }
+                save_runtime_prefs(&rt);
+                refresh_repl_header(&rt, &opts, had_prior);
                 char msg[384];
-                snprintf(msg, sizeof(msg), "provider = %s · model = %s (override with /model <id>)",
+                snprintf(msg, sizeof(msg), "provider = %s · model = %s (saved as default)",
                          provider_name(np), rt.model_buf);
                 ui_info(&rt.ui, msg);
                 continue;

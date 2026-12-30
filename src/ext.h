@@ -92,6 +92,18 @@ const ExtPlugin *ext_find_plugin(const ExtRegistry *reg, const char *name);
 bool ext_plugin_set_enabled(const ExtRegistry *reg, const char *plugin_name, bool enabled,
                             char *err_out, size_t err_cap);
 
+/* Persisted user defaults (last selected provider, per-provider model, effort) in ~/.zaiq/config.json. */
+typedef struct {
+    char provider[32];
+    char agy_model[256];
+    char openrouter_model[256];
+    char effort[16];
+} ExtUserPrefs;
+
+bool ext_prefs_load(const char *home_dir, ExtUserPrefs *out);
+bool ext_prefs_save(const char *home_dir, const ExtUserPrefs *prefs,
+                    char *err_out, size_t err_cap);
+
 /* Clone a plugin git repo into $HOME/.zaiq/plugins/<name> safely (no shell). */
 bool ext_plugin_install_git(const ExtRegistry *reg, const char *git_url,
                             char *installed_name_out, size_t name_cap,
