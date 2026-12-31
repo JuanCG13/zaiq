@@ -4168,23 +4168,34 @@ static void test_odd_and_cron(void) {
     {
         char sym_cfg_h[256], sym_cfg[300], sym_sd[340];
         snprintf(sym_cfg_h, sizeof(sym_cfg_h), "%s/sym_os_home", tmp);
+#ifdef __APPLE__
+        snprintf(sym_cfg, sizeof(sym_cfg), "%s/Library", sym_cfg_h);
+        mkdir_p(sym_cfg);
+        snprintf(sym_sd, sizeof(sym_sd), "%s/LaunchAgents", sym_cfg);
+        CHECK(symlink("/tmp", sym_sd) == 0, "S34-B4: create intermediate symlink Library/LaunchAgents");
+#else
         snprintf(sym_cfg, sizeof(sym_cfg), "%s/.config", sym_cfg_h);
         mkdir_p(sym_cfg);
         snprintf(sym_sd, sizeof(sym_sd), "%s/systemd", sym_cfg);
         CHECK(symlink("/tmp", sym_sd) == 0, "S34-B4: create intermediate symlink .config/systemd");
+#endif
         CHECK(!cron_sync_os_timer(sym_cfg_h, mock_ok, false, false, &srep, err, sizeof(err)),
               "S34-B4: cron_sync_os_timer blocks intermediate directory symlink traversal");
     }
-    /* S34-R1: Existing 0700 ~/.config must NOT be widened to 0755 by cron_sync_os_timer! */
+    /* S34-R1: Existing 0700 ~/.config (Linux) or ~/Library (macOS) must NOT be widened to 0755! */
     {
         char cfg_dir[300];
+#ifdef __APPLE__
+        snprintf(cfg_dir, sizeof(cfg_dir), "%s/Library", home);
+#else
         snprintf(cfg_dir, sizeof(cfg_dir), "%s/.config", home);
-        CHECK(mkdir(cfg_dir, 0700) == 0 && chmod(cfg_dir, 0700) == 0, "S34-R1: create private 0700 .config");
+#endif
+        CHECK(mkdir(cfg_dir, 0700) == 0 && chmod(cfg_dir, 0700) == 0, "S34-R1: create private 0700 os timer parent dir");
         CHECK(cron_sync_os_timer(home, mock_ok, false, false, &srep, err, sizeof(err)) && srep.len > 0,
               "cron_sync_os_timer writes unit files cleanly in isolated home");
         struct stat cfst;
         CHECK(stat(cfg_dir, &cfst) == 0 && (cfst.st_mode & 0777u) == 0700u,
-              "S34-R1: existing 0700 .config permissions preserved (not widened to 0755)");
+              "S34-R1: existing 0700 os timer parent dir permissions preserved (not widened to 0755)");
     }
     CHECK(cron_sync_os_timer(home, mock_ok, true, false, &srep, err, sizeof(err)),
           "cron_sync_os_timer uninstall cleans up unit files");

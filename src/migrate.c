@@ -419,20 +419,20 @@ bool migrate_parse_codex_toml(const char *src, size_t len, Buf *mcp_servers_json
         }
         trim_toml_ws(&ls, &le);
 
-        if (ls < le && *ls == '[' && le[-1] == ']') {
+        if (ls + 1 < le && *ls == '[' && le[-1] == ']') {
             const char *hs = ls + 1;
             const char *he = le - 1;
             trim_toml_ws(&hs, &he);
             sec = SEC_NONE;
             cur = NULL;
-            if ((size_t)(he - hs) > 12u && strncmp(hs, "mcp_servers.", 12u) == 0) {
+            if (he > hs && (size_t)(he - hs) > 12u && strncmp(hs, "mcp_servers.", 12u) == 0) {
                 const char *ns = hs + 12u;
                 char sname[96];
                 sname[0] = '\0';
                 const char *rest = NULL;
                 if (ns < he && (*ns == '"' || *ns == '\'')) {
                     char q = *ns++;
-                    const char *qe = (const char *)memchr(ns, q, (size_t)(he - ns));
+                    const char *qe = (ns < he) ? (const char *)memchr(ns, q, (size_t)(he - ns)) : NULL;
                     if (qe) {
                         size_t sl = (size_t)(qe - ns);
                         if (sl > 0 && sl < sizeof(sname)) { memcpy(sname, ns, sl); sname[sl] = '\0'; }
@@ -440,7 +440,7 @@ bool migrate_parse_codex_toml(const char *src, size_t len, Buf *mcp_servers_json
                         if (rest < he && *rest == '.') rest++;
                         else rest = NULL;
                     }
-                } else {
+                } else if (ns < he) {
                     const char *dot = (const char *)memchr(ns, '.', (size_t)(he - ns));
                     const char *ne = dot ? dot : he;
                     size_t sl = (size_t)(ne - ns);
