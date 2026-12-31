@@ -134,7 +134,19 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"url\":{\"type\":\"string\"},"
         "\"wait_ms\":{\"type\":\"integer\"}"
-        "},\"required\":[\"url\"]}}}"
+        "},\"required\":[\"url\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"odd_state\","
+        "\"description\":\"Inspect or advance the native ODD FSM (IDLE->EXPLORE->SPEC->IMPLEMENT->VERIFY->DONE), classify git diff risk, or update S#/T# in odd/tasks/<slug>.md.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"classify\",\"init\",\"phase\",\"spec\",\"task\",\"done_task\",\"log\"]},"
+        "\"phase\":{\"type\":\"string\",\"enum\":[\"IDLE\",\"EXPLORE\",\"SPEC\",\"IMPLEMENT\",\"VERIFY\",\"DONE\"]},"
+        "\"slug\":{\"type\":\"string\"},"
+        "\"title\":{\"type\":\"string\"},"
+        "\"text\":{\"type\":\"string\"},"
+        "\"task_num\":{\"type\":\"integer\"},"
+        "\"ref\":{\"type\":\"string\"}"
+        "},\"required\":[\"action\"]}}}"
     );
     if (!read_only) {
         buf_append_str(out,

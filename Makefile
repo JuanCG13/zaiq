@@ -19,11 +19,11 @@ PREFIX  ?= $(HOME)/.local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
 
 BUILD   := build
-LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c src/ui.c src/agy.c src/codex.c src/image.c src/subagent.c src/ext.c src/mcp.c src/web.c src/browser.c src/migrate.c
+LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.c src/session.c src/ui.c src/agy.c src/codex.c src/image.c src/subagent.c src/ext.c src/mcp.c src/web.c src/browser.c src/migrate.c src/odd.c src/cron.c
 CLI_SRC := src/main.c
 TST_SRC := tests/test_harn.c
 
-LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h
+LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h src/odd.h src/cron.h
 
 .PHONY: all install uninstall test asan bench clean
 

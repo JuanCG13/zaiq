@@ -9,6 +9,8 @@
 #include "json.h"
 #include "mcp.h"
 #include "migrate.h"
+#include "odd.h"
+#include "cron.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -454,6 +456,7 @@ typedef struct {
     ExtRegistry    ext;
     McpPool        mcp;
     BrowserSession browser;
+    OddEngine      odd;
 } RuntimeState;
 
 typedef struct {
@@ -734,6 +737,8 @@ static void print_usage(void) {
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
         "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
         "  zaiq migrate <all|engram|claude|codex|antigravity|list|rollback> [--dry-run|--apply]\n"
+        "  zaiq odd [status|mode M|init SLUG TITLE|phase P|classify|verify] [--json]\n"
+        "  zaiq cron <add|list|run|pause|resume|logs|rm|sync|tick> [opts]\n"
         "  zaiq mem put --title T --body B [--global] [--project P] [--scope S]\n"
         "  zaiq mem get <id|M#|G#> [--global] [--dir D]   O(1) pread lookup of M#/G#\n"
         "  zaiq mem find <query> [--global] [--project P|--all-projects] [--limit N] [--all]\n"
@@ -819,8 +824,16 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     }
     rt->has_gstore = store_open_global(&rt->gstore, rt->ext.home_dir);
     (void)store_detect_project_id(rt->ui.cwd, rt->project_id, sizeof(rt->project_id));
+    (void)odd_load_in_repo(&rt->odd, opts->dir, rt->ui.cwd);
+    if (opts->odd_path && opts->odd_path[0]) {
+        (void)odd_attach_doc_in_repo(&rt->odd, rt->ui.cwd, opts->odd_path, NULL, 0);
+    } else if (!rt->odd_buf[0] && rt->odd.doc_path[0]) {
+        copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf), rt->odd.doc_path, strlen(rt->odd.doc_path));
+        rt->cfg.odd_path = rt->odd_buf;
+    }
     if (!session_open(&rt->sess, opts->dir)) {
         fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
+        if (rt->has_gstore) { store_close(&rt->gstore); rt->has_gstore = false; }
         store_close(&rt->store);
         mcp_free(&rt->mcp);
         ext_free(&rt->ext);
@@ -2189,6 +2202,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     Buf sys_buf;
     buf_init(&sys_buf);
     buf_append_str(&sys_buf, DEFAULT_SYSTEM);
+    odd_build_prompt_block(&rt->odd, &sys_buf);
     ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
     mcp_append_system_block(&rt->mcp, false, &sys_buf);
     const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
@@ -2825,6 +2839,16 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                                      &step_sig, &sbuf, &g_cancel);
                 }
                 ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "odd_state") == 0) {
+                odd_tool_execute(&rt->odd, rt->ui.cwd, rt->has_gstore ? &rt->gstore : NULL,
+                                 rt->project_id, args, alen, opts->read_only, &g_cancel,
+                                 &tout, &is_err);
+                if (rt->odd.doc_path[0] && strcmp(rt->odd_buf, rt->odd.doc_path) != 0) {
+                    copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf),
+                                          rt->odd.doc_path, strlen(rt->odd.doc_path));
+                    rt->cfg.odd_path = rt->odd_buf;
+                }
+                ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                                  &step_sig, &sbuf, &g_cancel);
@@ -2836,6 +2860,12 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             ui_tool_detail(&rt->ui, tname, tout.data ? tout.data : "", is_err);
             snprintf(last_tool, sizeof(last_tool), "%s%s%s", tname, preview[0] ? " " : "", preview);
             turn_tool_count++;
+            /* S33-B2: Any mutating tool execution invalidates prior ODD verification! */
+            if (!is_err && tools_is_mutating(tname) && rt->odd.verified) {
+                rt->odd.verified = false;
+                rt->odd.updated_ts = now_unix_sec();
+                (void)odd_save(&rt->odd);
+            }
 
             char tsum[200];
             if (bid > 0) {
@@ -2929,6 +2959,65 @@ static bool run_verify_cmd(RuntimeState *rt, const char *cmd, Buf *out, uint64_t
     return !is_err;
 }
 
+static bool run_odd_verifier(RuntimeState *rt, const CliOpts *opts, Buf *report_out) {
+    if (report_out) buf_clear(report_out);
+    (void)odd_classify_git_diff(&rt->odd, rt->ui.cwd, &g_cancel);
+    if (subagent_current_depth() >= SUBAGENT_MAX_DEPTH) {
+        if (report_out) buf_append_str(report_out, "error: max subagent depth reached for ODD verifier");
+        return false;
+    }
+    SubagentSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    snprintf(sp.name, sizeof(sp.name), "odd-verifier");
+    sp.read_only = true;
+    char rbuf[128];
+    odd_risk_format(rt->odd.risk_mask, rbuf, sizeof(rbuf));
+    snprintf(sp.prompt, sizeof(sp.prompt),
+             "Independent READ-ONLY adversarial verifier for ODD feature '%s' (doc: %s, risk: %s). "
+             "Inspect modified files, check every spec S# and edge/security/concurrency risk, "
+             "and end your final line with EXACTLY 'VERDICT: PASS' or 'VERDICT: FAIL: <blockers>'.",
+             rt->odd.slug[0] ? rt->odd.slug : "active",
+             rt->odd.doc_path[0] ? rt->odd.doc_path : "(none)", rbuf);
+
+    SubagentCfg scfg;
+    int sto = opts->timeout_explicit ? (opts->timeout_sec == 0 ? -1 : opts->timeout_sec)
+                                     : SUBAGENT_DEFAULT_TIMEOUT;
+    build_subagent_cfg(rt, opts, sto, &scfg);
+    SubagentResult sres;
+    subagent_results_init(&sres, 1u);
+    SubagentUiState su = { .ui = &rt->ui, .frame = 0u };
+    char berr[256];
+    berr[0] = '\0';
+    bool ran = subagent_run_batch(&scfg, &sp, 1u, &rt->store, &rt->cfg,
+                                  &g_cancel, on_subagent_progress, &su, &sres,
+                                  berr, sizeof(berr));
+    ui_subagent_clear_progress(&rt->ui);
+    if (!ran || !sres.ok) {
+        if (report_out) {
+            buf_append_str(report_out, sres.err[0] ? sres.err : (berr[0] ? berr : "verifier subagent failed"));
+        }
+        subagent_results_free(&sres, 1u);
+        return false;
+    }
+    const char *txt = sres.output.data ? sres.output.data : "";
+    if (report_out) buf_append(report_out, txt, sres.output.len);
+    /* S33-B4: Strict full-line final verdict check (rejects embedded NULs & inline prose spoofing). */
+    bool passed = odd_verdict_is_pass(txt, sres.output.len);
+    rt->odd.verified = passed;
+    rt->odd.phase = passed ? ODD_PHASE_VERIFY : ODD_PHASE_IMPLEMENT;
+    rt->odd.updated_ts = now_unix_sec();
+    (void)odd_save(&rt->odd);
+    if (rt->odd.doc_path[0]) {
+        char logm[320];
+        snprintf(logm, sizeof(logm), "Independent --ro verifier %s (risk=%s, M%llu)",
+                 passed ? "PASS" : "FAIL", rbuf, (unsigned long long)sres.mem_id);
+        (void)odd_append_log(&rt->odd, logm, NULL, 0);
+    }
+    if (rt->has_gstore) (void)odd_mirror_to_vault(&rt->odd, &rt->gstore, rt->project_id);
+    subagent_results_free(&sres, 1u);
+    return passed;
+}
+
 static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *objective) {
     g_cancel = 0;
     if (objective && objective[0]) {
@@ -3020,6 +3109,35 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
                     continue;
                 }
                 buf_free(&vout);
+            }
+            /* Native ODD automatic --ro verifier gate on high-risk diffs or strict mode (S33). */
+            (void)odd_classify_git_diff(&rt->odd, rt->ui.cwd, &g_cancel);
+            if (!opts->read_only && odd_needs_verifier(&rt->odd) && !rt->odd.verified &&
+                subagent_current_depth() < SUBAGENT_MAX_DEPTH) {
+                Buf ov_out;
+                buf_init(&ov_out);
+                fprintf(stderr, "[zaiq goal] ODD gate triggered (%s) — running independent --ro verifier\n",
+                        rt->odd.risk_reason[0] ? rt->odd.risk_reason : odd_mode_to_str(rt->odd.mode));
+                bool ov_pass = run_odd_verifier(rt, opts, &ov_out);
+                if (g_cancel) {
+                    fprintf(stderr, "\n[zaiq goal] cancelled during ODD verifier\n");
+                    buf_free(&ov_out);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    rc = 130;
+                    break;
+                }
+                if (!ov_pass) {
+                    fprintf(stderr, "[zaiq goal] ODD verifier FAILED; continuing loop\n");
+                    buf_append_f(&feedback, "goal_done REJECTED — ODD --ro verifier reported blockers:\n%s",
+                                 ov_out.data ? ov_out.data : "(no details)");
+                    rt_roll(rt, rt->goal_iters, "[ITER] ODD verifier blockers");
+                    buf_free(&ov_out);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    continue;
+                }
+                buf_free(&ov_out);
             }
             const char *sum = sig_text.data && sig_text.data[0] ? sig_text.data : "completed";
             printf("[GOAL DONE] %s\n", sum);
@@ -3155,13 +3273,18 @@ static int cmd_goal(int argc, char **argv) {
     CliOpts opts;
     opts_init(&opts);
     const char *objective = NULL;
+    bool end_opts = false;
     for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
             print_usage();
             return 0;
         }
-        if (parse_common_opt(argc, argv, &i, &opts)) continue;
-        if (!objective && argv[i][0] != '-') objective = argv[i];
+        if (!end_opts && parse_common_opt(argc, argv, &i, &opts)) continue;
+        if (!objective && (end_opts || argv[i][0] != '-')) objective = argv[i];
         else {
             fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
             return 2;
@@ -4185,14 +4308,155 @@ static int cmd_chat(int argc, char **argv) {
                 else if (po == PROMPT_BUDGET) ui_warn(&rt.ui, "token budget reached");
                 continue;
             }
-            if (strncmp(line, "/odd ", 5) == 0) {
-                copy_single_line_utf8(rt.odd_buf, sizeof(rt.odd_buf), line + 5, strlen(line + 5));
-                rt.cfg.odd_path = rt.odd_buf[0] ? rt.odd_buf : NULL;
-                session_append_meta(&rt.sess, rt.objective, rt.odd_buf, rt.calib.bytes_per_tok,
-                                    rt.total_in_tok, rt.total_out_tok, rt.goal_iters);
-                char msg[256];
-                snprintf(msg, sizeof(msg), "odd = %.200s", rt.odd_buf[0] ? rt.odd_buf : "-");
-                ui_info(&rt.ui, msg);
+            if (strcmp(line, "/odd") == 0 || strncmp(line, "/odd ", 5) == 0) {
+                const char *arg = (line[4] == ' ') ? (line + 5) : "status";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "status") == 0) {
+                    Buf ob; buf_init(&ob);
+                    odd_format_status(&rt.odd, false, &ob);
+                    ui_info(&rt.ui, ob.data ? ob.data : "ODD idle");
+                    buf_free(&ob);
+                } else if (strcmp(arg, "classify") == 0) {
+                    (void)odd_classify_git_diff(&rt.odd, rt.ui.cwd, &g_cancel);
+                    Buf ob; buf_init(&ob);
+                    odd_format_status(&rt.odd, false, &ob);
+                    ui_info(&rt.ui, ob.data ? ob.data : "");
+                    buf_free(&ob);
+                } else if (strncmp(arg, "init ", 5) == 0) {
+                    const char *sp = arg + 5;
+                    while (*sp == ' ' || *sp == '\t') sp++;
+                    char slug[64];
+                    size_t sl = 0;
+                    while (sp[sl] && sp[sl] != ' ' && sp[sl] != '\t' && sl + 1u < sizeof(slug)) {
+                        slug[sl] = sp[sl]; sl++;
+                    }
+                    slug[sl] = '\0';
+                    const char *tit = sp + sl;
+                    while (*tit == ' ' || *tit == '\t') tit++;
+                    char oerr[256];
+                    if (odd_feature_init(&rt.odd, rt.ui.cwd, slug, tit[0] ? tit : slug, tit, oerr, sizeof(oerr))) {
+                        copy_single_line_utf8(rt.odd_buf, sizeof(rt.odd_buf), rt.odd.doc_path, strlen(rt.odd.doc_path));
+                        rt.cfg.odd_path = rt.odd_buf;
+                        if (rt.has_gstore) (void)odd_mirror_to_vault(&rt.odd, &rt.gstore, rt.project_id);
+                        Buf ob; buf_init(&ob);
+                        odd_format_status(&rt.odd, false, &ob);
+                        ui_info(&rt.ui, ob.data ? ob.data : "ODD initialized");
+                        buf_free(&ob);
+                    } else {
+                        ui_err(&rt.ui, oerr[0] ? oerr : "failed initializing ODD feature");
+                    }
+                } else {
+                    OddMode nm;
+                    if (odd_mode_from_str(arg, &nm)) {
+                        (void)odd_set_mode(&rt.odd, nm);
+                        Buf ob; buf_init(&ob);
+                        odd_format_status(&rt.odd, false, &ob);
+                        ui_info(&rt.ui, ob.data ? ob.data : "");
+                        buf_free(&ob);
+                    } else {
+                        char oerr[256];
+                        if (odd_attach_doc_in_repo(&rt.odd, rt.ui.cwd, arg, oerr, sizeof(oerr))) {
+                            copy_single_line_utf8(rt.odd_buf, sizeof(rt.odd_buf), rt.odd.doc_path, strlen(rt.odd.doc_path));
+                            rt.cfg.odd_path = rt.odd_buf;
+                            session_append_meta(&rt.sess, rt.objective, rt.odd_buf, rt.calib.bytes_per_tok,
+                                                rt.total_in_tok, rt.total_out_tok, rt.goal_iters);
+                            Buf ob; buf_init(&ob);
+                            odd_format_status(&rt.odd, false, &ob);
+                            ui_info(&rt.ui, ob.data ? ob.data : "");
+                            buf_free(&ob);
+                        } else {
+                            ui_err(&rt.ui, oerr[0] ? oerr : "usage: /odd [fast|auto|strict|status|classify|init <slug> <title>|<path>]");
+                        }
+                    }
+                }
+                continue;
+            }
+            if (strcmp(line, "/plan") == 0) {
+                ui_info(&rt.ui, "usage: /plan <feature request>");
+                continue;
+            }
+            if (strncmp(line, "/plan ", 6) == 0) {
+                const char *req = line + 6;
+                while (*req == ' ' || *req == '\t') req++;
+                (void)odd_transition(&rt.odd, ODD_PHASE_EXPLORE, NULL, 0);
+                Buf pp; buf_init(&pp);
+                buf_append_f(&pp,
+                             "[ODD PLAN — READ-ONLY EXPLORE & SPEC]\n"
+                             "Explore the relevant code first, then propose concise verbatim specs (S#) and ordered tasks (T#) "
+                             "without editing implementation code.\nRequest: %s", req);
+                CliOpts plan_opts = opts;
+                plan_opts.read_only = true; /* Mechanically enforce read-only during /plan! */
+                PromptOutcome po = run_agent_prompt(&rt, &plan_opts, pp.data, false, NULL, NULL);
+                buf_free(&pp);
+                if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
+                continue;
+            }
+            if (strcmp(line, "/verify") == 0) {
+                Buf vrep; buf_init(&vrep);
+                bool vp = run_odd_verifier(&rt, &opts, &vrep);
+                if (vrep.len > 0) ui_print_assistant(&rt.ui, vrep.data);
+                if (vp) ui_info(&rt.ui, "ODD independent --ro verification PASSED");
+                else ui_warn(&rt.ui, "ODD independent --ro verification did NOT pass");
+                buf_free(&vrep);
+                continue;
+            }
+            if (strcmp(line, "/cron") == 0 || strncmp(line, "/cron ", 6) == 0) {
+                const char *arg = (line[5] == ' ') ? (line + 6) : "list";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "list") == 0) {
+                    CronList cl; char cerr[256];
+                    if (!cron_load_all(rt.ext.home_dir, &cl, cerr, sizeof(cerr))) {
+                        ui_err(&rt.ui, cerr[0] ? cerr : "failed loading crons.json");
+                    } else {
+                        Buf cb; buf_init(&cb);
+                        cron_format_list(&cl, false, &cb);
+                        if (cb.data) fputs(cb.data, stdout);
+                        buf_free(&cb);
+                    }
+                } else if (strcmp(arg, "sync") == 0) {
+                    Buf rb; buf_init(&rb); char cerr[256];
+                    if (cron_sync_os_timer(NULL, NULL, false, false, &rb, cerr, sizeof(cerr))) {
+                        ui_info(&rt.ui, rb.data ? rb.data : "cron timer synced");
+                    } else {
+                        ui_err(&rt.ui, cerr[0] ? cerr : "cron sync failed");
+                    }
+                    buf_free(&rb);
+                } else if (strncmp(arg, "run ", 4) == 0) {
+                    const char *cid = arg + 4; while (*cid == ' ') cid++;
+                    Buf co; buf_init(&co); char cerr[256];
+                    if (cron_run_job(rt.ext.home_dir, cid, NULL, &g_cancel, &co, cerr, sizeof(cerr))) {
+                        if (co.len > 0) puts(co.data);
+                        ui_info(&rt.ui, "cron job finished OK");
+                    } else {
+                        ui_err(&rt.ui, cerr[0] ? cerr : "cron run failed");
+                    }
+                    buf_free(&co);
+                } else if (strncmp(arg, "pause ", 6) == 0 || strncmp(arg, "resume ", 7) == 0) {
+                    bool en = (arg[0] == 'r');
+                    const char *cid = en ? (arg + 7) : (arg + 6); while (*cid == ' ') cid++;
+                    char cerr[256];
+                    if (cron_set_enabled(rt.ext.home_dir, cid, en, cerr, sizeof(cerr))) {
+                        ui_info(&rt.ui, en ? "cron job resumed" : "cron job paused");
+                    } else {
+                        ui_err(&rt.ui, cerr[0] ? cerr : "failed updating cron job");
+                    }
+                } else if (strncmp(arg, "rm ", 3) == 0) {
+                    const char *cid = arg + 3; while (*cid == ' ') cid++;
+                    char cerr[256];
+                    if (cron_remove(rt.ext.home_dir, cid, cerr, sizeof(cerr))) ui_info(&rt.ui, "cron job removed");
+                    else ui_err(&rt.ui, cerr[0] ? cerr : "failed removing cron job");
+                } else if (strncmp(arg, "logs ", 5) == 0) {
+                    const char *cid = arg + 5; while (*cid == ' ') cid++;
+                    Buf lb; buf_init(&lb); char cerr[256];
+                    if (cron_read_logs(rt.ext.home_dir, cid, 10u, false, &lb, cerr, sizeof(cerr))) {
+                        if (lb.data) fputs(lb.data, stdout);
+                    } else {
+                        ui_err(&rt.ui, cerr[0] ? cerr : "failed reading cron logs");
+                    }
+                    buf_free(&lb);
+                } else {
+                    ui_info(&rt.ui, "usage: /cron [list | run <id> | pause <id> | resume <id> | logs <id> | rm <id> | sync] (use 'zaiq cron add' to create)");
+                }
                 continue;
             }
             if (strcmp(line, "/agents") == 0 || strcmp(line, "/sub") == 0 || strcmp(line, "/swarm") == 0) {
@@ -5946,6 +6210,303 @@ static int cmd_migrate(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_odd(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *sub = (argc > 0 && argv[0][0] != '-') ? argv[0] : "status";
+    bool as_json = false;
+    int start_i = (argc > 0 && argv[0][0] != '-') ? 1 : 0;
+    if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 ||
+        (argc > 0 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0))) {
+        puts("usage:\n"
+             "  zaiq odd [status] [--dir D] [--json]\n"
+             "  zaiq odd mode <fast|auto|strict> [--dir D]\n"
+             "  zaiq odd init <slug> <title> [--dir D]\n"
+             "  zaiq odd phase <IDLE|EXPLORE|SPEC|IMPLEMENT|VERIFY|DONE> [--dir D]\n"
+             "  zaiq odd spec <text> | task <text> | done <T#> [commit] | classify [--dir D] [--json]\n"
+             "  zaiq odd verify [--dir D]");
+        return 0;
+    }
+
+    const char *pos[4] = { NULL, NULL, NULL, NULL };
+    int np = 0;
+    for (int i = start_i; i < argc; i++) {
+        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--json") == 0) as_json = true;
+        else if (np < 4) pos[np++] = argv[i];
+    }
+
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), ".");
+
+    OddEngine odd;
+    (void)odd_load_in_repo(&odd, dir, cwd);
+    char err[256];
+    err[0] = '\0';
+    int rc = 0;
+
+    if (strcmp(sub, "status") == 0) {
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "mode") == 0) {
+        OddMode nm;
+        if (np < 1 || !odd_mode_from_str(pos[0], &nm)) {
+            fprintf(stderr, "error: usage: zaiq odd mode <fast|auto|strict>\n");
+            return 2;
+        }
+        (void)odd_set_mode(&odd, nm);
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "init") == 0) {
+        if (np < 1) { fprintf(stderr, "error: usage: zaiq odd init <slug> [title]\n"); return 2; }
+        if (!odd_feature_init(&odd, cwd, pos[0], np >= 2 ? pos[1] : pos[0], np >= 2 ? pos[1] : "", err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "odd init failed");
+            return 1;
+        }
+        Store gs;
+        if (store_open_global(&gs, NULL)) {
+            char pid_s[48];
+            (void)store_detect_project_id(cwd, pid_s, sizeof(pid_s));
+            (void)odd_mirror_to_vault(&odd, &gs, pid_s);
+            store_close(&gs);
+        }
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "phase") == 0) {
+        OddPhase ph;
+        if (np < 1 || !odd_phase_from_str(pos[0], &ph)) {
+            fprintf(stderr, "error: invalid phase (IDLE|EXPLORE|SPEC|IMPLEMENT|VERIFY|DONE)\n");
+            return 2;
+        }
+        if (!odd_transition(&odd, ph, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "transition blocked");
+            return 1;
+        }
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "spec") == 0 || strcmp(sub, "task") == 0) {
+        if (np < 1) { fprintf(stderr, "error: missing text\n"); return 2; }
+        bool ok = (sub[0] == 's') ? odd_add_spec(&odd, pos[0], err, sizeof(err))
+                                  : odd_add_task(&odd, pos[0], err, sizeof(err));
+        if (!ok) { fprintf(stderr, "error: %s\n", err[0] ? err : "update failed"); return 1; }
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "done") == 0) {
+        if (np < 1) { fprintf(stderr, "error: usage: zaiq odd done <T#> [commit]\n"); return 2; }
+        uint64_t tn = parse_prefixed_id(pos[0], 'T');
+        if (tn == 0 || tn > UINT32_MAX ||
+            !odd_mark_task_done(&odd, (uint32_t)tn, np >= 2 ? pos[1] : NULL, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed marking task done");
+            return 1;
+        }
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "classify") == 0) {
+        (void)odd_classify_git_diff(&odd, cwd, &g_cancel);
+        Buf out; buf_init(&out);
+        odd_format_status(&odd, as_json, &out);
+        puts(out.data ? out.data : "");
+        buf_free(&out);
+    } else if (strcmp(sub, "verify") == 0) {
+        CliOpts copts;
+        opts_init(&copts);
+        copts.dir = dir;
+        opts_finalize(&copts);
+        RuntimeState rt;
+        if (!rt_open(&rt, &copts)) return 1;
+        Buf vrep; buf_init(&vrep);
+        bool vp = run_odd_verifier(&rt, &copts, &vrep);
+        if (vrep.data && vrep.len > 0) puts(vrep.data);
+        buf_free(&vrep);
+        rt_close(&rt);
+        rc = vp ? 0 : 1;
+    } else {
+        fprintf(stderr, "error: unknown odd subcommand '%s' (try zaiq odd --help)\n", sub);
+        rc = 2;
+    }
+    return rc;
+}
+
+static int cmd_cron(int argc, char **argv) {
+    if (argc < 1 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
+        puts("usage:\n"
+             "  zaiq cron list [--json]\n"
+             "  zaiq cron add <id> <expr> <prompt> [--name N] [--cwd DIR] [--mode chat|goal] [--ro|--rw] [--timeout SEC] [--max-tokens N] [--provider P] [--model M]\n"
+             "  zaiq cron run <id>\n"
+             "  zaiq cron pause <id> | resume <id> | rm <id>\n"
+             "  zaiq cron logs <id> [--limit N] [--json]\n"
+             "  zaiq cron sync [--uninstall] [--dry-run]\n"
+             "  zaiq cron tick [--wait]");
+        return (argc >= 1) ? 0 : 2;
+    }
+    const char *sub = argv[0];
+    char err[256];
+    err[0] = '\0';
+
+    if (strcmp(sub, "list") == 0) {
+        bool as_json = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) as_json = true;
+        }
+        CronList cl;
+        if (!cron_load_all(NULL, &cl, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed reading crons.json");
+            return 1;
+        }
+        Buf out; buf_init(&out);
+        cron_format_list(&cl, as_json, &out);
+        if (out.data) fputs(out.data, stdout);
+        if (as_json) putchar('\n');
+        buf_free(&out);
+        return 0;
+    }
+    if (strcmp(sub, "add") == 0) {
+        CronJob j;
+        memset(&j, 0, sizeof(j));
+        snprintf(j.mode, sizeof(j.mode), "chat");
+        j.read_only = true;
+        j.enabled = true;
+        j.catch_up = false;
+        j.max_tokens = CRON_DEFAULT_TOK;
+        j.timeout_sec = CRON_DEFAULT_TO;
+        if (!getcwd(j.cwd, sizeof(j.cwd))) snprintf(j.cwd, sizeof(j.cwd), ".");
+        int pos = 0;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                copy_single_line_utf8(j.name, sizeof(j.name), v, strlen(v));
+            } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                copy_single_line_utf8(j.cwd, sizeof(j.cwd), v, strlen(v));
+            } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                copy_single_line_utf8(j.mode, sizeof(j.mode), v, strlen(v));
+            } else if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                copy_single_line_utf8(j.provider, sizeof(j.provider), v, strlen(v));
+            } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                copy_single_line_utf8(j.model, sizeof(j.model), v, strlen(v));
+            } else if (strcmp(argv[i], "--ro") == 0) {
+                j.read_only = true;
+            } else if (strcmp(argv[i], "--rw") == 0) {
+                j.read_only = false;
+            } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+                j.timeout_sec = atoi(argv[++i]);
+            } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
+                j.max_tokens = strtoull(argv[++i], NULL, 10);
+            } else if (pos == 0) {
+                copy_single_line_utf8(j.id, sizeof(j.id), argv[i], strlen(argv[i])); pos++;
+            } else if (pos == 1) {
+                copy_single_line_utf8(j.expr, sizeof(j.expr), argv[i], strlen(argv[i])); pos++;
+            } else if (pos == 2) {
+                copy_single_line_utf8(j.prompt, sizeof(j.prompt), argv[i], strlen(argv[i])); pos++;
+            } else {
+                fprintf(stderr, "error: unexpected arg '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        if (pos < 3) {
+            fprintf(stderr, "usage: zaiq cron add <id> <expr> <prompt> [options]\n");
+            return 2;
+        }
+        if (j.timeout_sec < CRON_MIN_TO) j.timeout_sec = CRON_DEFAULT_TO;
+        if (j.timeout_sec > CRON_MAX_TO) j.timeout_sec = CRON_MAX_TO;
+        if (!cron_add(NULL, &j, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed adding cron job");
+            return 1;
+        }
+        printf("saved cron job '%s' (%s, %s, timeout=%ds, max_tokens=%llu)\n",
+               j.id, j.expr, j.read_only ? "ro" : "rw", j.timeout_sec, (unsigned long long)j.max_tokens);
+        return 0;
+    }
+    if (strcmp(sub, "run") == 0) {
+        if (argc < 2) { fprintf(stderr, "usage: zaiq cron run <id>\n"); return 2; }
+        Buf out; buf_init(&out);
+        bool ok = cron_run_job(NULL, argv[1], NULL, &g_cancel, &out, err, sizeof(err));
+        if (out.data && out.len > 0) fputs(out.data, stdout);
+        if (!ok) fprintf(stderr, "error: %s\n", err[0] ? err : "cron run failed");
+        buf_free(&out);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "pause") == 0 || strcmp(sub, "resume") == 0) {
+        if (argc < 2) { fprintf(stderr, "usage: zaiq cron %s <id>\n", sub); return 2; }
+        bool en = (sub[0] == 'r');
+        if (!cron_set_enabled(NULL, argv[1], en, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "update failed");
+            return 1;
+        }
+        printf("cron job '%s' %s\n", argv[1], en ? "resumed" : "paused");
+        return 0;
+    }
+    if (strcmp(sub, "rm") == 0) {
+        if (argc < 2) { fprintf(stderr, "usage: zaiq cron rm <id>\n"); return 2; }
+        if (!cron_remove(NULL, argv[1], err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "remove failed");
+            return 1;
+        }
+        printf("removed cron job '%s'\n", argv[1]);
+        return 0;
+    }
+    if (strcmp(sub, "logs") == 0) {
+        if (argc < 2) { fprintf(stderr, "usage: zaiq cron logs <id> [--limit N] [--json]\n"); return 2; }
+        size_t lim = 10u;
+        bool as_json = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) lim = (size_t)strtoull(argv[++i], NULL, 10);
+            else if (strcmp(argv[i], "--json") == 0) as_json = true;
+        }
+        Buf out; buf_init(&out);
+        bool ok = cron_read_logs(NULL, argv[1], lim, as_json, &out, err, sizeof(err));
+        if (ok && out.data) { fputs(out.data, stdout); if (as_json) putchar('\n'); }
+        if (!ok) fprintf(stderr, "error: %s\n", err[0] ? err : "failed reading logs");
+        buf_free(&out);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "sync") == 0) {
+        bool uninst = false, dry = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--uninstall") == 0) uninst = true;
+            else if (strcmp(argv[i], "--dry-run") == 0) dry = true;
+        }
+        Buf rep; buf_init(&rep);
+        bool ok = cron_sync_os_timer(NULL, NULL, uninst, dry, &rep, err, sizeof(err));
+        if (ok && rep.data) fputs(rep.data, stdout);
+        if (!ok) fprintf(stderr, "error: %s\n", err[0] ? err : "cron sync failed");
+        buf_free(&rep);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "tick") == 0) {
+        bool wait_all = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--wait") == 0) wait_all = true;
+        }
+        size_t started = 0, busy = 0;
+        bool ok = cron_tick(NULL, 0, wait_all, NULL, &g_cancel, &started, &busy, err, sizeof(err));
+        if (!ok) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "cron tick failed");
+            return 1;
+        }
+        if (started > 0 || busy > 0) {
+            printf("tick: started=%zu skipped_busy=%zu\n", started, busy);
+        }
+        return 0;
+    }
+    fprintf(stderr, "error: unknown cron subcommand '%s' (try zaiq cron --help)\n", sub);
+    return 2;
+}
+
 static int cmd_sources(int argc, char **argv) {
     const char *dir = ".zaiq";
     const char *sub = "list";
@@ -6002,6 +6563,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "research") == 0) return cmd_research(argc - 2, argv + 2);
     if (strcmp(cmd, "browser") == 0)  return cmd_browser(argc - 2, argv + 2);
     if (strcmp(cmd, "migrate") == 0)  return cmd_migrate(argc - 2, argv + 2);
+    if (strcmp(cmd, "odd") == 0)      return cmd_odd(argc - 2, argv + 2);
+    if (strcmp(cmd, "cron") == 0)     return cmd_cron(argc - 2, argv + 2);
     if (strcmp(cmd, "sources") == 0)  return cmd_sources(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);

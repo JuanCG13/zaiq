@@ -1,7 +1,7 @@
 #ifndef HARN_CORE_H
 #define HARN_CORE_H
 
-#define ZAIQ_VERSION "1.6.0"
+#define ZAIQ_VERSION "1.7.0"
 
 #include <stdbool.h>
 #include <stddef.h>
