@@ -6005,6 +6005,392 @@ static void test_s42_trigram_index(void) {
     g_pass++;
 }
 
+static void test_s43_mem_trigram_index(void) {
+    char tmp[] = "/tmp/zaiq_s43_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp s43");
+    char home[200], pdir[200];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    snprintf(pdir, sizeof(pdir), "%s/proj_store", tmp);
+    mkdir_p(home);
+    mkdir_p(pdir);
+
+    /* 1. Seed global vault with >= 300 entries across projects, scopes, kinds, pinned, stale, needs_review, UTF-8 */
+    Store gs;
+    CHECK(store_open_global(&gs, home), "S43: open global vault");
+    for (int i = 0; i < 300; i++) {
+        char proj[48], key[56], title[96];
+        snprintf(proj, sizeof(proj), "org/%s-%02d",
+                 (i % 3 == 0) ? "alpha-core" : ((i % 3 == 1) ? "beta-edge" : "gamma-ml"),
+                 i % 6);
+        if (i % 10 == 0) {
+            /* Evolving superseded topic key */
+            snprintf(key, sizeof(key), "arch/evolving-key");
+        } else if (i == 42) {
+            snprintf(key, sizeof(key), "arch/quantum-v2");
+        } else if (i == 77) {
+            snprintf(key, sizeof(key), "perf/hyperring-lock");
+        } else {
+            snprintf(key, sizeof(key), "item/rec-%04d", i);
+        }
+        if (i == 42) {
+            snprintf(title, sizeof(title), "Quantum rollback guard for v2 shard-migration");
+        } else if (i == 77) {
+            snprintf(title, sizeof(title), "HyperRing zero-copy queue & rollback strategy");
+        } else if (i == 120) {
+            snprintf(title, sizeof(title), "Arquitectura distribuida en espanol: caché v2");
+        } else {
+            snprintf(title, sizeof(title), "Record #%04d %s pipeline checkpoint",
+                     i, (i % 5 == 0) ? "shard-migration" : "telemetry-sync");
+        }
+        uint8_t kind = (uint8_t)((i % 6) + 1);
+        uint8_t scope = (i % 7 == 0) ? MEM_SCOPE_PERSONAL : MEM_SCOPE_PROJECT;
+        uint32_t fl = ((i % 17 == 0) ? MEM_FLAG_PINNED : 0u) |
+                      ((i % 23 == 0) ? MEM_FLAG_NEEDS_REVIEW : 0u);
+        CHECK(store_mem_put_ex(&gs, kind, key, title, "body payload", "ref.c",
+                               proj, scope, fl, 1767225600ULL + (uint64_t)i) > 0,
+              "S43: seed global entry");
+    }
+
+    /* Trigger mem.tri build via store_mem_tri_ensure -> verify 0600 mode & populated postings */
+    CHECK(store_mem_tri_ensure(&gs) && gs.tri_map != NULL &&
+          gs.tri_indexed_count == 300u && gs.tri_post_count > 0,
+          "S43: mem.tri built and attached for 300 global entries");
+    struct stat tst;
+    CHECK(lstat(gs.mem_tri_path, &tst) == 0 && S_ISREG(tst.st_mode) && (tst.st_mode & 0777) == 0600,
+          "S43: global mem.tri created with 0600 permissions");
+
+    /* Append 25 hot-delta entries AFTER mem.tri build (must be searched seamlessly without rebuilding yet!) */
+    for (int i = 0; i < 25; i++) {
+        char key[56], title[96];
+        snprintf(key, sizeof(key), "hot/delta-%02d", i);
+        snprintf(title, sizeof(title), "Hot delta %s item %d",
+                 (i == 12) ? "post_tri_hot_delta_needle quantum" : "fresh-entry", i);
+        CHECK(store_mem_put_ex(&gs, MEM_KIND_DECISION, key, title, "hot body", "hot.c",
+                               "org/alpha-core-00", MEM_SCOPE_PROJECT,
+                               (i == 12) ? MEM_FLAG_PINNED : 0u,
+                               1767226000ULL + (uint64_t)i) > 0,
+              "S43: append hot-delta entry");
+    }
+    CHECK(gs.tri_indexed_count == 300u && store_mem_count(&gs) == 325u,
+          "S43: mem.tri remains frozen at 300 while 25 hot-delta entries stay live");
+
+    /* 2. 100% bit-for-bit parity vs forced linear scan across 16 diverse queries (store_mem_find_ex & store_mem_find) */
+    Store lin;
+    CHECK(store_open_global_ro(&lin, home), "S43: open RO clone for parity baseline");
+    CHECK(lin.tri_map != NULL && lin.tri_indexed_count == 300u,
+          "S43: store_open_global_ro attaches existing mem.tri read-only");
+    /* Force linear scan on `lin` by marking tri_corrupt_seen (never mutates disk because read_only=true) */
+    lin.tri_corrupt_seen = true;
+
+    static const struct {
+        const char *q;
+        const char *proj;
+        int         scope;
+        bool        stale;
+    } PQS[] = {
+        { "HyperRing",                   NULL,                 -1,                false },
+        { "quantum rollback",            NULL,                 -1,                false },
+        { "quantum zzz_absent_term",     NULL,                 -1,                false },
+        { "arch/quantum-v2",             NULL,                 -1,                false },
+        { "shard-migration",             "org/alpha-core-00",  -1,                false },
+        { "",                            "org/alpha-core-00",  -1,                false },
+        { "v2",                          "org/alpha-core-00",  -1,                false },
+        { "bugfix",                      "org/alpha-core-00",  -1,                false },
+        { "v2",                          NULL,                 -1,                false },
+        { "spec",                        NULL,                 -1,                false },
+        { "post_tri_hot_delta_needle",   NULL,                 -1,                false },
+        { "arch/evolving-key",           NULL,                 -1,                true  },
+        { "arch/evolving-key",           NULL,                 -1,                false },
+        { "pipeline",                    NULL,                 MEM_SCOPE_PERSONAL,false },
+        { "totally_nonexistent_tri_xyz", NULL,                 -1,                false },
+        { "arquitectura",                NULL,                 -1,                false },
+        { "",                            NULL,                 -1,                false }
+    };
+    bool ex_parity_ok = true;
+    for (size_t q = 0; q < sizeof(PQS) / sizeof(PQS[0]); q++) {
+        uint64_t ids_t[64], ids_l[64];
+        size_t nt = store_mem_find_ex(&gs, PQS[q].q, PQS[q].proj, PQS[q].scope, PQS[q].stale, ids_t, 32u);
+        size_t nl = store_mem_find_ex(&lin, PQS[q].q, PQS[q].proj, PQS[q].scope, PQS[q].stale, ids_l, 32u);
+        if (nt != nl || (nt > 0 && memcmp(ids_t, ids_l, nt * sizeof(uint64_t)) != 0)) {
+            fprintf(stderr, "S43 find_ex parity mismatch q[%zu]='%s' proj='%s': nt=%zu nl=%zu\n",
+                    q, PQS[q].q, PQS[q].proj ? PQS[q].proj : "(null)", nt, nl);
+            ex_parity_ok = false;
+        }
+    }
+    CHECK(ex_parity_ok, "S43: 100% bit-for-bit parity in store_mem_find_ex across 17 queries incl. hot delta");
+
+    static const char *const SIMPLE_QS[] = {
+        "HyperRing", "shard-migration", "post_tri_hot_delta_needle",
+        "arch/evolving-key", "v2", "bugfix", "totally_absent_xyz", ""
+    };
+    bool simple_parity_ok = true;
+    for (size_t q = 0; q < sizeof(SIMPLE_QS) / sizeof(SIMPLE_QS[0]); q++) {
+        for (int st_f = 0; st_f <= 1; st_f++) {
+            uint64_t ids_t[32], ids_l[32];
+            size_t nt = store_mem_find(&gs, SIMPLE_QS[q], st_f != 0, ids_t, 16u);
+            size_t nl = store_mem_find(&lin, SIMPLE_QS[q], st_f != 0, ids_l, 16u);
+            if (nt != nl || (nt > 0 && memcmp(ids_t, ids_l, nt * sizeof(uint64_t)) != 0)) {
+                fprintf(stderr, "S43 find parity mismatch q='%s' stale=%d: nt=%zu nl=%zu\n",
+                        SIMPLE_QS[q], st_f, nt, nl);
+                simple_parity_ok = false;
+            }
+        }
+    }
+    CHECK(simple_parity_ok, "S43: 100% bit-for-bit parity in const store_mem_find across 16 cases");
+
+    /* Confirm expected hit on hot-delta needle AND exact-key quantum-v2 */
+    {
+        uint64_t ids[8];
+        CHECK(store_mem_find_ex(&gs, "post_tri_hot_delta_needle", NULL, -1, false, ids, 8u) == 1u &&
+              ids[0] == 313u, "S43: hot-delta needle found via hybrid scan");
+        CHECK(store_mem_find_ex(&gs, "arch/quantum-v2", NULL, -1, false, ids, 8u) >= 1u &&
+              ids[0] == 43u, "S43: exact-key top rank preserved via trigram index");
+        CHECK(store_mem_find_ex(&gs, "totally_nonexistent_tri_xyz", NULL, -1, false, ids, 8u) == 0u,
+              "S43: absent trigram miss returns 0");
+    }
+
+    /* 3. Verify --ro zero-write invariant on a project store WITHOUT mem.tri */
+    {
+        Store ps;
+        CHECK(store_open(&ps, pdir), "S43: open project store");
+        for (int i = 0; i < 280; i++) {
+            char k[32], t[64];
+            snprintf(k, sizeof(k), "p/%03d", i);
+            snprintf(t, sizeof(t), "Project note %03d %s", i, (i == 99) ? "unique_proj_needle" : "normal");
+            CHECK(store_mem_put(&ps, MEM_KIND_NOTE, k, t, "b", "r", false) > 0, "S43: put project mem");
+        }
+        char ptri[260];
+        snprintf(ptri, sizeof(ptri), "%s/mem.tri", pdir);
+        store_close(&ps);
+        CHECK(access(ptri, F_OK) != 0, "S43: mem_put never eagerly writes mem.tri");
+
+        Store pro;
+        CHECK(store_open_ro(&pro, pdir), "S43: open project store --ro");
+        uint64_t ids[8];
+        CHECK(store_mem_find_ex(&pro, "unique_proj_needle", NULL, -1, false, ids, 8u) == 1u &&
+              ids[0] == 100u && access(ptri, F_OK) != 0,
+              "S43: --ro store_mem_find_ex works with zero disk writes when mem.tri absent");
+        store_close(&pro);
+
+        /* Now RW store creates project mem.tri respecting process umask (S43-B3: must match mem.idx under umask 0077) */
+        mode_t prev_um = umask(0077);
+        CHECK(store_open(&ps, pdir), "S43: reopen project store RW under umask 0077");
+        CHECK(store_mem_find_ex(&ps, "unique_proj_needle", NULL, -1, false, ids, 8u) == 1u &&
+              ps.tri_map != NULL && lstat(ptri, &tst) == 0 && (tst.st_mode & 0777) == 0600,
+              "S43-B3: project mem.tri respects umask 0077 (0600, never widened to 0644)");
+        umask(prev_um);
+
+        /* Also test project_filter="" (empty-project entries) and >47-char exact key match (A6) */
+        const char *long_key = "arch/very-long-exact-key-exceeding-forty-seven-chars";
+        uint64_t lkid = store_mem_put(&ps, MEM_KIND_DECISION, long_key, "Long key parity test", "body", "r", false);
+        CHECK(lkid > 0 && store_mem_find_ex(&ps, long_key, "", -1, false, ids, 8u) >= 1u && ids[0] == lkid,
+              "S43 A6: >47-char exact key + project_filter=\"\" matches top rank with mem.tri");
+        store_close(&ps);
+    }
+
+    /* 4. Corrupt / malicious mem.tri fail-closed tests (c1)-(c9) */
+    char tpath[4096];
+    snprintf(tpath, sizeof(tpath), "%s", gs.mem_tri_path);
+    store_close(&lin);
+    store_close(&gs);
+
+    Buf orig_tri; buf_init(&orig_tri);
+    CHECK(read_file_all(tpath, &orig_tri, 8u * 1024u * 1024u, NULL) &&
+          orig_tri.len > sizeof(MemTriHeader) + (size_t)(MEM_TRI_BUCKETS + 1u) * sizeof(uint32_t),
+          "S43: read valid mem.tri image");
+    uint8_t *bad = (uint8_t *)malloc(orig_tri.len);
+    CHECK(bad != NULL, "S43: alloc bad mem.tri copy");
+    const size_t dir_off = sizeof(MemTriHeader);
+    const size_t post_off = sizeof(MemTriHeader) + (size_t)(MEM_TRI_BUCKETS + 1u) * sizeof(uint32_t);
+
+    /* Helper lambda-style macro: write corrupt mem.tri, open RO, verify rejected/fallback returns exact result! */
+#define CHECK_CORRUPT_MEM_TRI(label_msg, expect_unmapped_on_open) do { \
+        Store ro_c; \
+        CHECK(store_open_global_ro(&ro_c, home), "S43 corrupt: open global RO"); \
+        if (expect_unmapped_on_open) { \
+            CHECK(ro_c.tri_map == NULL, label_msg " (rejected on open)"); \
+        } \
+        uint64_t cids[8]; \
+        size_t cn = store_mem_find_ex(&ro_c, "HyperRing", NULL, -1, false, cids, 8u); \
+        CHECK(cn == 1u && cids[0] == 78u, label_msg " (fallback returns exact result)"); \
+        store_close(&ro_c); \
+    } while (0)
+
+    /* (c1) Truncated mem.tri */
+    CHECK(atomic_write_file_mode(tpath, orig_tri.data, orig_tri.len - 4u, 0600), "S43: write c1");
+    CHECK_CORRUPT_MEM_TRI("S43 c1 truncated", true);
+
+    /* (c2) Bad magic / version / non-zero flags */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    ((MemTriHeader *)bad)->flags = 1u;
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c2");
+    CHECK_CORRUPT_MEM_TRI("S43 c2 non-zero flags", true);
+
+    /* (c3) Stale idx_gen mismatch */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    ((MemTriHeader *)bad)->idx_gen ^= 0x12345678ULL;
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c3");
+    CHECK_CORRUPT_MEM_TRI("S43 c3 stale idx_gen", true);
+
+    /* (c4) Non-zero tri_off[0] */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    { uint32_t nz = 1u; memcpy(bad + dir_off, &nz, 4u); }
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c4");
+    CHECK_CORRUPT_MEM_TRI("S43 c4 non-zero tri_off[0]", true);
+
+    /* (c5) tri_off[MEM_TRI_BUCKETS] != post_count */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    {
+        uint32_t pc = ((const MemTriHeader *)bad)->post_count;
+        uint32_t bad_end = pc > 0 ? pc - 1u : 1u;
+        memcpy(bad + dir_off + (size_t)MEM_TRI_BUCKETS * sizeof(uint32_t), &bad_end, 4u);
+    }
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c5");
+    CHECK_CORRUPT_MEM_TRI("S43 c5 tri_off end mismatch", true);
+
+    /* (c6) Non-monotonic tri_off */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    { uint32_t nm[2] = { 1u, 0u }; memcpy(bad + dir_off + 4u, nm, sizeof(nm)); }
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c6");
+    CHECK_CORRUPT_MEM_TRI("S43 c6 non-monotonic tri_off", true);
+
+    /* (c6b) indexed_count == 0 && post_count > 0 AND indexed_count > cnt */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    ((MemTriHeader *)bad)->indexed_count = 0u;
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c6b-1");
+    CHECK_CORRUPT_MEM_TRI("S43 c6b indexed_count==0 with post_count>0", true);
+
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    ((MemTriHeader *)bad)->indexed_count = 999999u;
+    CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c6b-2");
+    CHECK_CORRUPT_MEM_TRI("S43 c6b indexed_count>cnt", true);
+
+    /* (c7) OOB entry index inside queried bucket ("hyp") -> RO fails closed, RW self-heals on disk (S43-B2)! */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    {
+        /* Bucket id for "hyp": h=8, y=25, p=16 -> ((8*38)+25)*38+16 = 12518 */
+        uint32_t hyp_b = ((8u * MEM_TRI_ALPHA) + 25u) * MEM_TRI_ALPHA + 16u;
+        uint32_t *toff = (uint32_t *)(bad + dir_off);
+        uint32_t *tpost = (uint32_t *)(bad + post_off);
+        CHECK(toff[hyp_b + 1u] > toff[hyp_b], "S43 c7: hyp bucket populated");
+        tpost[toff[hyp_b]] = 999999u;
+        CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c7");
+        Store ro_c;
+        CHECK(store_open_global_ro(&ro_c, home) && ro_c.tri_map != NULL, "S43 c7: valid header attaches lazily");
+        uint64_t cids[8];
+        CHECK(store_mem_find_ex(&ro_c, "HyperRing", NULL, -1, false, cids, 8u) == 1u &&
+              cids[0] == 78u && ro_c.tri_corrupt_seen && ro_c.tri_map == NULL,
+              "S43 c7: RO lazy bucket check catches OOB posting, unmaps corrupt tri, returns exact hit");
+        store_close(&ro_c);
+
+        /* S43-B2: RW handle must immediately self-heal corrupt mem.tri on disk (both same-handle & fresh reopen!) */
+        Store rw_c;
+        CHECK(store_open_global(&rw_c, home), "S43-B2 c7: open global RW");
+        CHECK(store_mem_find_ex(&rw_c, "HyperRing", NULL, -1, false, cids, 8u) == 1u &&
+              cids[0] == 78u && rw_c.tri_map != NULL && !rw_c.tri_corrupt_seen &&
+              rw_c.tri_indexed_count == 325u,
+              "S43-B2 c7: RW handle immediately self-heals lazily-corrupted mem.tri on disk");
+        CHECK(store_mem_find_ex(&rw_c, "HyperRing", NULL, -1, false, cids, 8u) == 1u &&
+              cids[0] == 78u && rw_c.tri_map != NULL && !rw_c.tri_corrupt_seen,
+              "S43-B2 c7: second query on same RW handle stays healthy with healed mem.tri");
+        store_close(&rw_c);
+
+        /* Fresh RO reopen proves the healed mem.tri persisted atomically on disk */
+        CHECK(store_open_global_ro(&ro_c, home) && ro_c.tri_map != NULL && ro_c.tri_indexed_count == 325u,
+              "S43-B2 c7: fresh RO handle attaches healed mem.tri");
+        CHECK(store_mem_find_ex(&ro_c, "HyperRing", NULL, -1, false, cids, 8u) == 1u &&
+              cids[0] == 78u && ro_c.tri_map != NULL && !ro_c.tri_corrupt_seen,
+              "S43-B2 c7: fresh RO query passes bucket check with zero corruption");
+        store_close(&ro_c);
+    }
+
+    /* (c8) Duplicate posting inside a multi-entry queried bucket ("sha") -> RO fails closed, RW self-heals (S43-B2)! */
+    memcpy(bad, orig_tri.data, orig_tri.len);
+    {
+        /* Bucket id for "sha": s=19, h=8, a=1 */
+        uint32_t sha_b = ((19u * MEM_TRI_ALPHA) + 8u) * MEM_TRI_ALPHA + 1u;
+        uint32_t *toff = (uint32_t *)(bad + dir_off);
+        uint32_t *tpost = (uint32_t *)(bad + post_off);
+        CHECK(toff[sha_b + 1u] - toff[sha_b] >= 2u, "S43 c8: sha bucket has >= 2 postings");
+        tpost[toff[sha_b] + 1u] = tpost[toff[sha_b]];
+        CHECK(atomic_write_file_mode(tpath, bad, orig_tri.len, 0600), "S43: write c8");
+        Store ro_c;
+        CHECK(store_open_global_ro(&ro_c, home), "S43 c8: open RO");
+        uint64_t cids[16];
+        size_t cn = store_mem_find_ex(&ro_c, "shard-migration", NULL, -1, false, cids, 16u);
+        CHECK(cn == 16u && ro_c.tri_corrupt_seen && ro_c.tri_map == NULL,
+              "S43 c8: RO lazy bucket check catches duplicate posting and falls back cleanly");
+        store_close(&ro_c);
+
+        Store rw_c;
+        CHECK(store_open_global(&rw_c, home), "S43-B2 c8: open RW");
+        CHECK(store_mem_find_ex(&rw_c, "shard-migration", NULL, -1, false, cids, 16u) == 16u &&
+              rw_c.tri_map != NULL && !rw_c.tri_corrupt_seen && rw_c.tri_indexed_count == 325u,
+              "S43-B2 c8: RW handle self-heals duplicate-posting corruption on disk");
+        store_close(&rw_c);
+    }
+
+    /* (c9) Symlink mem.tri pointing to a REAL valid mem.tri copy rejected strictly via O_NOFOLLOW (A6)! */
+    {
+        char valid_copy[4096];
+        snprintf(valid_copy, sizeof(valid_copy), "%s/valid_copy.tri", tmp);
+        CHECK(atomic_write_file_mode(valid_copy, orig_tri.data, orig_tri.len, 0600), "S43 A6: write valid_copy.tri");
+        CHECK(unlink(tpath) == 0 && symlink(valid_copy, tpath) == 0, "S43 A6: seed mem.tri symlink to valid copy");
+        CHECK_CORRUPT_MEM_TRI("S43 c9 symlink to valid mem.tri", true);
+        CHECK(unlink(tpath) == 0, "S43: remove mem.tri symlink");
+    }
+#undef CHECK_CORRUPT_MEM_TRI
+
+    /* 5. store_mem_rebuild() invalidates stale mem.tri, and next RW find rebuilds fresh matching new_gen! */
+    CHECK(store_open_global(&gs, home), "S43: reopen global RW");
+    CHECK(store_mem_tri_ensure(&gs) && gs.tri_map != NULL && gs.tri_indexed_count == 325u,
+          "S43: RW rebuilds fresh mem.tri covering all 325 entries");
+    uint64_t gen_before = gs.tri_gen;
+    CHECK(store_mem_rebuild(&gs) && gs.tri_map == NULL && access(tpath, F_OK) != 0,
+          "S43: store_mem_rebuild unmaps and unlinks stale mem.tri");
+    {
+        uint64_t ids[8];
+        CHECK(store_mem_find_ex(&gs, "HyperRing", NULL, -1, false, ids, 8u) == 1u &&
+              ids[0] == 78u && gs.tri_map != NULL && gs.tri_gen != gen_before &&
+              gs.tri_indexed_count == 325u,
+              "S43: post-rebuild find atomically builds new mem.tri with new idx_gen");
+
+        /* S43-B1 regression: (1) flock failure returns false/0; (2) post-upgrade rebuild failure unmaps mem_map & returns 0/false */
+        int saved_lfd = gs.lock_fd;
+        gs.tri_corrupt_seen = true;
+        gs.lock_fd = 99999;         /* invalid FD -> flock() returns EBADF */
+        CHECK(!store_mem_tri_ensure(&gs), "S43-B1: store_mem_tri_ensure returns false on flock failure");
+        CHECK(store_mem_find_ex(&gs, "HyperRing", NULL, -1, false, ids, 8u) == 0u,
+              "S43-B1: store_mem_find_ex aborts cleanly on flock failure instead of scanning unlocked");
+        gs.lock_fd = saved_lfd;
+
+        /* Trigger LOCK_SH -> LOCK_EX upgrade where post-upgrade pread_all_fd fails inside store_mem_rebuild_unlocked! */
+        int saved_log_fd = gs.mem_log_fd;
+        int wronly_fd = open(gs.mem_log_path, O_WRONLY | O_CLOEXEC);
+        CHECK(wronly_fd >= 0, "S43-B1: open mem.jsonl O_WRONLY to simulate pread failure");
+        gs.mem_log_fd = wronly_fd;
+        /* Invalidate mem.idx header magic so store_mem_sync_locked upgrades LOCK_SH -> LOCK_EX and enters rebuild */
+        uint64_t bad_magic = 0ULL;
+        CHECK(pwrite(gs.mem_idx_fd, &bad_magic, sizeof(bad_magic), 0) == (ssize_t)sizeof(bad_magic),
+              "S43-B1: corrupt mem.idx magic to force post-upgrade rebuild");
+        CHECK(!store_mem_tri_ensure(&gs) && gs.mem_map == NULL,
+              "S43-B1: post-upgrade pread failure returns false and unmaps partial mem_map");
+        CHECK(store_mem_find_ex(&gs, "HyperRing", NULL, -1, false, ids, 8u) == 0u && gs.mem_map == NULL,
+              "S43-B1: store_mem_find_ex aborts cleanly on rebuild failure without dereferencing partial mem_map");
+        close(wronly_fd);
+        gs.mem_log_fd = saved_log_fd;
+        gs.tri_corrupt_seen = false;
+        CHECK(store_mem_rebuild(&gs) && store_mem_find_ex(&gs, "HyperRing", NULL, -1, false, ids, 8u) == 1u,
+              "S43-B1: store recovers cleanly after restoring mem_log_fd");
+    }
+    store_close(&gs);
+
+    free(bad);
+    buf_free(&orig_tri);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -6023,6 +6409,7 @@ int main(void) {
     test_multichat_and_desktop();
     test_s41_5yr_hardening();
     test_s42_trigram_index();
+    test_s43_mem_trigram_index();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

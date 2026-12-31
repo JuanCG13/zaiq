@@ -4,8 +4,15 @@
 #include "core.h"
 
 #define HARN_MEM_IDX_MAGIC  0x315844494D454D48ULL /* "HMEMIDX1" LE */
+#define HARN_MEM_TRI_MAGIC  0x314952544D454D48ULL /* "HMEMTRI1" LE */
 #define HARN_BLOB_IDX_MAGIC 0x31584449424C4248ULL /* "HBLBIDX1" LE */
 #define HARN_IDX_VERSION    2u
+#define HARN_MEM_TRI_VERSION 1u
+
+#define MEM_TRI_ALPHA        38u
+#define MEM_TRI_BUCKETS      (MEM_TRI_ALPHA * MEM_TRI_ALPHA * MEM_TRI_ALPHA) /* 54,872 */
+#define MEM_TRI_MAX_POSTINGS 167772160u /* 160M postings (~640 MiB max) */
+#define MEM_TRI_MIN_ENTRIES  256u
 
 #define MEM_FLAG_PINNED       (1u << 0)
 #define MEM_FLAG_STALE        (1u << 1)
@@ -57,6 +64,17 @@ _Static_assert(sizeof(MemIdxEntry) == 256, "MemIdxEntry must be 256 bytes");
 typedef struct {
     uint64_t magic;
     uint32_t version;
+    uint32_t flags;
+    uint64_t idx_gen;
+    uint32_t indexed_count;
+    uint32_t post_count;
+    uint64_t reserved[4];
+} MemTriHeader;
+_Static_assert(sizeof(MemTriHeader) == 64, "MemTriHeader must be 64 bytes");
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
     uint32_t count;
     uint64_t source_size;
     uint64_t next_id;
@@ -79,6 +97,7 @@ typedef struct {
     char     dir[4096];
     char     mem_log_path[4096];
     char     mem_idx_path[4096];
+    char     mem_tri_path[4096];
     char     blob_log_path[4096];
     char     blob_idx_path[4096];
     char     lock_path[4096];
@@ -100,6 +119,21 @@ typedef struct {
     uint32_t  mem_key_ht_used;
     uint32_t  mem_key_ht_cnt;
     uint64_t  mem_key_ht_gen;
+
+    /* Persistent mmap sidecar mem.tri compact inverted trigram index (FD closed after mmap) */
+    void           *tri_map;
+    size_t          tri_map_bytes;
+    uint64_t        tri_gen;
+    uint64_t        tri_dev;
+    uint64_t        tri_ino;
+    int64_t         tri_mtime;
+    uint64_t        tri_cap_exceeded_gen;
+    uint32_t        tri_indexed_count;
+    uint32_t        tri_post_count;
+    const uint32_t *tri_off;
+    const uint32_t *tri_post;
+    uint8_t        *tri_bucket_ok;
+    bool            tri_corrupt_seen;
 
     int      blob_log_fd;
     int      blob_idx_fd;
@@ -163,6 +197,8 @@ bool     store_mem_mark_reviewed(Store *s, uint64_t id);
 bool     store_mem_has_key(const Store *s, const char *project, const char *key);
 bool     store_mem_list_projects(Store *s, Buf *out);
 bool     store_mem_rebuild(Store *s);
+/* Ensure persistent mem.tri trigram index is attached (and built/refreshed if writable & due). */
+bool     store_mem_tri_ensure(Store *s);
 
 /* Blob operations */
 uint64_t store_blob_put(Store *s, const char *label, const void *data, size_t len);

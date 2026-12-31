@@ -234,6 +234,10 @@ static void probe_p1_vault_5yr(const char *root) {
             uint64_t put_p50 = pct_u64(sample_lat, sidx, 0.50);
             uint64_t put_p99 = pct_u64(sample_lat, sidx, 0.99);
 
+            uint64_t tri0 = now_mono_ns();
+            (void)store_mem_tri_ensure(&st);
+            uint64_t tri_ms = (now_mono_ns() - tri0) / 1000000ULL;
+
             uint64_t ids[64];
             uint64_t ft0 = now_mono_ns();
             for (int q = 0; q < 10; q++) {
@@ -242,6 +246,16 @@ static void probe_p1_vault_5yr(const char *root) {
                 (void)store_mem_find_ex(&st, "shard-migration", pf, -1, false, ids, 16u);
             }
             uint64_t find_proj_us = ((now_mono_ns() - ft0) / 1000ULL) / 10ULL;
+
+            char hit_q[48];
+            snprintf(hit_q, sizeof(hit_q), "evt/y%zu-%llu", yr + 1u, (unsigned long long)(total_ok - 1u));
+            uint64_t ht0 = now_mono_ns();
+            size_t hit_n = 0;
+            for (int q = 0; q < 10; q++) {
+                hit_n = store_mem_find_ex(&st, hit_q, NULL, -1, false, ids, 16u);
+            }
+            uint64_t find_hit_us = ((now_mono_ns() - ht0) / 1000ULL) / 10ULL;
+            if (hit_n == 0) report_fail("P1", "trigram global hit query missed newest unique key");
 
             uint64_t gt0 = now_mono_ns();
             for (int q = 0; q < 5; q++) {
@@ -261,10 +275,11 @@ static void probe_p1_vault_5yr(const char *root) {
 
             double ops_s = y_ms ? (double)PER_YEAR * 1000.0 / (double)y_ms : 0.0;
             printf("  Year %2zu (%7llu total): put=%4llums (%7.0f ops/s, tail p50=%3lluus p99=%3lluus) | "
-                   "find_proj=%6lluus find_glob_miss=%6lluus | get=%2lluus | RSS=%ldMB\n",
+                   "tri=%4llums find_proj=%5lluus find_hit=%4lluus find_miss=%3lluus | get=%2lluus | RSS=%ldMB\n",
                    yr + 1u, (unsigned long long)total_ok, (unsigned long long)y_ms, ops_s,
                    (unsigned long long)put_p50, (unsigned long long)put_p99,
-                   (unsigned long long)find_proj_us, (unsigned long long)last_find_glob_us,
+                   (unsigned long long)tri_ms, (unsigned long long)find_proj_us,
+                   (unsigned long long)find_hit_us, (unsigned long long)last_find_glob_us,
                    (unsigned long long)get_us, current_rss_kb() / 1024L);
             fflush(stdout);
         }
@@ -273,6 +288,34 @@ static void probe_p1_vault_5yr(const char *root) {
     uint64_t total_ms = (now_mono_ns() - t_all0) / 1000000ULL;
     uint64_t log_mb = file_bytes(st.mem_log_path) / (1024ULL * 1024ULL);
     uint64_t idx_mb = file_bytes(st.mem_idx_path) / (1024ULL * 1024ULL);
+    uint64_t tri_mb = file_bytes(st.mem_tri_path) / (1024ULL * 1024ULL);
+
+    /* Final-year bit-for-bit parity check: trigram index vs forced linear scan */
+    int p1_parity_errs = 0;
+    {
+        Store lin_ro;
+        if (store_open_global_ro(&lin_ro, vhome)) {
+            lin_ro.tri_corrupt_seen = true;
+            char exact_last[48];
+            snprintf(exact_last, sizeof(exact_last), "evt/y%zu-%llu", YEARS, (unsigned long long)(total_ok - 1u));
+            static const char *const PQ_PROJS[4] = { "org/monorepo-000", "org/monorepo-007", NULL, NULL };
+            const char *qs[6] = {
+                "shard-migration", "arch/hot-topic-005", exact_last,
+                "nonexistent_needle_xyz", "hot-topic-019 shard-migration", ""
+            };
+            for (int q = 0; q < 6; q++) {
+                const char *pf = (q < 2) ? PQ_PROJS[q] : ((q == 5) ? "org/monorepo-003" : NULL);
+                uint64_t a[32], b[32];
+                size_t na = store_mem_find_ex(&st, qs[q], pf, -1, false, a, 16u);
+                size_t nb = store_mem_find_ex(&lin_ro, qs[q], pf, -1, false, b, 16u);
+                if (na != nb || (na > 0 && memcmp(a, b, na * sizeof(uint64_t)) != 0)) p1_parity_errs++;
+            }
+            store_close(&lin_ro);
+        } else {
+            p1_parity_errs++;
+        }
+    }
+    if (p1_parity_errs > 0) report_fail("P1", "mem.tri parity mismatch against linear scan at final year");
 
     uint32_t cnt = store_mem_count(&st);
     uint32_t active_n = 0, stale_n = 0, pinned_n = 0;
@@ -300,11 +343,11 @@ static void probe_p1_vault_5yr(const char *root) {
     store_close(&st);
     int fd1 = count_open_fds();
 
-    printf("  Summary P1: total=%llu/%zu in %llums | mem.jsonl=%lluMB mem.idx=%lluMB | "
-           "active=%u stale=%u pinned=%u | rebuild=%s %llums (cnt=%u active=%u, RSS %ld->%ldMB) | FDs %d->%d\n",
+    printf("  Summary P1: total=%llu/%zu in %llums | mem.jsonl=%lluMB mem.idx=%lluMB mem.tri=%lluMB | "
+           "active=%u stale=%u pinned=%u parity_err=%d | rebuild=%s %llums (cnt=%u active=%u, RSS %ld->%ldMB) | FDs %d->%d\n",
            (unsigned long long)total_ok, TOTAL_TARGET, (unsigned long long)total_ms,
-           (unsigned long long)log_mb, (unsigned long long)idx_mb,
-           active_n, stale_n, pinned_n, reb_ok ? "OK" : "FAIL", (unsigned long long)reb_ms,
+           (unsigned long long)log_mb, (unsigned long long)idx_mb, (unsigned long long)tri_mb,
+           active_n, stale_n, pinned_n, p1_parity_errs, reb_ok ? "OK" : "FAIL", (unsigned long long)reb_ms,
            cnt_after, active_after, rss_before_reb / 1024L, rss_after_reb / 1024L, fd0, fd1);
 
     if (!reb_ok || cnt_after != cnt || active_after != active_n) {
@@ -1227,7 +1270,7 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
     snprintf(fdir, sizeof(fdir), "%s/p6_fuzz", root);
     mkdir_p(fdir);
 
-    /* 1. Seed valid mem.idx, blobs.idx, graph.idx, sessions.idx */
+    /* 1. Seed valid mem.idx, mem.tri, blobs.idx, graph.idx, sessions.idx */
     char sdir[560], repo[560], home[560];
     snprintf(sdir, sizeof(sdir), "%s/store", fdir);
     snprintf(repo, sizeof(repo), "%s/repo", fdir);
@@ -1236,13 +1279,14 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
 
     Store st;
     if (store_open(&st, sdir)) {
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 280; i++) {
             char k[32], t[64];
-            snprintf(k, sizeof(k), "k/%d", i);
-            snprintf(t, sizeof(t), "title %d", i);
+            snprintf(k, sizeof(k), "k/%03d", i);
+            snprintf(t, sizeof(t), "title %03d fuzz_needle", i);
             (void)store_mem_put(&st, MEM_KIND_DECISION, k, t, "body text", "ref.c", i == 0);
-            (void)store_blob_put(&st, "lbl", "payload_bytes_1234567890", 24u);
+            if (i < 20) (void)store_blob_put(&st, "lbl", "payload_bytes_1234567890", 24u);
         }
+        (void)store_mem_tri_ensure(&st);
         store_close(&st);
     }
     {
@@ -1258,14 +1302,16 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
         for (int i = 0; i < 5; i++) (void)session_reg_create(home, repo, sdir, "Chat", "openai", "gpt-5", &r);
     }
 
-    Buf orig_mem, orig_blob, orig_cg, orig_sess;
-    buf_init(&orig_mem); buf_init(&orig_blob); buf_init(&orig_cg); buf_init(&orig_sess);
-    char p_mem[600], p_blob[600], p_cg[600], p_sess[600];
+    Buf orig_mem, orig_tri, orig_blob, orig_cg, orig_sess;
+    buf_init(&orig_mem); buf_init(&orig_tri); buf_init(&orig_blob); buf_init(&orig_cg); buf_init(&orig_sess);
+    char p_mem[600], p_tri[600], p_blob[600], p_cg[600], p_sess[600];
     snprintf(p_mem, sizeof(p_mem), "%s/mem.idx", sdir);
+    snprintf(p_tri, sizeof(p_tri), "%s/mem.tri", sdir);
     snprintf(p_blob, sizeof(p_blob), "%s/blobs.idx", sdir);
     snprintf(p_cg, sizeof(p_cg), "%s/graph.idx", sdir);
     snprintf(p_sess, sizeof(p_sess), "%s/.zaiq/sessions.idx", home);
     (void)read_file_all(p_mem, &orig_mem, 1024u * 1024u, NULL);
+    (void)read_file_all(p_tri, &orig_tri, 1024u * 1024u, NULL);
     (void)read_file_all(p_blob, &orig_blob, 1024u * 1024u, NULL);
     (void)read_file_all(p_cg, &orig_cg, 1024u * 1024u, NULL);
     (void)read_file_all(p_sess, &orig_sess, 1024u * 1024u, NULL);
@@ -1274,7 +1320,7 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
     const int IDX_ROUNDS = (g_years >= 50) ? 300 : 250;
     uint64_t t0 = now_mono_ns();
 
-    /* Fuzz mem.idx, blobs.idx, graph.idx, sessions.idx (250 mutations EACH = 1,000 corrupt index tests) */
+    /* Fuzz mem.idx, mem.tri, blobs.idx, graph.idx, sessions.idx */
     for (int r = 0; r < IDX_ROUNDS; r++) {
         size_t ml = orig_mem.len < 65536u ? orig_mem.len : 65536u;
         memcpy(mut, orig_mem.data, ml);
@@ -1289,8 +1335,27 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
             buf_free(&tmp);
             store_close(&t);
         }
-        /* Restore and also test RW auto-heal */
-        if ((r % 10) == 0 && store_open(&t, sdir)) { store_close(&t); }
+        /* Restore valid mem.idx before mem.tri fuzzing */
+        (void)atomic_write_file_mode(p_mem, orig_mem.data, orig_mem.len, 0600);
+
+        /* mem.tri (trigram directory + postings corruption fuzzing) */
+        if (orig_tri.len > 0) {
+            size_t tl = orig_tri.len < 500000u ? orig_tri.len : 500000u;
+            memcpy(mut, orig_tri.data, tl);
+            mutate_buf(mut, &tl, 512u * 1024u, r % 4);
+            (void)atomic_write_file_mode(p_tri, mut, tl, 0600);
+            if (store_open_ro(&t, sdir)) {
+                uint64_t ids[8];
+                (void)store_mem_find_ex(&t, "fuzz_needle", NULL, -1, false, ids, 8u);
+                (void)store_mem_find(&t, "fuzz_needle", false, ids, 8u);
+                store_close(&t);
+            }
+            if ((r % 15) == 0 && store_open(&t, sdir)) {
+                uint64_t ids[8];
+                (void)store_mem_find_ex(&t, "fuzz_needle", NULL, -1, false, ids, 8u);
+                store_close(&t);
+            }
+        }
 
         /* blobs.idx */
         size_t bl = orig_blob.len < 65536u ? orig_blob.len : 65536u;
@@ -1480,13 +1545,13 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
 
     printf("  Summary P6: %d corrupt binary-index mutations (%llums) + 8,000 parser fuzz cases (%llums) + "
            "300 live HTTP chaos packets (%llums, server_alive=%s) -> 0 crashes!\n",
-           IDX_ROUNDS * 4, (unsigned long long)idx_ms, (unsigned long long)parse_ms,
+           IDX_ROUNDS * 5, (unsigned long long)idx_ms, (unsigned long long)parse_ms,
            (unsigned long long)http_ms, http_alive ? "YES" : "NO");
     if (!http_alive) report_fail("P6", "DesktopServer failed health check after HTTP chaos fuzzing");
 
     arena_free(&a);
     buf_free(&out);
-    buf_free(&orig_mem); buf_free(&orig_blob); buf_free(&orig_cg); buf_free(&orig_sess);
+    buf_free(&orig_mem); buf_free(&orig_tri); buf_free(&orig_blob); buf_free(&orig_cg); buf_free(&orig_sess);
     free(mut);
     rm_tree_prefix(fdir, root);
     int fd1 = count_open_fds();

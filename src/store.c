@@ -249,6 +249,132 @@ static void unmap_blob(Store *s) {
     s->blob_map_cap = 0;
 }
 
+static void mem_tri_unmap(Store *s) {
+    if (s->tri_map && s->tri_map != MAP_FAILED) {
+        munmap(s->tri_map, s->tri_map_bytes);
+    }
+    s->tri_map = NULL;
+    s->tri_map_bytes = 0;
+    s->tri_gen = 0;
+    s->tri_dev = 0;
+    s->tri_ino = 0;
+    s->tri_mtime = 0;
+    s->tri_indexed_count = 0;
+    s->tri_post_count = 0;
+    s->tri_off = NULL;
+    s->tri_post = NULL;
+    free(s->tri_bucket_ok);
+    s->tri_bucket_ok = NULL;
+}
+
+static void mem_tri_unlink_safe(const Store *s) {
+    if (!s || !s->dir[0]) return;
+    int dfd = open(s->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    (void)unlinkat(dfd, "mem.tri", 0);
+    close(dfd);
+}
+
+/* ---- Compact Inverted Trigram Sidecar (mem.tri) Helpers ---- */
+
+_Static_assert(sizeof(((MemIdxEntry *)0)->key) +
+               sizeof(((MemIdxEntry *)0)->title) +
+               sizeof(((MemIdxEntry *)0)->project) <= 256u,
+               "MemIdxEntry text fields exceed trigram bound");
+_Static_assert(sizeof(((MemIdxEntry *)0)->title) <= 128u,
+               "MemIdxEntry.title exceeds query trigram bound");
+
+static inline unsigned char mem_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline unsigned char mem_ascii_upper(unsigned char c) {
+    return (c >= 'a' && c <= 'z') ? (unsigned char)(c - ('a' - 'A')) : c;
+}
+
+static int mem_ascii_strcasecmp(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = mem_ascii_lower((unsigned char)*a++);
+        unsigned char cb = mem_ascii_lower((unsigned char)*b++);
+        if (ca != cb || ca == 0u) return (int)ca - (int)cb;
+    }
+}
+
+static inline uint32_t mem_tri_code(unsigned char c) {
+    if (c >= 'a' && c <= 'z') return (uint32_t)(c - 'a' + 1u);
+    if (c >= 'A' && c <= 'Z') return (uint32_t)(c - 'A' + 1u);
+    if (c >= '0' && c <= '9') return (uint32_t)(c - '0' + 27u);
+    if (c == '_') return 37u;
+    return 0u;
+}
+
+static void mem_tri_extract_append(const char *str, size_t len,
+                                   uint16_t *out, size_t *io_n, size_t cap) {
+    if (!str || len < 3u || !out || !io_n) return;
+    size_t n = *io_n;
+    for (size_t i = 0; i + 2u < len; i++) {
+        uint32_t c0 = mem_tri_code((unsigned char)str[i]);
+        uint32_t c1 = mem_tri_code((unsigned char)str[i + 1u]);
+        uint32_t c2 = mem_tri_code((unsigned char)str[i + 2u]);
+        uint16_t tid = (uint16_t)((c0 * MEM_TRI_ALPHA + c1) * MEM_TRI_ALPHA + c2);
+        bool dup = false;
+        for (size_t k = 0; k < n; k++) {
+            if (out[k] == tid) { dup = true; break; }
+        }
+        if (!dup && n < cap) out[n++] = tid;
+    }
+    *io_n = n;
+}
+
+static inline void mem_tri_count_field(const char *fld, size_t max_cap, uint32_t stamp,
+                                       uint32_t *seen, uint32_t *counts, uint64_t *total_p) {
+    if (!fld || !fld[0]) return;
+    size_t len = strnlen(fld, max_cap);
+    if (len < 3u) return;
+    for (size_t i = 0; i + 2u < len; i++) {
+        uint32_t c0 = mem_tri_code((unsigned char)fld[i]);
+        uint32_t c1 = mem_tri_code((unsigned char)fld[i + 1u]);
+        uint32_t c2 = mem_tri_code((unsigned char)fld[i + 2u]);
+        uint32_t tid = (c0 * MEM_TRI_ALPHA + c1) * MEM_TRI_ALPHA + c2;
+        if (seen[tid] != stamp) {
+            seen[tid] = stamp;
+            counts[tid]++;
+            (*total_p)++;
+        }
+    }
+}
+
+static inline bool mem_tri_fill_field(const char *fld, size_t max_cap, uint32_t entry_idx,
+                                      uint32_t stamp, uint32_t b_lo, uint32_t b_hi,
+                                      uint32_t *seen, uint32_t *cursor,
+                                      uint32_t *stripe_buf, uint32_t stripe_n) {
+    if (!fld || !fld[0]) return true;
+    size_t len = strnlen(fld, max_cap);
+    if (len < 3u) return true;
+    for (size_t i = 0; i + 2u < len; i++) {
+        uint32_t c0 = mem_tri_code((unsigned char)fld[i]);
+        uint32_t c1 = mem_tri_code((unsigned char)fld[i + 1u]);
+        uint32_t c2 = mem_tri_code((unsigned char)fld[i + 2u]);
+        uint32_t tid = (c0 * MEM_TRI_ALPHA + c1) * MEM_TRI_ALPHA + c2;
+        if (tid >= b_lo && tid < b_hi && seen[tid] != stamp) {
+            seen[tid] = stamp;
+            if (cursor[tid] >= stripe_n) return false;
+            stripe_buf[cursor[tid]++] = entry_idx;
+        }
+    }
+    return true;
+}
+
+typedef enum {
+    TRI_SYNC_OK = 0,
+    TRI_SYNC_FALLBACK = 1,
+    TRI_SYNC_FATAL = 2
+} MemTriSyncRes;
+
+static bool mem_tri_try_attach_locked(Store *s);
+static bool mem_tri_build_locked(Store *s);
+static MemTriSyncRes mem_tri_sync_and_maybe_build_locked(Store *s, bool *holds_ex_inout, bool *lock_held_inout);
+
 static bool map_mem_idx(Store *s, uint32_t min_cap, bool allow_grow) {
     uint64_t fsz = file_size_fd(s->mem_idx_fd);
     uint64_t need = sizeof(MemIdxHeader) + (uint64_t)min_cap * sizeof(MemIdxEntry);
@@ -565,6 +691,12 @@ static MemIdxEntry *find_entry_mut_unlocked(Store *s, uint64_t id) {
 
 /* Must be called ONLY under LOCK_EX! */
 static bool store_mem_rebuild_unlocked(Store *s) {
+    struct stat lst;
+    if (fstat(s->mem_log_fd, &lst) != 0 || lst.st_size < 0) {
+        unmap_mem(s);
+        return false;
+    }
+    uint64_t log_sz = (uint64_t)lst.st_size;
     uint64_t prev_gen = s->mem_validated_gen;
     {
         MemIdxHeader old_h;
@@ -576,6 +708,10 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     }
     s->mem_validated_count = 0;
     s->mem_validated_last_id = 0;
+    mem_tri_unmap(s);
+    s->tri_corrupt_seen = false;
+    s->tri_cap_exceeded_gen = 0;
+    mem_tri_unlink_safe(s);
     unmap_mem(s);
     if (ftruncate(s->mem_idx_fd, 0) != 0) return false;
     if (!map_mem_idx(s, INITIAL_MAP_CAP, true)) return false;
@@ -594,7 +730,6 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     h->next_id = 1;
     h->reserved[0] = new_gen;
 
-    uint64_t log_sz = file_size_fd(s->mem_log_fd);
     s->mem_log_size = log_sz;
     mem_key_ht_clear(s, new_gen);
     if (log_sz == 0) {
@@ -608,7 +743,7 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     /* B2/S41-B1: Fail-closed torn-tail truncation (never wipe mem.jsonl on read error or ignore ftruncate failure). */
     {
         char last_ch = 0;
-        if (pread_all_fd(s->mem_log_fd, &last_ch, 1u, log_sz - 1u) != 1) return false;
+        if (pread_all_fd(s->mem_log_fd, &last_ch, 1u, log_sz - 1u) != 1) { unmap_mem(s); return false; }
         if (last_ch != '\n') {
             uint64_t scan = log_sz;
             char tbuf[4096];
@@ -616,14 +751,14 @@ static bool store_mem_rebuild_unlocked(Store *s) {
             while (scan > 0) {
                 size_t step = scan > sizeof(tbuf) ? sizeof(tbuf) : (size_t)scan;
                 uint64_t off = scan - step;
-                if (pread_all_fd(s->mem_log_fd, tbuf, step, off) != (ssize_t)step) return false;
+                if (pread_all_fd(s->mem_log_fd, tbuf, step, off) != (ssize_t)step) { unmap_mem(s); return false; }
                 for (size_t k = step; k > 0; k--) {
                     if (tbuf[k - 1u] == '\n') { valid_end = off + (uint64_t)k; goto torn_done; }
                 }
                 scan = off;
             }
         torn_done:
-            if (ftruncate(s->mem_log_fd, (off_t)valid_end) != 0) return false;
+            if (ftruncate(s->mem_log_fd, (off_t)valid_end) != 0) { unmap_mem(s); return false; }
             log_sz = valid_end;
             s->mem_log_size = log_sz;
         }
@@ -639,7 +774,7 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     /* Stream mem.jsonl in fixed 64 KiB chunks (O(1) RAM even on multi-GB logs) with O(1) key_ht supersede! */
     enum { REB_CHUNK = 65536 };
     char *chunk = (char *)malloc(REB_CHUNK);
-    if (!chunk) return false;
+    if (!chunk) { unmap_mem(s); return false; }
     Buf lbuf;
     buf_init(&lbuf);
     Arena a;
@@ -742,7 +877,7 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     arena_free(&a);
     buf_free(&lbuf);
     free(chunk);
-    if (!ok) return false;
+    if (!ok) { unmap_mem(s); return false; }
     mem_hdr(s)->source_size = log_sz;
     uint32_t final_cnt = mem_hdr(s)->count;
     s->mem_validated_count = final_cnt;
@@ -760,11 +895,17 @@ bool store_mem_rebuild(Store *s) {
     return ok;
 }
 
-/* B1: Never dereference truncated mmap; upgrade LOCK_SH -> LOCK_EX before any rebuild/ftruncate! */
-static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout) {
+/* B1/S43-B1: Never dereference truncated mmap; track lock ownership accurately across LOCK_SH -> LOCK_EX upgrades! */
+static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout, bool *lock_held_inout) {
     if (!s || s->mem_log_fd < 0 || s->mem_idx_fd < 0) return false;
-    uint64_t cur_log_sz = file_size_fd(s->mem_log_fd);
-    uint64_t cur_idx_sz = file_size_fd(s->mem_idx_fd);
+    struct stat lst, ist;
+    if (fstat(s->mem_log_fd, &lst) != 0 || lst.st_size < 0 ||
+        fstat(s->mem_idx_fd, &ist) != 0 || ist.st_size < 0) {
+        unmap_mem(s);
+        return false;
+    }
+    uint64_t cur_log_sz = (uint64_t)lst.st_size;
+    uint64_t cur_idx_sz = (uint64_t)ist.st_size;
 
     bool size_mismatch = (!s->mem_map) ||
                          (cur_idx_sz < sizeof(MemIdxHeader)) ||
@@ -843,8 +984,10 @@ static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout) {
 
     /* Rebuild requires LOCK_EX; if caller only held LOCK_SH, upgrade safely and re-check. */
     if (!(*holds_ex_inout)) {
+        if (lock_held_inout) *lock_held_inout = false;
         store_unlock(s);
         if (!store_lock(s, LOCK_EX)) return false;
+        if (lock_held_inout) *lock_held_inout = true;
         *holds_ex_inout = true;
         s->mem_log_size = file_size_fd(s->mem_log_fd);
         if (mem_idx_is_valid(s)) {
@@ -864,9 +1007,13 @@ bool store_mem_sync_now(Store *s) {
     if (!s) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
-    if (need_lock && !store_lock(s, LOCK_SH)) return false;
-    bool ok = store_mem_sync_locked(s, &holds_ex);
-    if (need_lock) store_unlock(s);
+    bool lock_held = s->batch_locked;
+    if (need_lock) {
+        if (!store_lock(s, LOCK_SH)) return false;
+        lock_held = true;
+    }
+    bool ok = store_mem_sync_locked(s, &holds_ex, &lock_held);
+    if (need_lock && lock_held) store_unlock(s);
     return ok;
 }
 
@@ -874,8 +1021,9 @@ bool store_mem_batch_begin(Store *s) {
     if (!s || s->read_only || s->batch_locked) return false;
     if (!store_lock(s, LOCK_EX)) return false;
     bool holds_ex = true;
-    if (!store_mem_sync_locked(s, &holds_ex)) {
-        store_unlock(s);
+    bool lock_held = true;
+    if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+        if (lock_held) store_unlock(s);
         return false;
     }
     s->batch_locked = true;
@@ -975,6 +1123,7 @@ static bool store_open_dirfd(Store *s, int dfd, const char *dir_label, bool is_g
 
     if (!path_join(s->mem_log_path, sizeof(s->mem_log_path), dir_label, "mem.jsonl") ||
         !path_join(s->mem_idx_path, sizeof(s->mem_idx_path), dir_label, "mem.idx") ||
+        !path_join(s->mem_tri_path, sizeof(s->mem_tri_path), dir_label, "mem.tri") ||
         !path_join(s->blob_log_path, sizeof(s->blob_log_path), dir_label, "blobs.log") ||
         !path_join(s->blob_idx_path, sizeof(s->blob_idx_path), dir_label, "blobs.idx") ||
         !path_join(s->lock_path, sizeof(s->lock_path), dir_label, ".store.lock")) {
@@ -1027,6 +1176,9 @@ static bool store_open_dirfd(Store *s, int dfd, const char *dir_label, bool is_g
         } else {
             ok = store_blob_rebuild_unlocked(s);
         }
+    }
+    if (ok) {
+        (void)mem_tri_try_attach_locked(s);
     }
 
     store_unlock(s);
@@ -1089,6 +1241,7 @@ static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool i
     s->read_only = true;
     if (!dir_label || !dir_label[0] || strlen(dir_label) >= sizeof(s->dir)) return false;
     strcpy(s->dir, dir_label);
+    (void)path_join(s->mem_tri_path, sizeof(s->mem_tri_path), dir_label, "mem.tri");
 
     s->lock_fd     = openat(dfd, ".store.lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     s->mem_log_fd  = openat(dfd, "mem.jsonl",   O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -1110,6 +1263,7 @@ static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool i
         MemIdxHeader h;
         if (pread_all_fd(s->mem_idx_fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h)) {
             ok = map_mem_idx(s, h.count, false);
+            if (ok) (void)mem_tri_try_attach_locked(s);
         }
     }
     store_unlock(s);
@@ -1154,6 +1308,7 @@ void store_close(Store *s) {
         }
     }
     mem_key_ht_free(s);
+    mem_tri_unmap(s);
     unmap_mem(s);
     unmap_blob(s);
     if (s->mem_log_fd >= 0)  close(s->mem_log_fd);
@@ -1172,10 +1327,12 @@ uint64_t store_mem_put_ex(Store *s, uint8_t kind, const char *key, const char *t
 
     bool need_lock = !s->batch_locked;
     bool holds_ex = true;
+    bool lock_held = s->batch_locked;
     if (need_lock) {
         if (!store_lock(s, LOCK_EX)) return 0;
-        if (!store_mem_sync_locked(s, &holds_ex)) {
-            store_unlock(s);
+        lock_held = true;
+        if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+            if (lock_held) store_unlock(s);
             return 0;
         }
     }
@@ -1312,9 +1469,13 @@ bool store_mem_read_entry(Store *s, uint64_t id, MemIdxEntry *out_copy) {
     if (!s || id == 0 || !out_copy) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
-    if (need_lock && !store_lock(s, LOCK_SH)) return false;
-    if (!store_mem_sync_locked(s, &holds_ex)) {
-        if (need_lock) store_unlock(s);
+    bool lock_held = s->batch_locked;
+    if (need_lock) {
+        if (!store_lock(s, LOCK_SH)) return false;
+        lock_held = true;
+    }
+    if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+        if (need_lock && lock_held) store_unlock(s);
         return false;
     }
     const MemIdxEntry *e = store_mem_entry(s, id);
@@ -1323,7 +1484,7 @@ bool store_mem_read_entry(Store *s, uint64_t id, MemIdxEntry *out_copy) {
         *out_copy = *e;
         ok = true;
     }
-    if (need_lock) store_unlock(s);
+    if (need_lock && lock_held) store_unlock(s);
     return ok;
 }
 
@@ -1331,9 +1492,13 @@ bool store_mem_get_raw_safe(Store *s, uint64_t id, MemIdxEntry *meta_out, Buf *o
     if (!s || id == 0 || !out) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
-    if (need_lock && !store_lock(s, LOCK_SH)) return false;
-    if (!store_mem_sync_locked(s, &holds_ex)) {
-        if (need_lock) store_unlock(s);
+    bool lock_held = s->batch_locked;
+    if (need_lock) {
+        if (!store_lock(s, LOCK_SH)) return false;
+        lock_held = true;
+    }
+    if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+        if (need_lock && lock_held) store_unlock(s);
         return false;
     }
     const MemIdxEntry *e = store_mem_entry(s, id);
@@ -1349,7 +1514,7 @@ bool store_mem_get_raw_safe(Store *s, uint64_t id, MemIdxEntry *meta_out, Buf *o
             }
         }
     }
-    if (need_lock) store_unlock(s);
+    if (need_lock && lock_held) store_unlock(s);
     return ok;
 }
 
@@ -1375,23 +1540,496 @@ bool store_mem_get_raw(const Store *s, uint64_t id, Buf *out) {
     return true;
 }
 
-size_t store_mem_find(const Store *s, const char *query, bool include_stale,
-                      uint64_t *out_ids, size_t max_out) {
-    if (!s || !s->mem_map || !out_ids || max_out == 0) return 0;
+static bool mem_tri_try_attach_locked(Store *s) {
+    if (!s || !s->mem_map || !s->dir[0]) return false;
     uint32_t cnt = safe_mem_count(s);
-    const MemIdxEntry *es = mem_entries(s);
-    size_t found = 0;
-    for (uint32_t i = cnt; i > 0 && found < max_out; i--) {
-        const MemIdxEntry *e = &es[i - 1u];
-        if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
-        if (!query || !query[0] ||
-            str_contains_ci(e->key, query) ||
-            str_contains_ci(e->title, query) ||
-            str_contains_ci(mem_kind_to_str(e->kind), query)) {
-            out_ids[found++] = e->id;
+    uint64_t exp_gen = mem_hdr(s)->reserved[0];
+
+    int dfd = open(s->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return false;
+
+    struct stat st;
+    if (fstatat(dfd, "mem.tri", &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+        close(dfd);
+        mem_tri_unmap(s);
+        s->tri_corrupt_seen = false;
+        return false;
+    }
+
+    if (s->tri_map &&
+        (uint64_t)st.st_dev == s->tri_dev &&
+        (uint64_t)st.st_ino == s->tri_ino &&
+        (uint64_t)st.st_size == (uint64_t)s->tri_map_bytes &&
+        s->tri_gen == exp_gen &&
+        s->tri_indexed_count <= cnt &&
+        !s->tri_corrupt_seen) {
+        close(dfd);
+        return true;
+    }
+
+    if (s->tri_corrupt_seen &&
+        (uint64_t)st.st_dev == s->tri_dev &&
+        (uint64_t)st.st_ino == s->tri_ino &&
+        (uint64_t)st.st_size == (uint64_t)s->tri_map_bytes &&
+        (int64_t)st.st_mtime == s->tri_mtime) {
+        close(dfd);
+        return false;
+    }
+
+    int tfd = openat(dfd, "mem.tri", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    close(dfd);
+    if (tfd < 0) {
+        mem_tri_unmap(s);
+        return false;
+    }
+
+    struct stat fst;
+    if (fstat(tfd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) {
+        close(tfd);
+        mem_tri_unmap(s);
+        return false;
+    }
+
+    const uint64_t hdr_dir_bytes = sizeof(MemTriHeader) + (uint64_t)(MEM_TRI_BUCKETS + 1u) * sizeof(uint32_t);
+    const uint64_t max_bytes = hdr_dir_bytes + (uint64_t)MEM_TRI_MAX_POSTINGS * sizeof(uint32_t);
+    uint64_t fsz = (uint64_t)fst.st_size;
+    if (fsz < hdr_dir_bytes || fsz > max_bytes || fsz > (uint64_t)SIZE_MAX) {
+        close(tfd);
+        mem_tri_unmap(s);
+        s->tri_dev = (uint64_t)fst.st_dev;
+        s->tri_ino = (uint64_t)fst.st_ino;
+        s->tri_mtime = (int64_t)fst.st_mtime;
+        s->tri_map_bytes = (size_t)fsz;
+        s->tri_corrupt_seen = true;
+        return false;
+    }
+
+    void *m = mmap(NULL, (size_t)fsz, PROT_READ, MAP_PRIVATE, tfd, 0);
+    close(tfd);
+    if (m == MAP_FAILED) {
+        mem_tri_unmap(s);
+        return false;
+    }
+
+    const MemTriHeader *th = (const MemTriHeader *)m;
+    bool valid = (th->magic == HARN_MEM_TRI_MAGIC &&
+                  th->version == HARN_MEM_TRI_VERSION &&
+                  th->flags == 0u &&
+                  th->idx_gen == exp_gen &&
+                  th->indexed_count <= cnt &&
+                  th->post_count <= MEM_TRI_MAX_POSTINGS &&
+                  !(th->indexed_count == 0u && th->post_count > 0u) &&
+                  fsz == hdr_dir_bytes + (uint64_t)th->post_count * sizeof(uint32_t));
+
+    const uint32_t *toff = (const uint32_t *)((const uint8_t *)m + sizeof(MemTriHeader));
+    if (valid) {
+        if (toff[0] != 0u || toff[MEM_TRI_BUCKETS] != th->post_count) {
+            valid = false;
+        } else {
+            for (uint32_t b = 0; b < MEM_TRI_BUCKETS; b++) {
+                if (toff[b] > toff[b + 1u]) { valid = false; break; }
+            }
         }
     }
-    return found;
+
+    if (!valid) {
+        munmap(m, (size_t)fsz);
+        mem_tri_unmap(s);
+        s->tri_dev = (uint64_t)fst.st_dev;
+        s->tri_ino = (uint64_t)fst.st_ino;
+        s->tri_mtime = (int64_t)fst.st_mtime;
+        s->tri_map_bytes = (size_t)fsz;
+        s->tri_corrupt_seen = true;
+        return false;
+    }
+
+    uint8_t *bok = (uint8_t *)calloc((MEM_TRI_BUCKETS + 7u) / 8u, 1u);
+    if (!bok) {
+        munmap(m, (size_t)fsz);
+        return false;
+    }
+
+    uint32_t icnt = th->indexed_count;
+    uint32_t pcnt = th->post_count;
+    mem_tri_unmap(s);
+    s->tri_map = m;
+    s->tri_map_bytes = (size_t)fsz;
+    s->tri_gen = exp_gen;
+    s->tri_dev = (uint64_t)fst.st_dev;
+    s->tri_ino = (uint64_t)fst.st_ino;
+    s->tri_mtime = (int64_t)fst.st_mtime;
+    s->tri_indexed_count = icnt;
+    s->tri_post_count = pcnt;
+    s->tri_off = toff;
+    s->tri_post = (pcnt > 0) ? (const uint32_t *)((const uint8_t *)m + hdr_dir_bytes) : NULL;
+    s->tri_bucket_ok = bok;
+    s->tri_corrupt_seen = false;
+    return true;
+}
+
+static bool mem_tri_should_build(const Store *s, uint32_t cnt) {
+    if (!s || s->read_only || !s->mem_map || cnt < MEM_TRI_MIN_ENTRIES) return false;
+    if (s->tri_cap_exceeded_gen == mem_hdr(s)->reserved[0] && s->tri_cap_exceeded_gen != 0) return false;
+    if (!s->tri_map || s->tri_corrupt_seen || s->tri_gen != mem_hdr(s)->reserved[0]) return true;
+    if (s->tri_indexed_count > cnt) return true;
+    uint32_t delta = cnt - s->tri_indexed_count;
+    uint32_t thresh = s->tri_indexed_count / 4u;
+    if (thresh < 2048u) thresh = 2048u;
+    if (thresh > 32768u) thresh = 32768u;
+    return delta >= thresh;
+}
+
+/* Must be called ONLY under LOCK_EX with valid s->mem_map and !s->read_only! */
+static bool mem_tri_build_locked(Store *s) {
+    if (!s || s->read_only || !s->mem_map || !s->dir[0]) return false;
+    uint32_t cnt = safe_mem_count(s);
+    if (cnt == 0u || cnt >= UINT32_MAX - 1u) return false;
+    uint64_t gen = mem_hdr(s)->reserved[0];
+    const MemIdxEntry *es = mem_entries(s);
+
+    uint32_t *tri_off = (uint32_t *)calloc(MEM_TRI_BUCKETS + 1u, sizeof(uint32_t));
+    uint32_t *seen    = (uint32_t *)calloc(MEM_TRI_BUCKETS, sizeof(uint32_t));
+    if (!tri_off || !seen) {
+        free(tri_off);
+        free(seen);
+        return false;
+    }
+
+    uint64_t total_p = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t stamp = i + 1u;
+        mem_tri_count_field(es[i].key, sizeof(es[i].key), stamp, seen, tri_off, &total_p);
+        mem_tri_count_field(es[i].title, sizeof(es[i].title), stamp, seen, tri_off, &total_p);
+        mem_tri_count_field(es[i].project, sizeof(es[i].project), stamp, seen, tri_off, &total_p);
+    }
+
+    if (total_p > (uint64_t)MEM_TRI_MAX_POSTINGS) {
+        free(tri_off);
+        free(seen);
+        mem_tri_unmap(s);
+        s->tri_cap_exceeded_gen = gen;
+        mem_tri_unlink_safe(s);
+        return false;
+    }
+
+    /* Convert bucket counts -> prefix offsets tri_off[0..MEM_TRI_BUCKETS] */
+    uint32_t acc = 0;
+    for (uint32_t b = 0; b < MEM_TRI_BUCKETS; b++) {
+        uint32_t c = tri_off[b];
+        tri_off[b] = acc;
+        acc += c;
+    }
+    tri_off[MEM_TRI_BUCKETS] = acc;
+
+    int dfd = open(s->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        free(tri_off);
+        free(seen);
+        return false;
+    }
+
+    uint64_t rnd = 0;
+    if (!random_bytes_secure((uint8_t *)&rnd, sizeof(rnd))) rnd = now_mono_ns();
+    char tmp_name[96];
+    snprintf(tmp_name, sizeof(tmp_name), ".mem.tri.tmp.%ld.%llx",
+             (long)getpid(), (unsigned long long)rnd);
+    mode_t fmode = s->is_global ? 0600 : 0644;
+    int tfd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, fmode);
+    if (tfd < 0) {
+        close(dfd);
+        free(tri_off);
+        free(seen);
+        return false;
+    }
+    /* S43-B3: Project stores respect process umask (matching mem.jsonl/mem.idx); global vaults fail-closed enforce 0600. */
+    if (s->is_global && fchmod(tfd, 0600) != 0) {
+        close(tfd);
+        (void)unlinkat(dfd, tmp_name, 0);
+        close(dfd);
+        free(tri_off);
+        free(seen);
+        return false;
+    }
+
+    MemTriHeader th;
+    memset(&th, 0, sizeof(th));
+    th.magic = HARN_MEM_TRI_MAGIC;
+    th.version = HARN_MEM_TRI_VERSION;
+    th.flags = 0u;
+    th.idx_gen = gen;
+    th.indexed_count = cnt;
+    th.post_count = (uint32_t)total_p;
+
+    bool ok = write_all_fd(tfd, &th, sizeof(th)) &&
+              write_all_fd(tfd, tri_off, (size_t)(MEM_TRI_BUCKETS + 1u) * sizeof(uint32_t));
+
+    if (ok && total_p > 0) {
+        uint32_t *cursor = (uint32_t *)malloc(MEM_TRI_BUCKETS * sizeof(uint32_t));
+        uint32_t max_b = 0;
+        for (uint32_t b = 0; b < MEM_TRI_BUCKETS; b++) {
+            uint32_t bl = tri_off[b + 1u] - tri_off[b];
+            if (bl > max_b) max_b = bl;
+        }
+        uint32_t stripe_cap = (total_p <= 33554432ULL) ? (uint32_t)total_p : 33554432u; /* <= 128 MiB */
+        if (stripe_cap < max_b) stripe_cap = max_b;
+        uint32_t *stripe_buf = cursor ? (uint32_t *)malloc((size_t)stripe_cap * sizeof(uint32_t)) : NULL;
+        while (!stripe_buf && cursor && stripe_cap > max_b && stripe_cap > 2097152u) {
+            stripe_cap /= 2u;
+            if (stripe_cap < max_b) stripe_cap = max_b;
+            stripe_buf = (uint32_t *)malloc((size_t)stripe_cap * sizeof(uint32_t));
+        }
+        if (!cursor || !stripe_buf) {
+            ok = false;
+        } else {
+            uint32_t b_lo = 0;
+            while (b_lo < MEM_TRI_BUCKETS && ok) {
+                uint32_t base_off = tri_off[b_lo];
+                uint32_t b_hi = b_lo;
+                while (b_hi < MEM_TRI_BUCKETS &&
+                       (tri_off[b_hi + 1u] - base_off) <= stripe_cap) {
+                    b_hi++;
+                }
+                if (b_hi == b_lo) { ok = false; break; }
+                uint32_t stripe_n = tri_off[b_hi] - base_off;
+                if (stripe_n > 0) {
+                    for (uint32_t b = b_lo; b < b_hi; b++) cursor[b] = tri_off[b] - base_off;
+                    memset(seen + b_lo, 0, (size_t)(b_hi - b_lo) * sizeof(uint32_t));
+                    for (uint32_t i = 0; i < cnt && ok; i++) {
+                        uint32_t stamp = i + 1u;
+                        if (!mem_tri_fill_field(es[i].key, sizeof(es[i].key), i, stamp,
+                                                b_lo, b_hi, seen, cursor, stripe_buf, stripe_n) ||
+                            !mem_tri_fill_field(es[i].title, sizeof(es[i].title), i, stamp,
+                                                b_lo, b_hi, seen, cursor, stripe_buf, stripe_n) ||
+                            !mem_tri_fill_field(es[i].project, sizeof(es[i].project), i, stamp,
+                                                b_lo, b_hi, seen, cursor, stripe_buf, stripe_n)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        for (uint32_t b = b_lo; b < b_hi; b++) {
+                            if (cursor[b] != tri_off[b + 1u] - base_off) { ok = false; break; }
+                        }
+                    }
+                    if (ok && !write_all_fd(tfd, stripe_buf, (size_t)stripe_n * sizeof(uint32_t))) ok = false;
+                }
+                b_lo = b_hi;
+            }
+        }
+        free(stripe_buf);
+        free(cursor);
+    }
+
+    if (close(tfd) != 0) ok = false;
+    if (ok && renameat(dfd, tmp_name, dfd, "mem.tri") != 0) ok = false;
+    if (!ok) (void)unlinkat(dfd, tmp_name, 0);
+    close(dfd);
+    free(tri_off);
+    free(seen);
+
+    if (!ok) return false;
+    s->tri_corrupt_seen = false;
+    return mem_tri_try_attach_locked(s);
+}
+
+static MemTriSyncRes mem_tri_sync_and_maybe_build_locked(Store *s, bool *holds_ex_inout, bool *lock_held_inout) {
+    if (!s || !s->mem_map) return TRI_SYNC_FATAL;
+    uint32_t cnt = safe_mem_count(s);
+    (void)mem_tri_try_attach_locked(s);
+    if (!mem_tri_should_build(s, cnt)) return s->tri_map ? TRI_SYNC_OK : TRI_SYNC_FALLBACK;
+
+    if (!(*holds_ex_inout)) {
+        if (lock_held_inout) *lock_held_inout = false;
+        store_unlock(s);
+        if (!store_lock(s, LOCK_EX)) return TRI_SYNC_FATAL;
+        if (lock_held_inout) *lock_held_inout = true;
+        *holds_ex_inout = true;
+        if (!store_mem_sync_locked(s, holds_ex_inout, lock_held_inout)) return TRI_SYNC_FATAL;
+        cnt = safe_mem_count(s);
+        (void)mem_tri_try_attach_locked(s);
+        if (!mem_tri_should_build(s, cnt)) return s->tri_map ? TRI_SYNC_OK : TRI_SYNC_FALLBACK;
+    }
+    return mem_tri_build_locked(s) ? TRI_SYNC_OK : TRI_SYNC_FALLBACK;
+}
+
+bool store_mem_tri_ensure(Store *s) {
+    if (!s) return false;
+    bool need_lock = !s->batch_locked;
+    bool holds_ex = s->batch_locked;
+    bool lock_held = s->batch_locked;
+    if (need_lock) {
+        if (!store_lock(s, LOCK_SH)) return false;
+        lock_held = true;
+    }
+    bool ok = store_mem_sync_locked(s, &holds_ex, &lock_held);
+    if (ok) {
+        MemTriSyncRes tr = mem_tri_sync_and_maybe_build_locked(s, &holds_ex, &lock_held);
+        ok = (tr == TRI_SYNC_OK && s->tri_map != NULL);
+    }
+    if (need_lock && lock_held) store_unlock(s);
+    return ok;
+}
+
+static bool mem_tri_bucket_valid(const Store *s, uint8_t *bucket_ok_mut, uint32_t b) {
+    if (!s || !s->tri_off || b >= MEM_TRI_BUCKETS) return false;
+    if (bucket_ok_mut && (bucket_ok_mut[b >> 3u] & (uint8_t)(1u << (b & 7u)))) return true;
+    uint32_t st = s->tri_off[b];
+    uint32_t en = s->tri_off[b + 1u];
+    if (st > en || en > s->tri_post_count) return false;
+    if (st < en && !s->tri_post) return false;
+    uint32_t icnt = s->tri_indexed_count;
+    for (uint32_t p = st; p < en; p++) {
+        uint32_t id = s->tri_post[p];
+        if (id >= icnt) return false;
+        if (p > st && id <= s->tri_post[p - 1u]) return false;
+    }
+    if (bucket_ok_mut) bucket_ok_mut[b >> 3u] |= (uint8_t)(1u << (b & 7u));
+    return true;
+}
+
+static size_t mem_intersect_sorted_u32(uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+    if (na == 0 || nb == 0) return 0u;
+    size_t n = 0;
+    if (nb > na * 8u) {
+        size_t lo = 0;
+        for (size_t i = 0; i < na && lo < nb; i++) {
+            uint32_t target = a[i];
+            size_t step = 1u;
+            size_t hi = lo;
+            while (hi < nb && b[hi] < target) {
+                lo = hi + 1u;
+                hi = lo + step;
+                if (hi > nb) hi = nb;
+                step <<= 1u;
+            }
+            size_t l = lo, r = (hi < nb) ? (hi + 1u) : nb;
+            while (l < r) {
+                size_t mid = l + (r - l) / 2u;
+                if (b[mid] < target) l = mid + 1u;
+                else r = mid;
+            }
+            lo = l;
+            if (lo < nb && b[lo] == target) {
+                a[n++] = target;
+                lo++;
+            }
+        }
+        return n;
+    }
+    size_t ia = 0, ib = 0;
+    while (ia < na && ib < nb) {
+        uint32_t va = a[ia], vb = b[ib];
+        if (va == vb) { a[n++] = va; ia++; ib++; }
+        else if (va < vb) ia++;
+        else ib++;
+    }
+    return n;
+}
+
+static bool mem_union_sorted_u32(const uint32_t *a, size_t na,
+                                 const uint32_t *b, size_t nb,
+                                 uint32_t **out_buf, size_t *out_n) {
+    if (na == 0 && nb == 0) { *out_buf = NULL; *out_n = 0; return true; }
+    if (nb > SIZE_MAX / sizeof(uint32_t) || na > SIZE_MAX / sizeof(uint32_t) - nb) return false;
+    uint32_t *res = (uint32_t *)malloc((na + nb) * sizeof(uint32_t));
+    if (!res) return false;
+    size_t ia = 0, ib = 0, n = 0;
+    while (ia < na && ib < nb) {
+        uint32_t va = a[ia], vb = b[ib];
+        if (va < vb) { res[n++] = va; ia++; }
+        else if (vb < va) { res[n++] = vb; ib++; }
+        else { res[n++] = va; ia++; ib++; }
+    }
+    while (ia < na) res[n++] = a[ia++];
+    while (ib < nb) res[n++] = b[ib++];
+    *out_buf = res;
+    *out_n = n;
+    return true;
+}
+
+/* Intersect trigram buckets with selectivity early-stop (strict superset, zero false negatives).
+ * Returns false on corrupt bucket or OOM (sets *corrupt_out=true on corruption). */
+static bool mem_tri_intersect_buckets(const Store *s, uint8_t *bucket_ok_mut,
+                                      const uint16_t *tids, size_t nt,
+                                      const uint32_t **direct_out, uint32_t **alloc_out,
+                                      size_t *ncands_out, bool *corrupt_out) {
+    *direct_out = NULL;
+    *alloc_out = NULL;
+    *ncands_out = 0;
+    if (corrupt_out) *corrupt_out = false;
+    if (!s || !s->tri_map || !s->tri_off || nt == 0) return false;
+    if (nt > 128u) nt = 128u;
+
+    uint16_t ord[128];
+    uint32_t blen[128];
+    for (size_t i = 0; i < nt; i++) {
+        uint16_t tid = tids[i];
+        if (tid >= MEM_TRI_BUCKETS) {
+            if (corrupt_out) *corrupt_out = true;
+            return false;
+        }
+        uint32_t st = s->tri_off[tid], en = s->tri_off[tid + 1u];
+        if (st > en || en > s->tri_post_count) {
+            if (corrupt_out) *corrupt_out = true;
+            return false;
+        }
+        ord[i] = tid;
+        blen[i] = en - st;
+    }
+
+    for (size_t i = 1u; i < nt; i++) {
+        uint16_t kt = ord[i];
+        uint32_t kl = blen[i];
+        size_t j = i;
+        while (j > 0 && blen[j - 1u] > kl) {
+            ord[j] = ord[j - 1u];
+            blen[j] = blen[j - 1u];
+            j--;
+        }
+        ord[j] = kt;
+        blen[j] = kl;
+    }
+
+    if (blen[0] == 0u) return true;
+    /* If even the rarest trigram covers >= half the vault, linear scan avoids heap copy. */
+    if (s->tri_indexed_count >= 512u && blen[0] >= s->tri_indexed_count / 2u) return false;
+
+    if (!mem_tri_bucket_valid(s, bucket_ok_mut, ord[0])) {
+        if (corrupt_out) *corrupt_out = true;
+        return false;
+    }
+
+    const uint32_t *b0 = s->tri_post + s->tri_off[ord[0]];
+    size_t n = blen[0];
+    if (nt == 1u || n <= 64u || ((uint64_t)blen[1] > (uint64_t)n * 32ULL && blen[1] > 65536u)) {
+        *direct_out = b0;
+        *ncands_out = n;
+        return true;
+    }
+
+    uint32_t *cand = (uint32_t *)malloc(n * sizeof(uint32_t));
+    if (!cand) return false;
+    memcpy(cand, b0, n * sizeof(uint32_t));
+
+    for (size_t i = 1u; i < nt && n > 64u; i++) {
+        if ((uint64_t)blen[i] > (uint64_t)n * 32ULL && blen[i] > 65536u) break;
+        if (!mem_tri_bucket_valid(s, bucket_ok_mut, ord[i])) {
+            free(cand);
+            if (corrupt_out) *corrupt_out = true;
+            return false;
+        }
+        const uint32_t *bi = s->tri_post + s->tri_off[ord[i]];
+        n = mem_intersect_sorted_u32(cand, n, bi, blen[i]);
+        if (n == 0u) break;
+    }
+
+    if (n == 0u) {
+        free(cand);
+        return true;
+    }
+    *alloc_out = cand;
+    *ncands_out = n;
+    return true;
 }
 
 static inline bool fast_ci_has(const char *hay, const char *ndl_lo, size_t nlen,
@@ -1412,6 +2050,156 @@ static inline bool fast_ci_has(const char *hay, const char *ndl_lo, size_t nlen,
     return false;
 }
 
+static bool mem_term_could_match_kind(const char *lo, size_t len) {
+    if (len == 0 || len > 9u) return false;
+    unsigned char c0l = (unsigned char)lo[0];
+    unsigned char c0u = mem_ascii_upper(c0l);
+    return fast_ci_has("decision",  lo, len, c0l, c0u) ||
+           fast_ci_has("bugfix",    lo, len, c0l, c0u) ||
+           fast_ci_has("discovery", lo, len, c0l, c0u) ||
+           fast_ci_has("spec",      lo, len, c0l, c0u) ||
+           fast_ci_has("note",      lo, len, c0l, c0u) ||
+           fast_ci_has("fact",      lo, len, c0l, c0u);
+}
+
+size_t store_mem_find(const Store *s, const char *query, bool include_stale,
+                      uint64_t *out_ids, size_t max_out) {
+    if (!s || !s->mem_map || !out_ids || max_out == 0) return 0;
+    uint32_t cnt = safe_mem_count(s);
+    if (cnt == 0) return 0;
+    const MemIdxEntry *es = mem_entries(s);
+    size_t found = 0;
+
+    if (!query || !query[0]) {
+        for (uint32_t i = cnt; i > 0 && found < max_out; i--) {
+            const MemIdxEntry *e = &es[i - 1u];
+            if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
+            out_ids[found++] = e->id;
+        }
+        return found;
+    }
+
+    size_t qlen = strlen(query);
+    if (qlen >= sizeof(es[0].title)) return 0; /* exceeds max(key[56], title[96], kind[9]) */
+    char qlo[128];
+    for (size_t i = 0; i < qlen; i++) qlo[i] = (char)mem_ascii_lower((unsigned char)query[i]);
+    qlo[qlen] = '\0';
+    unsigned char c0l = (unsigned char)qlo[0];
+    unsigned char c0u = mem_ascii_upper(c0l);
+    bool could_kind = mem_term_could_match_kind(qlo, qlen);
+
+    if (qlen >= 3u && !could_kind &&
+        s->tri_map && !s->tri_corrupt_seen &&
+        s->tri_gen == mem_hdr(s)->reserved[0] &&
+        s->tri_indexed_count <= cnt) {
+        uint16_t tids[128];
+        size_t nt = 0;
+        mem_tri_extract_append(qlo, qlen, tids, &nt, 128u);
+        const uint32_t *direct = NULL;
+        uint32_t *alloc = NULL;
+        size_t ncands = 0;
+        bool corrupt = false;
+        if (nt > 0 && mem_tri_intersect_buckets(s, NULL, tids, nt, &direct, &alloc, &ncands, &corrupt)) {
+            /* Hot delta [tri_indexed_count .. cnt) in reverse chronological order */
+            for (uint32_t i = cnt; i > s->tri_indexed_count && found < max_out; i--) {
+                const MemIdxEntry *e = &es[i - 1u];
+                if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
+                if ((e->key[0] && fast_ci_has(e->key, qlo, qlen, c0l, c0u)) ||
+                    (e->title[0] && fast_ci_has(e->title, qlo, qlen, c0l, c0u))) {
+                    out_ids[found++] = e->id;
+                }
+            }
+            const uint32_t *cands = direct ? direct : alloc;
+            for (size_t c = ncands; c > 0 && found < max_out; c--) {
+                const MemIdxEntry *e = &es[cands[c - 1u]];
+                if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
+                if ((e->key[0] && fast_ci_has(e->key, qlo, qlen, c0l, c0u)) ||
+                    (e->title[0] && fast_ci_has(e->title, qlo, qlen, c0l, c0u))) {
+                    out_ids[found++] = e->id;
+                }
+            }
+            free(alloc);
+            return found;
+        }
+        free(alloc);
+    }
+
+    for (uint32_t i = cnt; i > 0 && found < max_out; i--) {
+        const MemIdxEntry *e = &es[i - 1u];
+        if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
+        if ((e->key[0] && fast_ci_has(e->key, qlo, qlen, c0l, c0u)) ||
+            (e->title[0] && fast_ci_has(e->title, qlo, qlen, c0l, c0u)) ||
+            (could_kind && fast_ci_has(mem_kind_to_str(e->kind), qlo, qlen, c0l, c0u))) {
+            out_ids[found++] = e->id;
+        }
+    }
+    return found;
+}
+
+static inline void mem_find_ex_consider(const MemIdxEntry *e,
+                                        const char *query, unsigned char q0l, unsigned char q0u,
+                                        char terms[8][48], const size_t tlens[8],
+                                        const unsigned char tc0l[8], const unsigned char tc0u[8],
+                                        const bool t_could_kind[8], size_t nterms,
+                                        bool filter_proj, const char *pf_canon, uint64_t pf_hash,
+                                        int scope_filter, bool include_stale,
+                                        uint64_t best_id[64], int best_sc[64],
+                                        size_t *nbest_io, size_t max_out) {
+    if (!include_stale && (e->flags & MEM_FLAG_STALE)) return;
+    if (scope_filter >= 0 && (int)e->scope != scope_filter) return;
+    if (filter_proj) {
+        if (!pf_canon[0]) {
+            if (e->project[0] != '\0') return;
+        } else {
+            if (e->project_hash != pf_hash || strcmp(e->project, pf_canon) != 0) return;
+        }
+    }
+
+    int score = 1;
+    if (nterms > 0) {
+        size_t matched = 0;
+        score = 0;
+        if (q0l && ((unsigned char)e->key[0] == q0l || (unsigned char)e->key[0] == q0u) &&
+            mem_ascii_strcasecmp(e->key, query) == 0) {
+            score += 100;
+        }
+        for (size_t t = 0; t < nterms; t++) {
+            bool hit = false;
+            if (e->key[0] && fast_ci_has(e->key, terms[t], tlens[t], tc0l[t], tc0u[t]))         { score += 30; hit = true; }
+            if (e->title[0] && fast_ci_has(e->title, terms[t], tlens[t], tc0l[t], tc0u[t]))     { score += 20; hit = true; }
+            if (e->project[0] && fast_ci_has(e->project, terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 15; hit = true; }
+            if (t_could_kind[t] && fast_ci_has(mem_kind_to_str(e->kind), terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 10; hit = true; }
+            if (hit) matched++;
+        }
+        if (matched == 0) return;
+        if (matched == nterms) score += 40;
+    }
+    if (e->flags & MEM_FLAG_PINNED) score += 5;
+    if (e->flags & MEM_FLAG_NEEDS_REVIEW) score -= 5;
+
+    size_t nbest = *nbest_io;
+    if (nbest < max_out) {
+        size_t pos = nbest++;
+        while (pos > 0 && best_sc[pos - 1u] < score) {
+            best_sc[pos] = best_sc[pos - 1u];
+            best_id[pos] = best_id[pos - 1u];
+            pos--;
+        }
+        best_sc[pos] = score;
+        best_id[pos] = e->id;
+        *nbest_io = nbest;
+    } else if (score > best_sc[nbest - 1u]) {
+        size_t pos = nbest - 1u;
+        while (pos > 0 && best_sc[pos - 1u] < score) {
+            best_sc[pos] = best_sc[pos - 1u];
+            best_id[pos] = best_id[pos - 1u];
+            pos--;
+        }
+        best_sc[pos] = score;
+        best_id[pos] = e->id;
+    }
+}
+
 size_t store_mem_find_ex(Store *s, const char *query,
                          const char *project_filter, int scope_filter,
                          bool include_stale, uint64_t *out_ids, size_t max_out) {
@@ -1420,17 +2208,19 @@ size_t store_mem_find_ex(Store *s, const char *query,
 
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
+    bool lock_held = s->batch_locked;
     if (need_lock) {
         if (!store_lock(s, LOCK_SH)) return 0;
-        if (!store_mem_sync_locked(s, &holds_ex)) {
-            store_unlock(s);
+        lock_held = true;
+        if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+            if (lock_held) store_unlock(s);
             return 0;
         }
     }
 
     uint32_t cnt = safe_mem_count(s);
     if (cnt == 0) {
-        if (need_lock) store_unlock(s);
+        if (need_lock && lock_held) store_unlock(s);
         return 0;
     }
 
@@ -1439,6 +2229,7 @@ size_t store_mem_find_ex(Store *s, const char *query,
     unsigned char tc0l[8], tc0u[8];
     bool t_could_kind[8];
     size_t nterms = 0;
+    bool all_terms_tri = true;
     if (query && query[0]) {
         const char *p = query;
         while (*p && nterms < 8u) {
@@ -1446,35 +2237,45 @@ size_t store_mem_find_ex(Store *s, const char *query,
             if (!*p) break;
             size_t tl = 0;
             while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != ';' && tl + 1u < sizeof(terms[0])) {
-                terms[nterms][tl++] = (char)tolower((unsigned char)*p);
+                terms[nterms][tl++] = (char)mem_ascii_lower((unsigned char)*p);
                 p++;
             }
             terms[nterms][tl] = '\0';
             if (tl > 0) {
                 tlens[nterms] = tl;
                 tc0l[nterms] = (unsigned char)terms[nterms][0];
-                tc0u[nterms] = (unsigned char)toupper(tc0l[nterms]);
-                t_could_kind[nterms] = (tl <= 9u &&
-                    (str_contains_ci("decision", terms[nterms]) ||
-                     str_contains_ci("bugfix", terms[nterms]) ||
-                     str_contains_ci("discovery", terms[nterms]) ||
-                     str_contains_ci("spec", terms[nterms]) ||
-                     str_contains_ci("note", terms[nterms]) ||
-                     str_contains_ci("fact", terms[nterms])));
+                tc0u[nterms] = mem_ascii_upper(tc0l[nterms]);
+                t_could_kind[nterms] = mem_term_could_match_kind(terms[nterms], tl);
+                if (tl < 3u || t_could_kind[nterms]) all_terms_tri = false;
                 nterms++;
             }
         }
     }
-    unsigned char q0l = (query && query[0]) ? (unsigned char)tolower((unsigned char)query[0]) : 0u;
-    unsigned char q0u = q0l ? (unsigned char)toupper(q0l) : 0u;
+    unsigned char q0l = (query && query[0]) ? mem_ascii_lower((unsigned char)query[0]) : 0u;
+    unsigned char q0u = q0l ? mem_ascii_upper(q0l) : 0u;
 
     bool filter_proj = (project_filter != NULL);
     char pf_canon[48];
     pf_canon[0] = '\0';
+    size_t pf_len = 0;
     uint64_t pf_hash = 0u;
     if (filter_proj && project_filter[0]) {
         canonical_project_key(project_filter, pf_canon);
-        if (pf_canon[0]) pf_hash = fnv1a64(pf_canon, strlen(pf_canon));
+        pf_len = strlen(pf_canon);
+        if (pf_len > 0) pf_hash = fnv1a64(pf_canon, pf_len);
+    }
+
+    bool proj_can_tri = (filter_proj && pf_len >= 3u);
+    bool query_can_tri = ((nterms > 0 && all_terms_tri) || proj_can_tri);
+
+    if (query_can_tri && cnt >= MEM_TRI_MIN_ENTRIES) {
+        if (mem_tri_sync_and_maybe_build_locked(s, &holds_ex, &lock_held) == TRI_SYNC_FATAL || !s->mem_map) {
+            if (need_lock && lock_held) store_unlock(s);
+            return 0;
+        }
+        cnt = safe_mem_count(s);
+    } else if (query_can_tri && !s->tri_map && !s->tri_corrupt_seen) {
+        (void)mem_tri_try_attach_locked(s);
     }
 
     const MemIdxEntry *es = mem_entries(s);
@@ -1482,63 +2283,153 @@ size_t store_mem_find_ex(Store *s, const char *query,
     int      best_sc[64];
     size_t   nbest = 0;
 
-    for (uint32_t i = cnt; i > 0; i--) {
-        const MemIdxEntry *e = &es[i - 1u];
-        if (!include_stale && (e->flags & MEM_FLAG_STALE)) continue;
-        if (scope_filter >= 0 && (int)e->scope != scope_filter) continue;
-        if (filter_proj) {
-            if (!pf_canon[0]) {
-                if (e->project[0] != '\0') continue;
-            } else {
-                if (e->project_hash != pf_hash || strcmp(e->project, pf_canon) != 0) continue;
+    bool used_tri = false;
+    if (query_can_tri && s->tri_map && !s->tri_corrupt_seen &&
+        s->tri_gen == mem_hdr(s)->reserved[0] &&
+        s->tri_indexed_count <= cnt) {
+        const uint32_t *final_direct = NULL;
+        uint32_t *final_alloc = NULL;
+        size_t final_n = 0;
+        bool tri_ok = true;
+        bool corrupt = false;
+
+        if (nterms > 0 && all_terms_tri) {
+            for (size_t t = 0; t < nterms && tri_ok; t++) {
+                uint16_t tids[128];
+                size_t nt = 0;
+                mem_tri_extract_append(terms[t], tlens[t], tids, &nt, 128u);
+                if (proj_can_tri) mem_tri_extract_append(pf_canon, pf_len, tids, &nt, 128u);
+                const uint32_t *td = NULL;
+                uint32_t *ta = NULL;
+                size_t tn = 0;
+                if (nt == 0 || !mem_tri_intersect_buckets(s, s->tri_bucket_ok, tids, nt,
+                                                          &td, &ta, &tn, &corrupt)) {
+                    free(ta);
+                    tri_ok = false;
+                    break;
+                }
+                if (t == 0) {
+                    final_direct = td;
+                    final_alloc = ta;
+                    final_n = tn;
+                } else if (tn > 0) {
+                    const uint32_t *cur = final_direct ? final_direct : final_alloc;
+                    const uint32_t *add = td ? td : ta;
+                    if (final_n == 0) {
+                        free(final_alloc);
+                        final_direct = td;
+                        final_alloc = ta;
+                        final_n = tn;
+                    } else {
+                        uint32_t *merged = NULL;
+                        size_t mn = 0;
+                        bool uok = mem_union_sorted_u32(cur, final_n, add, tn, &merged, &mn);
+                        free(final_alloc);
+                        free(ta);
+                        if (!uok) {
+                            final_direct = NULL;
+                            final_alloc = NULL;
+                            final_n = 0;
+                            tri_ok = false;
+                            break;
+                        }
+                        final_direct = NULL;
+                        final_alloc = merged;
+                        final_n = mn;
+                    }
+                } else {
+                    free(ta);
+                }
+            }
+        } else if (proj_can_tri) {
+            uint16_t tids[128];
+            size_t nt = 0;
+            mem_tri_extract_append(pf_canon, pf_len, tids, &nt, 128u);
+            if (nt == 0 || !mem_tri_intersect_buckets(s, s->tri_bucket_ok, tids, nt,
+                                                      &final_direct, &final_alloc, &final_n, &corrupt)) {
+                tri_ok = false;
+            }
+        } else {
+            tri_ok = false;
+        }
+
+        if (corrupt) {
+            uint64_t cdev = s->tri_dev, cino = s->tri_ino;
+            int64_t cmtime = s->tri_mtime;
+            size_t csz = s->tri_map_bytes;
+            mem_tri_unmap(s);
+            s->tri_dev = cdev;
+            s->tri_ino = cino;
+            s->tri_mtime = cmtime;
+            s->tri_map_bytes = csz;
+            s->tri_corrupt_seen = true;
+
+            /* S43-B2: Self-heal lazily-corrupted mem.tri on writable handles under LOCK_EX. */
+            if (!s->read_only) {
+                if (!holds_ex) {
+                    lock_held = false;
+                    store_unlock(s);
+                    if (!store_lock(s, LOCK_EX)) {
+                        free(final_alloc);
+                        return 0;
+                    }
+                    lock_held = true;
+                    holds_ex = true;
+                    if (!store_mem_sync_locked(s, &holds_ex, &lock_held) || !s->mem_map) {
+                        free(final_alloc);
+                        if (need_lock && lock_held) store_unlock(s);
+                        return 0;
+                    }
+                    cnt = safe_mem_count(s);
+                    es = mem_entries(s);
+                }
+                int dfd = open(s->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (dfd >= 0) {
+                    struct stat hst;
+                    bool same_corrupt = (fstatat(dfd, "mem.tri", &hst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                         S_ISREG(hst.st_mode) &&
+                                         (uint64_t)hst.st_dev == cdev &&
+                                         (uint64_t)hst.st_ino == cino);
+                    if (same_corrupt) {
+                        if (cnt >= MEM_TRI_MIN_ENTRIES) (void)mem_tri_build_locked(s);
+                        else (void)unlinkat(dfd, "mem.tri", 0);
+                    } else {
+                        (void)mem_tri_try_attach_locked(s);
+                    }
+                    close(dfd);
+                }
             }
         }
 
-        int score = 1;
-        if (nterms > 0) {
-            size_t matched = 0;
-            score = 0;
-            if (q0l && ((unsigned char)e->key[0] == q0l || (unsigned char)e->key[0] == q0u) &&
-                strcasecmp(e->key, query) == 0) {
-                score += 100;
+        if (tri_ok) {
+            used_tri = true;
+            /* 1) Hot delta [tri_indexed_count .. cnt) in reverse chronological order */
+            for (uint32_t i = cnt; i > s->tri_indexed_count; i--) {
+                mem_find_ex_consider(&es[i - 1u], query, q0l, q0u, terms, tlens, tc0l, tc0u,
+                                     t_could_kind, nterms, filter_proj, pf_canon, pf_hash,
+                                     scope_filter, include_stale, best_id, best_sc, &nbest, max_out);
             }
-            for (size_t t = 0; t < nterms; t++) {
-                bool hit = false;
-                if (e->key[0] && fast_ci_has(e->key, terms[t], tlens[t], tc0l[t], tc0u[t]))         { score += 30; hit = true; }
-                if (e->title[0] && fast_ci_has(e->title, terms[t], tlens[t], tc0l[t], tc0u[t]))     { score += 20; hit = true; }
-                if (e->project[0] && fast_ci_has(e->project, terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 15; hit = true; }
-                if (t_could_kind[t] && fast_ci_has(mem_kind_to_str(e->kind), terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 10; hit = true; }
-                if (hit) matched++;
+            /* 2) Trigram candidates (strictly ascending < tri_indexed_count) visited in reverse */
+            const uint32_t *cands = final_direct ? final_direct : final_alloc;
+            for (size_t c = final_n; c > 0; c--) {
+                mem_find_ex_consider(&es[cands[c - 1u]], query, q0l, q0u, terms, tlens, tc0l, tc0u,
+                                     t_could_kind, nterms, filter_proj, pf_canon, pf_hash,
+                                     scope_filter, include_stale, best_id, best_sc, &nbest, max_out);
             }
-            if (matched == 0) continue;
-            if (matched == nterms) score += 40;
         }
-        if (e->flags & MEM_FLAG_PINNED) score += 5;
-        if (e->flags & MEM_FLAG_NEEDS_REVIEW) score -= 5;
+        free(final_alloc);
+    }
 
-        if (nbest < max_out) {
-            size_t pos = nbest++;
-            while (pos > 0 && best_sc[pos - 1u] < score) {
-                best_sc[pos] = best_sc[pos - 1u];
-                best_id[pos] = best_id[pos - 1u];
-                pos--;
-            }
-            best_sc[pos] = score;
-            best_id[pos] = e->id;
-        } else if (score > best_sc[nbest - 1u]) {
-            size_t pos = nbest - 1u;
-            while (pos > 0 && best_sc[pos - 1u] < score) {
-                best_sc[pos] = best_sc[pos - 1u];
-                best_id[pos] = best_id[pos - 1u];
-                pos--;
-            }
-            best_sc[pos] = score;
-            best_id[pos] = e->id;
+    if (!used_tri) {
+        for (uint32_t i = cnt; i > 0; i--) {
+            mem_find_ex_consider(&es[i - 1u], query, q0l, q0u, terms, tlens, tc0l, tc0u,
+                                 t_could_kind, nterms, filter_proj, pf_canon, pf_hash,
+                                 scope_filter, include_stale, best_id, best_sc, &nbest, max_out);
         }
     }
 
     for (size_t i = 0; i < nbest; i++) out_ids[i] = best_id[i];
-    if (need_lock) store_unlock(s);
+    if (need_lock && lock_held) store_unlock(s);
     return nbest;
 }
 
@@ -1547,16 +2438,18 @@ bool store_mem_catalog_ex(Store *s, const char *project_filter, int scope_filter
     if (!s || !out) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
+    bool lock_held = s->batch_locked;
     if (need_lock) {
         if (!store_lock(s, LOCK_SH)) return false;
-        if (!store_mem_sync_locked(s, &holds_ex)) {
-            store_unlock(s);
+        lock_held = true;
+        if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+            if (lock_held) store_unlock(s);
             return false;
         }
     }
     uint32_t cnt = safe_mem_count(s);
     if (!s->mem_map) {
-        if (need_lock) store_unlock(s);
+        if (need_lock && lock_held) store_unlock(s);
         return false;
     }
 
@@ -1617,7 +2510,7 @@ bool store_mem_catalog_ex(Store *s, const char *project_filter, int scope_filter
         }
     }
 
-    if (need_lock) store_unlock(s);
+    if (need_lock && lock_held) store_unlock(s);
     return ok;
 }
 
@@ -1673,9 +2566,14 @@ bool store_mem_mark_reviewed(Store *s, uint64_t id) {
     if (!s || s->read_only || id == 0 || s->mem_log_fd < 0) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = true;
+    bool lock_held = s->batch_locked;
     if (need_lock) {
         if (!store_lock(s, LOCK_EX)) return false;
-        if (!store_mem_sync_locked(s, &holds_ex)) { store_unlock(s); return false; }
+        lock_held = true;
+        if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+            if (lock_held) store_unlock(s);
+            return false;
+        }
     }
     MemIdxEntry *e = find_entry_mut_unlocked(s, id);
     bool ok = false;
@@ -1728,20 +2626,25 @@ bool store_mem_list_projects(Store *s, Buf *out) {
     if (!s || !out) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = s->batch_locked;
+    bool lock_held = s->batch_locked;
     if (need_lock) {
         if (!store_lock(s, LOCK_SH)) return false;
-        if (!store_mem_sync_locked(s, &holds_ex)) { store_unlock(s); return false; }
+        lock_held = true;
+        if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+            if (lock_held) store_unlock(s);
+            return false;
+        }
     }
     uint32_t cnt = safe_mem_count(s);
     if (!s->mem_map) {
-        if (need_lock) store_unlock(s);
+        if (need_lock && lock_held) store_unlock(s);
         return false;
     }
 
     typedef struct { char name[48]; uint64_t hash; uint32_t active; uint32_t pinned; } ProjCnt;
     size_t cap = 128u, len = 0;
     ProjCnt *arr = (ProjCnt *)calloc(cap, sizeof(ProjCnt));
-    if (!arr) { if (need_lock) store_unlock(s); return false; }
+    if (!arr) { if (need_lock && lock_held) store_unlock(s); return false; }
 
     const MemIdxEntry *es = mem_entries(s);
     for (uint32_t i = 0; i < cnt; i++) {
@@ -1786,7 +2689,7 @@ bool store_mem_list_projects(Store *s, Buf *out) {
                      arr[i].name, arr[i].active, arr[i].pinned);
     }
     free(arr);
-    if (need_lock) store_unlock(s);
+    if (need_lock && lock_held) store_unlock(s);
     return true;
 }
 

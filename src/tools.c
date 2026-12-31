@@ -611,6 +611,7 @@ bool tools_execute_ex(Store *s, const CompactCfg *cfg,
         if (lim < 1) lim = 10;
         if (lim > 64) lim = 64;
         uint64_t ids[64];
+        (void)store_mem_tri_ensure(s);
         size_t n = store_mem_find(s, query, false, ids, (size_t)lim);
         if (n == 0) {
             buf_append_str(out, "(no matching active memories)");

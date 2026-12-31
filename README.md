@@ -158,7 +158,7 @@ curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 git clone --depth 1 https://github.com/JuanCG13/zaiq.git
 cd zaiq
 make && make install                 # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
-make test && make asan               # runs 23 unit + loopback E2E + ASan/UBSan/LSan tests
+make test && make asan               # runs 24 unit + loopback E2E + ASan/UBSan/LSan tests
 make stress && make stress-asan      # runs 7-workload enterprise stress + ASan/LSan torture suite
 make stress-tsan                     # runs 7-workload enterprise stress under ThreadSanitizer
 make stress-5yr                      # runs 5-year aging, giant monorepo & security fuzzing lab
@@ -200,7 +200,7 @@ All state lives inside `--dir` (default `.zaiq/`) in transparent, git-friendly a
 
 | File | Role |
 | :--- | :--- |
-| `mem.jsonl` + `mem.idx` | Append-only UTF-8 memory log + `mmap(MAP_SHARED)` fixed pointer index; `mem_get` runs a single `pread()`. Same `key` supersedes prior versions (`stale`). |
+| `mem.jsonl` + `mem.idx` + `mem.tri` | Append-only UTF-8 memory log + `mmap(MAP_SHARED)` O(1) pointer index (`pread()` in ~2 µs) + derived `mmap` inverted trigram sidecar (`mem.tri`) with hot-delta LSM search (`1.47 µs` p50 at 10K · `7 µs` miss / `112 µs` hit at 2M records). Same `key` supersedes prior versions (`stale`). |
 | `blobs.log` + `blobs.idx` | Outputs exceeding `--blob-thresh` (default `2048 B`) externalize automatically into `B<id>` pointers with head+tail stubs. |
 | `session.jsonl` | Append-only turn/metadata/roll log with torn-tail repair on open for instant `--resume` and interrupted-request recovery. |
 | `images/` | Content-hashed (`fnv1a64`) deduplicated image attachments for `Ctrl+V` / drag-and-drop / `/image`. |
@@ -269,11 +269,12 @@ Measured with `./build/zaiq bench --n 10000` (gcc `-O3 -march=native`, Linux x86
 
 | Operation | Sample Size | p50 Latency | p99 Latency | Throughput |
 | :--- | ---: | ---: | ---: | ---: |
-| `mem_put` (JSONL append + `mmap` idx) | 10,000 | **7.05 µs** | 19.28 µs | 109,161 ops/s |
-| `mem_get` (`mmap` O(1) + `pread`) | 10,000 | **2.31 µs** | 3.35 µs | 280,328 ops/s |
-| `mem_find` (`mmap` linear scan) | 200 | **1.01 ms** | 1.60 ms | 939 ops/s |
-| `mem_rebuild` (10k JSONL -> `.idx`) | 10,000 | **46.00 ms** total | — | — |
-| `compact_workmem` (≤5K deterministic) | 500 | **49.94 µs** | 85.63 µs | 18,809 ops/s |
+| `mem_put` (JSONL append + `mmap` idx) | 10,000 | **7.61 µs** | 15.30 µs | 102,682 ops/s |
+| `mem_get` (`mmap` O(1) + `pread`) | 10,000 | **2.38 µs** | 3.35 µs | 268,788 ops/s |
+| `mem_tri_build` (10k -> `mem.tri`) | 10,000 | **3.67 ms** total | — | — |
+| `mem_find` (`mem.tri` trigram `mmap`) | 200 | **1.47 µs** | 2.38 µs | 338,880 ops/s |
+| `mem_rebuild` (10k JSONL -> `.idx`) | 10,000 | **9.04 ms** total | — | — |
+| `compact_workmem` (≤5K deterministic) | 500 | **46.66 µs** | 80.74 µs | 19,821 ops/s |
 
 Run `make bench` or `make stress` on your own machine to reproduce.
 

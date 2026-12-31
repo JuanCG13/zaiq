@@ -4830,6 +4830,7 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strcmp(line, "/agents list") == 0 || strcmp(line, "/sub list") == 0 || strcmp(line, "/swarm list") == 0) {
                 uint64_t ids[16];
+                (void)store_mem_tri_ensure(&rt.store);
                 size_t found = store_mem_find(&rt.store, "subagent/", false, ids, 16);
                 for (size_t i = 0; i < found; i++) {
                     const MemIdxEntry *e = store_mem_entry(&rt.store, ids[i]);
@@ -4995,6 +4996,7 @@ static int cmd_chat(int argc, char **argv) {
                     continue;
                 }
                 uint64_t ids[16];
+                (void)store_mem_tri_ensure(&rt.store);
                 size_t found = store_mem_find(&rt.store, marg, false, ids, 16);
                 for (size_t i = 0; i < found; i++) {
                     const MemIdxEntry *e = store_mem_entry(&rt.store, ids[i]);
@@ -5368,6 +5370,7 @@ static int cmd_mem(int argc, char **argv) {
             uint64_t ids[64];
             const char *q = (strcmp(sub, "list") == 0) ? "" : query;
             const char *pfilter = use_global ? (all_projects ? NULL : cur_proj) : NULL;
+            if (!use_global && q && q[0]) (void)store_mem_tri_ensure(&s);
             size_t n = use_global
                 ? store_mem_find_ex(&s, q, pfilter, -1, include_stale, ids, lim)
                 : store_mem_find(&s, q, include_stale, ids, lim);
@@ -5729,6 +5732,11 @@ static int cmd_bench(int argc, char **argv) {
     print_lat("mem_get (pread)", lats, n, now_mono_ns() - tot0);
     buf_free(&raw);
 
+    uint64_t tri0 = now_mono_ns();
+    (void)store_mem_tri_ensure(&s);
+    uint64_t tri_ns = now_mono_ns() - tri0;
+    printf("  %-18s n=%-6zu total=%6.2f ms\n", "mem_tri_build", n, (double)tri_ns / 1e6);
+
     size_t find_n = 200;
     uint64_t hits[16];
     tot0 = now_mono_ns();
@@ -5737,7 +5745,7 @@ static int cmd_bench(int argc, char **argv) {
         store_mem_find(&s, "999", false, hits, 16);
         lats[i] = now_mono_ns() - t0;
     }
-    print_lat("mem_find (mmap)", lats, find_n, now_mono_ns() - tot0);
+    print_lat("mem_find (tri)", lats, find_n, now_mono_ns() - tot0);
 
     uint64_t rb0 = now_mono_ns();
     store_mem_rebuild(&s);
@@ -5777,8 +5785,8 @@ static int cmd_bench(int argc, char **argv) {
     free(ids);
 
     char p[4096];
-    const char *files[] = { "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx" };
-    for (size_t i = 0; i < 4; i++) {
+    const char *files[] = { "mem.jsonl", "mem.idx", "mem.tri", "blobs.log", "blobs.idx", ".store.lock" };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         if (path_join(p, sizeof(p), tmpdir, files[i])) unlink(p);
     }
     rmdir(tmpdir);
