@@ -27,10 +27,11 @@ LIB_SRC := src/core.c src/json.c src/store.c src/compact.c src/http.c src/tools.
 CLI_SRC := src/main.c
 TST_SRC := tests/test_harn.c
 STR_SRC := tests/stress_enterprise.c
+S5Y_SRC := tests/stress_5year.c
 
 LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h src/odd.h src/cron.h src/codegraph.h src/docs.h src/desktop.h src/desktop_assets.h
 
-.PHONY: all install uninstall test asan stress stress-asan stress-tsan bench clean
+.PHONY: all install uninstall test asan stress stress-asan stress-tsan stress-5yr bench clean
 
 all: $(BUILD)/zaiq
 
@@ -55,6 +56,12 @@ $(BUILD)/stress_enterprise_asan: $(LIB_SRC) $(STR_SRC) $(LIB_HDR) | $(BUILD)
 $(BUILD)/stress_enterprise_tsan: $(LIB_SRC) $(STR_SRC) $(LIB_HDR) | $(BUILD)
 	$(CC) $(TSAN_CFLAGS) -Isrc $(LIB_SRC) $(STR_SRC) -o $@
 
+$(BUILD)/stress_5year: $(LIB_SRC) $(S5Y_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc $(LIB_SRC) $(S5Y_SRC) -o $@ -lm
+
+$(BUILD)/stress_5year_asan: $(LIB_SRC) $(S5Y_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(DEBUG_CFLAGS) -Isrc $(LIB_SRC) $(S5Y_SRC) -o $@ -lm
+
 test: $(BUILD)/test_harn
 	./$(BUILD)/test_harn
 
@@ -69,6 +76,9 @@ stress-asan: $(BUILD)/stress_enterprise_asan
 
 stress-tsan: $(BUILD)/stress_enterprise_tsan
 	$(TSAN_ENV) ./$(BUILD)/stress_enterprise_tsan --quick
+
+stress-5yr: $(BUILD)/stress_5year
+	./$(BUILD)/stress_5year
 
 bench: $(BUILD)/zaiq
 	./$(BUILD)/zaiq bench --n 10000

@@ -15,7 +15,32 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SESSION_MAX_LOAD_BYTES (32u * 1024u * 1024u)
+#define SESSION_MAX_LOAD_BYTES  (32u * 1024u * 1024u)
+#define SESSION_PREFIX_MAX_LINE (4u * 1024u * 1024u)
+
+static bool buf_contains_lit(const char *hay, size_t hlen, const char *lit, size_t llen) {
+    if (!hay || !lit || llen == 0 || hlen < llen) return false;
+    if (llen == 1u) return memchr(hay, lit[0], hlen) != NULL;
+    char key = lit[1]; /* second char is rarer than leading '"' in JSON lines */
+    const char *p = hay + 1u;
+    const char *end = hay + hlen - (llen - 1u);
+    while (p <= end) {
+        const char *hit = (const char *)memchr(p, key, (size_t)(end - p + 1));
+        if (!hit) return false;
+        if (hit[-1] == lit[0] && memcmp(hit + 1, lit + 2, llen - 2u) == 0) return true;
+        p = hit + 1;
+    }
+    return false;
+}
+
+static bool prefix_line_candidate(const char *ldata, size_t llen) {
+    return buf_contains_lit(ldata, llen, "\"pinned\":1", 10u) ||
+           buf_contains_lit(ldata, llen, "\"pinned\":true", 13u) ||
+           buf_contains_lit(ldata, llen, "\"type\":\"meta\"", 13u) ||
+           buf_contains_lit(ldata, llen, "\"pinned\": 1", 11u) ||
+           buf_contains_lit(ldata, llen, "\"pinned\": true", 14u) ||
+           buf_contains_lit(ldata, llen, "\"type\": \"meta\"", 14u);
+}
 
 bool session_valid_id(const char *id) {
     if (!id || !id[0]) return false;
@@ -405,7 +430,7 @@ static void session_load_apply_line(const char *ldata, size_t llen, Arena *a, Tu
                                     char *odd_path, size_t odd_cap,
                                     TokenCalib *calib,
                                     uint64_t *in_tok_out, uint64_t *out_tok_out,
-                                    uint32_t *goal_iters_out) {
+                                    uint32_t *goal_iters_out, bool prefix_only) {
     arena_reset(a);
     const JsonVal *v = json_parse(ldata, llen, a, NULL);
     if (!v || v->type != JSON_OBJ) return;
@@ -428,9 +453,10 @@ static void session_load_apply_line(const char *ldata, size_t llen, Arena *a, Tu
         if (out_tok_out)    *out_tok_out = (uint64_t)json_get_i64(v, "out_tok", 0);
         if (goal_iters_out) *goal_iters_out = (uint32_t)json_get_i64(v, "goal_iters", 0);
     } else if (strcmp(type, "turn") == 0) {
+        bool pinned = json_get_bool(v, "pinned", false);
+        if (prefix_only && !pinned) return;
         int64_t tid = json_get_i64(v, "turn_id", 0);
         int64_t role_i = json_get_i64(v, "role", (int64_t)TURN_USER);
-        bool pinned = json_get_bool(v, "pinned", false);
         uint64_t bid = (uint64_t)json_get_i64(v, "blob_id", 0);
         const char *content = json_get_str(v, "content", "");
         const char *summary = json_get_str(v, "summary", "");
@@ -446,7 +472,7 @@ static void session_load_apply_line(const char *ldata, size_t llen, Arena *a, Tu
             turns->items[turns->len - 1u].turn_id = (uint32_t)tid;
             if ((uint32_t)tid >= turns->next_id) turns->next_id = (uint32_t)tid + 1u;
         }
-    } else if (strcmp(type, "roll") == 0) {
+    } else if (!prefix_only && strcmp(type, "roll") == 0) {
         turns_retain_pinned(turns);
         const char *sum = json_get_str(v, "summary", "");
         if (sum && sum[0]) {
@@ -485,13 +511,72 @@ bool session_load(const Session *sess, TurnList *turns,
     Arena a;
     arena_init(&a, 16384u);
 
-    bool skip_first = (start_off > 0);
-    uint64_t off = start_off;
-    uint64_t end_off = start_off + (uint64_t)load_sz;
     bool read_ok = true;
+    uint64_t tail_start = 0;
 
-    while (off < end_off) {
-        size_t want = (size_t)((end_off - off) > (uint64_t)CHUNK_SZ ? (uint64_t)CHUNK_SZ : (end_off - off));
+    /* Pass 1 (O(1) RAM): When session exceeds 32 MiB, stream the prefix [0..straddling line]
+     * and preserve all pinned turns & latest meta before replaying the 32 MiB tail. */
+    if (start_off > 0) {
+        uint64_t off = 0;
+        uint64_t line_start = 0;
+        bool oversized = false;
+        while (off < fsz && line_start < start_off) {
+            uint64_t chunk_base = off;
+            size_t want = (size_t)((fsz - off) > (uint64_t)CHUNK_SZ ? (uint64_t)CHUNK_SZ : (fsz - off));
+            ssize_t got = pread_all_fd(sess->fd, chunk, want, off);
+            if (got < 0) { read_ok = false; break; }
+            if (got == 0) break;
+            off += (uint64_t)got;
+
+            size_t p = 0;
+            while (p < (size_t)got) {
+                const char *nl = (const char *)memchr(chunk + p, '\n', (size_t)got - p);
+                size_t seg = nl ? (size_t)(nl - (chunk + p)) : ((size_t)got - p);
+                if (!oversized && seg > 0) {
+                    if (line.len + seg > SESSION_PREFIX_MAX_LINE) {
+                        oversized = true;
+                        buf_clear(&line);
+                    } else if (!buf_append(&line, chunk + p, seg)) {
+                        read_ok = false;
+                        break;
+                    }
+                }
+                if (nl) {
+                    if (!oversized && line.len > 0 && prefix_line_candidate(line.data, line.len)) {
+                        session_load_apply_line(line.data, line.len, &a, turns,
+                                                objective, obj_cap, odd_path, odd_cap,
+                                                calib, in_tok_out, out_tok_out, goal_iters_out,
+                                                true);
+                    }
+                    buf_clear(&line);
+                    oversized = false;
+                    p += seg + 1u;
+                    line_start = chunk_base + (uint64_t)p;
+                    if (line_start >= start_off) break;
+                } else {
+                    p += seg;
+                }
+            }
+            if (!read_ok) break;
+        }
+        if (read_ok && line_start < start_off) {
+            if (!oversized && line.len > 0 && prefix_line_candidate(line.data, line.len)) {
+                session_load_apply_line(line.data, line.len, &a, turns,
+                                        objective, obj_cap, odd_path, odd_cap,
+                                        calib, in_tok_out, out_tok_out, goal_iters_out,
+                                        true);
+            }
+            tail_start = fsz;
+        } else {
+            tail_start = line_start;
+        }
+        buf_clear(&line);
+    }
+
+    /* Pass 2: Full replay of the bounded tail [tail_start .. fsz). */
+    uint64_t off = tail_start;
+    while (read_ok && off < fsz) {
+        size_t want = (size_t)((fsz - off) > (uint64_t)CHUNK_SZ ? (uint64_t)CHUNK_SZ : (fsz - off));
         ssize_t got = pread_all_fd(sess->fd, chunk, want, off);
         if (got < 0) { read_ok = false; break; }
         if (got == 0) break;
@@ -501,16 +586,15 @@ bool session_load(const Session *sess, TurnList *turns,
         while (p < (size_t)got) {
             const char *nl = (const char *)memchr(chunk + p, '\n', (size_t)got - p);
             size_t seg = nl ? (size_t)(nl - (chunk + p)) : ((size_t)got - p);
-            if (!skip_first && seg > 0) {
+            if (seg > 0) {
                 if (!buf_append(&line, chunk + p, seg)) { read_ok = false; break; }
             }
             if (nl) {
-                if (skip_first) {
-                    skip_first = false;
-                } else if (line.len > 0) {
+                if (line.len > 0) {
                     session_load_apply_line(line.data, line.len, &a, turns,
                                             objective, obj_cap, odd_path, odd_cap,
-                                            calib, in_tok_out, out_tok_out, goal_iters_out);
+                                            calib, in_tok_out, out_tok_out, goal_iters_out,
+                                            false);
                     buf_clear(&line);
                 }
                 p += seg + 1u;
@@ -518,12 +602,12 @@ bool session_load(const Session *sess, TurnList *turns,
                 p += seg;
             }
         }
-        if (!read_ok) break;
     }
-    if (read_ok && !skip_first && line.len > 0) {
+    if (read_ok && line.len > 0) {
         session_load_apply_line(line.data, line.len, &a, turns,
                                 objective, obj_cap, odd_path, odd_cap,
-                                calib, in_tok_out, out_tok_out, goal_iters_out);
+                                calib, in_tok_out, out_tok_out, goal_iters_out,
+                                false);
     }
 
     (void)flock(sess->fd, LOCK_UN);
@@ -660,11 +744,19 @@ static bool sess_rec_valid(const SessionMetaRec *r) {
     return true;
 }
 
-/* Fail-closed read: ONLY ENOENT returns true with *count_out=0; corrupt/non-0600/wrong-version fails closed! */
-static bool reg_read_locked(int zfd, SessionMetaRec *recs, size_t *count_out) {
+/* Fail-closed read with exact-size allocation + single bulk pread (avoids 4 MB calloc & N syscalls). */
+static bool reg_read_locked_alloc(int zfd, SessionMetaRec **recs_out, size_t *count_out, size_t extra_slots) {
+    *recs_out = NULL;
     *count_out = 0;
     int fd = openat(zfd, "sessions.idx", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return (errno == ENOENT);
+    if (fd < 0) {
+        if (errno != ENOENT) return false;
+        if (extra_slots > 0) {
+            *recs_out = (SessionMetaRec *)calloc(extra_slots, sizeof(SessionMetaRec));
+            if (!*recs_out) return false;
+        }
+        return true;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         (st.st_mode & 0077u) != 0 || st.st_size < (off_t)sizeof(SessionIdxHeader)) {
@@ -683,19 +775,61 @@ static bool reg_read_locked(int zfd, SessionMetaRec *recs, size_t *count_out) {
         close(fd);
         return false;
     }
-    /* S37-R2-B2: Fail closed on ANY invalid record (never silently drop/wipe on next write!). */
-    for (uint32_t i = 0; i < hdr.count; i++) {
-        SessionMetaRec r;
-        uint64_t off = (uint64_t)sizeof(hdr) + (uint64_t)i * (uint64_t)sizeof(r);
-        if (pread_all_fd(fd, &r, sizeof(r), off) != (ssize_t)sizeof(r) || !sess_rec_valid(&r)) {
+    size_t alloc_n = (size_t)hdr.count + extra_slots;
+    if (alloc_n == 0) {
+        close(fd);
+        return true;
+    }
+    SessionMetaRec *recs = (SessionMetaRec *)calloc(alloc_n, sizeof(SessionMetaRec));
+    if (!recs) {
+        close(fd);
+        return false;
+    }
+    if (hdr.count > 0) {
+        size_t rbytes = (size_t)hdr.count * sizeof(SessionMetaRec);
+        if (pread_all_fd(fd, recs, rbytes, sizeof(hdr)) != (ssize_t)rbytes) {
+            free(recs);
             close(fd);
             return false;
         }
-        recs[i] = r;
+        /* S37-R2-B2: Fail closed on ANY invalid record (never silently drop/wipe on next write!). */
+        for (uint32_t i = 0; i < hdr.count; i++) {
+            if (!sess_rec_valid(&recs[i])) {
+                free(recs);
+                close(fd);
+                return false;
+            }
+        }
     }
     close(fd);
+    *recs_out = recs;
     *count_out = hdr.count;
     return true;
+}
+
+static void unlink_session_jsonl(const char *id, const char *store_dir_opt,
+                                 const char *rec_store_dir, const char *rec_cwd) {
+    if (!id || !session_valid_id(id) || strcmp(id, "default") == 0) return;
+    char resolved_sd[1024] = {0};
+    const char *del_sd = (store_dir_opt && store_dir_opt[0]) ? store_dir_opt : NULL;
+    if (!del_sd && rec_store_dir && rec_store_dir[0]) {
+        if (rec_store_dir[0] == '/') del_sd = rec_store_dir;
+        else if (rec_cwd && rec_cwd[0] && path_join(resolved_sd, sizeof(resolved_sd), rec_cwd, rec_store_dir)) del_sd = resolved_sd;
+        /* S41-B3: Never resolve a relative rec_store_dir (e.g. ".zaiq") against an unrelated process CWD when rec_cwd is empty. */
+    }
+    if (!del_sd) return;
+    int dfd = open_leaf_dir_nofollow(del_sd, false, 0755);
+    if (dfd < 0) return;
+    int ssfd = openat(dfd, "sessions", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(dfd);
+    if (ssfd < 0) return;
+    char fn[80];
+    snprintf(fn, sizeof(fn), "%s.jsonl", id);
+    struct stat st;
+    if (fstatat(ssfd, fn, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+        (void)unlinkat(ssfd, fn, 0);
+    }
+    close(ssfd);
 }
 
 static bool reg_write_locked(int zfd, const SessionMetaRec *recs, size_t count) {
@@ -800,11 +934,10 @@ bool session_reg_list(const char *home_dir, const char *cwd_filter, const char *
     int zerr = 0;
     int zfd = open_zaiq_home_dir(home_dir, false, &zerr);
     if (zfd < 0) return (zerr == ENOENT);
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     int lfd = reg_lock_open_sh(zfd);
     size_t n = 0;
-    bool ok = reg_read_locked(zfd, all, &n);
+    bool ok = reg_read_locked_alloc(zfd, &all, &n, 0u);
     if (lfd >= 0) close(lfd);
     close(zfd);
     if (!ok) { free(all); return false; }
@@ -825,11 +958,10 @@ bool session_reg_get(const char *home_dir, const char *id, SessionMetaRec *out) 
     if (!session_valid_id(id) || !out) return false;
     int zfd = open_zaiq_home_dir(home_dir, false, NULL);
     if (zfd < 0) return false;
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     int lfd = reg_lock_open_sh(zfd);
     size_t n = 0;
-    bool ok = reg_read_locked(zfd, all, &n);
+    bool ok = reg_read_locked_alloc(zfd, &all, &n, 0u);
     if (lfd >= 0) close(lfd);
     close(zfd);
     bool found = false;
@@ -859,18 +991,34 @@ bool session_reg_create(const char *home_dir, const char *cwd, const char *store
     int lfd = reg_lock_open(zfd);
     if (lfd < 0) { close(zfd); return false; }
 
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(lfd); close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     size_t n = 0;
-    if (!reg_read_locked(zfd, all, &n)) {
-        free(all);
+    if (!reg_read_locked_alloc(zfd, &all, &n, 1u)) {
         close(lfd);
         close(zfd);
         return false;
     }
 
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(all[i].id, id) == 0) {
+            if (!random_hex_token(hex, 6u)) { free(all); close(lfd); close(zfd); return false; }
+            snprintf(id, sizeof(id), "c_%s", hex);
+            break;
+        }
+    }
+
+    SessionMetaRec evicted;
+    bool has_evicted = false;
     if (n >= SESS_MAX_RECS) {
         qsort(all, n, sizeof(SessionMetaRec), cmp_sess_desc);
+        if ((all[n - 1u].flags & SESS_FLAG_PINNED) != 0) {
+            free(all);
+            close(lfd);
+            close(zfd);
+            return false;
+        }
+        evicted = all[n - 1u];
+        has_evicted = true;
         n = SESS_MAX_RECS - 1u;
     }
 
@@ -899,6 +1047,10 @@ bool session_reg_create(const char *home_dir, const char *cwd, const char *store
     all[n++] = rec;
     bool ok = reg_write_locked(zfd, all, n);
     free(all);
+    if (ok && has_evicted) {
+        /* S41-B3: Unlink evicted orphan while holding sessions.lock to prevent concurrent re-register TOCTOU. */
+        unlink_session_jsonl(evicted.id, NULL, evicted.store_dir, evicted.cwd);
+    }
     close(lfd);
     close(zfd);
     if (ok && out) *out = rec;
@@ -915,16 +1067,16 @@ bool session_reg_touch(const char *home_dir, const char *id, const char *cwd_opt
     int lfd = reg_lock_open(zfd);
     if (lfd < 0) { close(zfd); return false; }
 
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(lfd); close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     size_t n = 0;
-    if (!reg_read_locked(zfd, all, &n)) {
-        free(all);
+    if (!reg_read_locked_alloc(zfd, &all, &n, 1u)) {
         close(lfd);
         close(zfd);
         return false;
     }
 
+    SessionMetaRec evicted;
+    bool has_evicted = false;
     size_t idx = n;
     for (size_t i = 0; i < n; i++) {
         if (strcmp(all[i].id, id) == 0) { idx = i; break; }
@@ -932,6 +1084,14 @@ bool session_reg_touch(const char *home_dir, const char *id, const char *cwd_opt
     if (idx == n) {
         if (n >= SESS_MAX_RECS) {
             qsort(all, n, sizeof(SessionMetaRec), cmp_sess_desc);
+            if ((all[n - 1u].flags & SESS_FLAG_PINNED) != 0) {
+                free(all);
+                close(lfd);
+                close(zfd);
+                return false;
+            }
+            evicted = all[n - 1u];
+            has_evicted = true;
             n = SESS_MAX_RECS - 1u;
             idx = n;
         }
@@ -953,6 +1113,10 @@ bool session_reg_touch(const char *home_dir, const char *id, const char *cwd_opt
 
     bool ok = sess_rec_valid(r) && reg_write_locked(zfd, all, n);
     free(all);
+    if (ok && has_evicted) {
+        /* S41-B3: Unlink evicted orphan while holding sessions.lock to prevent concurrent re-register TOCTOU. */
+        unlink_session_jsonl(evicted.id, NULL, evicted.store_dir, evicted.cwd);
+    }
     close(lfd);
     close(zfd);
     return ok;
@@ -969,11 +1133,9 @@ bool session_reg_rename(const char *home_dir, const char *id, const char *new_ti
     int lfd = reg_lock_open(zfd);
     if (lfd < 0) { close(zfd); return false; }
 
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(lfd); close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     size_t n = 0;
-    if (!reg_read_locked(zfd, all, &n)) {
-        free(all);
+    if (!reg_read_locked_alloc(zfd, &all, &n, 0u)) {
         close(lfd);
         close(zfd);
         return false;
@@ -1001,11 +1163,9 @@ bool session_reg_pin(const char *home_dir, const char *id, bool pinned) {
     int lfd = reg_lock_open(zfd);
     if (lfd < 0) { close(zfd); return false; }
 
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(lfd); close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     size_t n = 0;
-    if (!reg_read_locked(zfd, all, &n)) {
-        free(all);
+    if (!reg_read_locked_alloc(zfd, &all, &n, 0u)) {
         close(lfd);
         close(zfd);
         return false;
@@ -1033,11 +1193,9 @@ bool session_reg_delete(const char *home_dir, const char *id, const char *store_
     int lfd = reg_lock_open(zfd);
     if (lfd < 0) { close(zfd); return false; }
 
-    SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
-    if (!all) { close(lfd); close(zfd); return false; }
+    SessionMetaRec *all = NULL;
     size_t n = 0;
-    if (!reg_read_locked(zfd, all, &n)) {
-        free(all);
+    if (!reg_read_locked_alloc(zfd, &all, &n, 0u)) {
         close(lfd);
         close(zfd);
         return false;
@@ -1057,28 +1215,9 @@ bool session_reg_delete(const char *home_dir, const char *id, const char *store_
     }
     bool ok = found && reg_write_locked(zfd, all, out_n);
     free(all);
+    if (ok) unlink_session_jsonl(id, store_dir_opt, sdir, scwd);
     close(lfd);
     close(zfd);
-
-    char resolved_sd[1024] = {0};
-    const char *del_sd = (store_dir_opt && store_dir_opt[0]) ? store_dir_opt : NULL;
-    if (!del_sd && sdir[0]) {
-        if (sdir[0] == '/' || !scwd[0]) del_sd = sdir;
-        else if (path_join(resolved_sd, sizeof(resolved_sd), scwd, sdir)) del_sd = resolved_sd;
-    }
-    if (ok && del_sd && strcmp(id, "default") != 0) {
-        int dfd = open_leaf_dir_nofollow(del_sd, false, 0755);
-        if (dfd >= 0) {
-            int ssfd = openat(dfd, "sessions", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            close(dfd);
-            if (ssfd >= 0) {
-                char fn[80];
-                snprintf(fn, sizeof(fn), "%s.jsonl", id);
-                (void)unlinkat(ssfd, fn, 0);
-                close(ssfd);
-            }
-        }
-    }
     return ok;
 }
 

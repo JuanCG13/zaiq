@@ -94,6 +94,13 @@ typedef struct {
     uint64_t mem_validated_gen;
     uint64_t mem_log_size;
 
+    /* In-memory O(1) open-addressing (project, key) -> latest 1-based entry index cache */
+    uint32_t *mem_key_ht;
+    uint32_t  mem_key_ht_cap;
+    uint32_t  mem_key_ht_used;
+    uint32_t  mem_key_ht_cnt;
+    uint64_t  mem_key_ht_gen;
+
     int      blob_log_fd;
     int      blob_idx_fd;
     void    *blob_map;

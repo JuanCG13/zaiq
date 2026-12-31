@@ -5,7 +5,7 @@
 
 #define SESS_IDX_MAGIC   0x5A534958u /* "ZSIX" */
 #define SESS_IDX_VERSION 2u
-#define SESS_MAX_RECS    512u
+#define SESS_MAX_RECS    4096u
 
 #define SESS_FLAG_PINNED (1u << 0)
 #define SESS_FLAG_LEGACY (1u << 1)

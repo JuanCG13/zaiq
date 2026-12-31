@@ -5439,6 +5439,363 @@ static void test_multichat_and_desktop(void) {
     g_pass++;
 }
 
+static void test_s41_5yr_hardening(void) {
+    char tmp[] = "/tmp/zaiq_s41_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp s41");
+
+    /* 1. Store O(1) mem_key_ht cross-process supersede + streaming rebuild + torn-tail truncation + fast_ci_has */
+    {
+        char sdir[320];
+        snprintf(sdir, sizeof(sdir), "%s/s41_store", tmp);
+        Store s1, s2;
+        CHECK(store_open(&s1, sdir) && store_open(&s2, sdir), "S41: open s1 & s2");
+        for (int i = 0; i < 120; i++) {
+            char k[32], t[64];
+            snprintf(k, sizeof(k), "topic/%02d", i % 15);
+            snprintf(t, sizeof(t), "MixedCase Title %d", i);
+            const char *proj = (i & 1) ? "org/alpha" : "org/beta";
+            CHECK(store_mem_put_ex(&s1, MEM_KIND_DECISION, k, t, "payload body", "ref.c",
+                                   proj, MEM_SCOPE_PROJECT, 0u, 1767225600ULL + (uint64_t)i) > 0,
+                  "S41: seed 120 keyed memories");
+            if ((i % 20) == 0) {
+                CHECK(store_mem_put_ex(&s1, MEM_KIND_NOTE, "", "Unkeyed note", "body", "",
+                                       proj, MEM_SCOPE_PROJECT, 0u, 0u) > 0,
+                      "S41: seed unkeyed note");
+            }
+        }
+        /* Cross-process / dual-handle supersede on same (project, key): s2 writes, then s1 catches up via mem_key_ht_sync! */
+        uint64_t id_s2 = store_mem_put_ex(&s2, MEM_KIND_DECISION, "topic/00", "From S2", "b2", "",
+                                          "org/beta", MEM_SCOPE_PROJECT, 0u, 1767226000ULL);
+        uint64_t id_s1 = store_mem_put_ex(&s1, MEM_KIND_DECISION, "topic/00", "From S1 Latest", "b1", "",
+                                          "org/beta", MEM_SCOPE_PROJECT, 0u, 1767226001ULL);
+        CHECK(id_s2 > 0 && id_s1 == id_s2 + 1u, "S41: cross-handle supersede ids monotonic");
+        MemIdxEntry es2, es1;
+        CHECK(store_mem_read_entry(&s1, id_s2, &es2) && (es2.flags & MEM_FLAG_STALE) != 0 &&
+              store_mem_read_entry(&s1, id_s1, &es1) && (es1.flags & MEM_FLAG_STALE) == 0,
+              "S41: mem_key_ht_sync marks cross-handle superseded entry stale");
+
+        uint32_t cnt_before = store_mem_count(&s1);
+        uint32_t active_before = 0;
+        for (uint32_t i = 0; i < cnt_before; i++) {
+            const MemIdxEntry *e = store_mem_at(&s1, i);
+            if (e && !(e->flags & MEM_FLAG_STALE)) active_before++;
+        }
+
+        /* Append torn trailing partial line; S41-B1 probe: failing ftruncate MUST return false without wiping mem.jsonl! */
+        const char *torn = "{\"id\":9999,\"key\":\"torn_partial_no_nl\"";
+        CHECK(pwrite(s1.mem_log_fd, torn, strlen(torn), (off_t)s1.mem_log_size) == (ssize_t)strlen(torn),
+              "S41: inject torn trailing JSONL line");
+        {
+            int saved_fd = s1.mem_log_fd;
+            int ro_fd = open(s1.mem_log_path, O_RDONLY | O_CLOEXEC);
+            CHECK(ro_fd >= 0, "S41-B1: open O_RDONLY mem.jsonl fd to force ftruncate error");
+            struct stat st_pre, st_post;
+            CHECK(fstat(saved_fd, &st_pre) == 0 && st_pre.st_size > 0, "S41-B1: non-empty mem.jsonl before probe");
+            s1.mem_log_fd = ro_fd;
+            CHECK(!store_mem_rebuild(&s1), "S41-B1: store_mem_rebuild fails closed when ftruncate fails");
+            CHECK(fstat(saved_fd, &st_post) == 0 && st_post.st_size == st_pre.st_size,
+                  "S41-B1: failed rebuild did NOT wipe mem.jsonl");
+            close(ro_fd);
+            s1.mem_log_fd = saved_fd;
+        }
+        CHECK(store_mem_rebuild(&s1), "S41: streaming store_mem_rebuild succeeds");
+        uint32_t cnt_after = store_mem_count(&s1);
+        uint32_t active_after = 0;
+        for (uint32_t i = 0; i < cnt_after; i++) {
+            const MemIdxEntry *e = store_mem_at(&s1, i);
+            if (e && !(e->flags & MEM_FLAG_STALE)) active_after++;
+        }
+        CHECK(cnt_after == cnt_before && active_after == active_before,
+              "S41: streaming rebuild preserves exact count & active/stale parity and strips torn tail");
+
+        /* Mixed-case exact key + substring find */
+        uint64_t fids[8];
+        CHECK(store_mem_find_ex(&s1, "TOPIC/00", "org/beta", -1, false, fids, 8u) == 1u && fids[0] == id_s1,
+              "S41: fast_ci_has + first-byte key check finds exact mixed-case latest entry");
+        CHECK(store_mem_find_ex(&s1, "nonexistent_s41_xyz", NULL, -1, false, fids, 8u) == 0u,
+              "S41: global miss returns 0");
+
+        store_close(&s2);
+        store_close(&s1);
+    }
+
+    /* 2. CodeGraph CG_HDR_FLAG_TRUNCATED + fast_ci_prefix/substr + oversized query safety */
+    {
+        char repo[320], gstore[320], rf[380];
+        snprintf(repo, sizeof(repo), "%s/s41_repo", tmp);
+        snprintf(gstore, sizeof(gstore), "%s/s41_gstore", tmp);
+        mkdir_p(repo); mkdir_p(gstore);
+        snprintf(rf, sizeof(rf), "%s/mod.c", repo);
+        const char *src = "int ZaiqFastKernelAlpha(int x) { return ZaiqHelperBeta(x); }\nint ZaiqHelperBeta(int y) { return y + 1; }\n";
+        CHECK(atomic_write_file(rf, src, strlen(src)), "S41: write mod.c");
+        CodeGraph cg; codegraph_init(&cg);
+        CgBuildStats bs;
+        CHECK(codegraph_build(&cg, repo, gstore, false, NULL, &bs, NULL, 0) &&
+              !bs.truncated && (cg.hdr->flags & CG_HDR_FLAG_TRUNCATED) == 0,
+              "S41: clean repo builds with truncated=false");
+        Buf out; buf_init(&out);
+        CHECK(codegraph_find(&cg, "zaiqfastkernelalpha", NULL, 5u, true, &out) &&
+              strstr(out.data, "ZaiqFastKernelAlpha") != NULL,
+              "S41: fast_ci exact mixed-case match");
+        buf_clear(&out);
+        CHECK(codegraph_find(&cg, "kernelalpha", NULL, 5u, true, &out) &&
+              strstr(out.data, "ZaiqFastKernelAlpha") != NULL,
+              "S41: fast_ci substring match");
+        buf_clear(&out);
+        char huge_q[96];
+        memset(huge_q, 'a', sizeof(huge_q) - 1u);
+        huge_q[sizeof(huge_q) - 1u] = '\0';
+        CHECK(codegraph_find(&cg, huge_q, NULL, 5u, true, &out) && strcmp(out.data, "[]") == 0,
+              "S41: oversized query >= 64B returns [] safely");
+        buf_clear(&out);
+        CHECK(codegraph_refs(&cg, "helperbeta", 1, true, &out) &&
+              strstr(out.data, "ZaiqFastKernelAlpha") != NULL,
+              "S41: codegraph_refs fast_ci_substr fallback finds caller");
+        buf_free(&out);
+        codegraph_close(&cg);
+    }
+
+    /* 3. Session >32 MiB zero-loss prefix scan + SESS_MAX_RECS eviction orphan cleanup + symlink/all-pinned safety */
+    {
+        char shome[200], sstore[200];
+        snprintf(shome, sizeof(shome), "%s/s41_shome", tmp);
+        snprintf(sstore, sizeof(sstore), "%s/s41_sstore", tmp);
+        mkdir_p(shome); mkdir_p(sstore);
+
+        Session s;
+        CHECK(session_open_chat(&s, sstore, "c_over32mb"), "S41: open >32MB session");
+        TurnMsg p1 = { .turn_id = 1, .role = TURN_USER, .content = "DAY1_PIN_ONE", .summary_ptr = "p1", .pinned = true };
+        TurnMsg p2 = { .turn_id = 2, .role = TURN_ASSISTANT, .content = "DAY1_PIN_TWO", .summary_ptr = "p2", .pinned = true };
+        TurnMsg fp = { .turn_id = 3, .role = TURN_USER, .content = "unpinned mentioning \"pinned\":1 in body", .summary_ptr = "fp", .pinned = false };
+        CHECK(session_append_turn(&s, &p1) && session_append_turn(&s, &p2) && session_append_turn(&s, &fp),
+              "S41: append Day-1 pins + false-positive unpinned turn");
+        CHECK(session_append_meta(&s, "Day-1 Long Objective", "odd/tasks/day1.md", 3.4, 12345ULL, 6789ULL, 42u),
+              "S41: append Day-1 meta");
+        /* Write ~33 MiB of unpinned turns in a single bulk loop (fast buffered writes) */
+        char line4k[4300];
+        char payload[4001];
+        memset(payload, 'Z', sizeof(payload) - 1u);
+        payload[sizeof(payload) - 1u] = '\0';
+        int ll = snprintf(line4k, sizeof(line4k),
+                          "{\"type\":\"turn\",\"turn_id\":100,\"role\":0,\"pinned\":0,\"blob_id\":0,\"content\":\"%s\",\"summary\":\"s\",\"tool_call_id\":\"\",\"tool_name\":\"\",\"tool_calls\":\"\"}\n",
+                          payload);
+        CHECK(ll > 4000, "S41: build 4KB turn line");
+        CHECK(lseek(s.fd, 0, SEEK_END) >= 0, "S41: seek to end after pwrite-based appends");
+        for (int i = 0; i < 8400; i++) {
+            CHECK(write_all_fd(s.fd, line4k, (size_t)ll), "S41: bulk append unpinned turn");
+        }
+        CHECK(session_append_roll(&s, 9u, "[ROLL] latest tail checkpoint"), "S41: append tail roll");
+
+        TurnList tl; turns_init(&tl);
+        char obj[128] = {0}, oddp[128] = {0};
+        TokenCalib cal; calib_init(&cal);
+        uint64_t tin = 0, tout = 0; uint32_t git = 0;
+        CHECK(session_load(&s, &tl, obj, sizeof(obj), oddp, sizeof(oddp), &cal, &tin, &tout, &git),
+              "S41: session_load >33MB succeeds");
+        int pins = 0, false_pos = 0;
+        for (size_t i = 0; i < tl.len; i++) {
+            if (tl.items[i].pinned) pins++;
+            if (tl.items[i].content && strstr(tl.items[i].content, "unpinned mentioning") != NULL) false_pos++;
+        }
+        CHECK(pins == 2 && false_pos == 0 &&
+              strcmp(obj, "Day-1 Long Objective") == 0 &&
+              strcmp(oddp, "odd/tasks/day1.md") == 0 &&
+              tin == 12345ULL && tout == 6789ULL && git == 42u,
+              "S41: >32MB prefix scan preserves 100% Day-1 pins & meta without false positives");
+        turns_free(&tl);
+        session_close(&s);
+
+        /* Direct 4,096-record sessions.idx rollover test: orphan .jsonl unlinked, pinned kept, symlink safe, all-pinned fail-closed */
+        char zdir[360], idxp[400], ssdir[360], ev_file[420], sym_file[420], pin_file[420];
+        snprintf(zdir, sizeof(zdir), "%s/.zaiq", shome);
+        snprintf(idxp, sizeof(idxp), "%s/sessions.idx", zdir);
+        snprintf(ssdir, sizeof(ssdir), "%s/sessions", sstore);
+        mkdir_p(zdir); (void)chmod(zdir, 0700);
+        mkdir_p(ssdir);
+
+        SessionIdxHeader shdr;
+        memset(&shdr, 0, sizeof(shdr));
+        shdr.magic = SESS_IDX_MAGIC;
+        shdr.version = SESS_IDX_VERSION;
+        shdr.count = SESS_MAX_RECS;
+        shdr.updated_ts = 1767225600ULL;
+        SessionMetaRec *recs = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
+        CHECK(recs != NULL, "S41: alloc SESS_MAX_RECS recs");
+        for (uint32_t i = 0; i < SESS_MAX_RECS; i++) {
+            snprintf(recs[i].id, sizeof(recs[i].id), "c_s41_%04u", i);
+            snprintf(recs[i].title, sizeof(recs[i].title), "Chat %u", i);
+            snprintf(recs[i].cwd, sizeof(recs[i].cwd), "%s", tmp);
+            snprintf(recs[i].store_dir, sizeof(recs[i].store_dir), "%s", sstore);
+            snprintf(recs[i].provider, sizeof(recs[i].provider), "openai");
+            snprintf(recs[i].model, sizeof(recs[i].model), "gpt-5");
+            recs[i].created_ts = 1767225600ULL + i;
+            recs[i].updated_ts = 1767225600ULL + i;
+            recs[i].flags = (i == 0u) ? SESS_FLAG_PINNED : 0u; /* i=0 oldest is PINNED; i=1 is oldest unpinned; i=2 is 2nd oldest unpinned */
+        }
+        snprintf(pin_file, sizeof(pin_file), "%s/c_s41_0000.jsonl", ssdir);
+        snprintf(ev_file, sizeof(ev_file), "%s/c_s41_0001.jsonl", ssdir);
+        snprintf(sym_file, sizeof(sym_file), "%s/c_s41_0002.jsonl", ssdir);
+        CHECK(atomic_write_file(pin_file, "{}\n", 3u) &&
+              atomic_write_file(ev_file, "{}\n", 3u) &&
+              symlink("/etc/hostname", sym_file) == 0,
+              "S41: seed pinned, regular evictable, and symlink session files");
+
+        size_t tot = sizeof(shdr) + SESS_MAX_RECS * sizeof(SessionMetaRec);
+        uint8_t *raw_idx = (uint8_t *)malloc(tot);
+        CHECK(raw_idx != NULL, "S41: alloc raw_idx");
+        memcpy(raw_idx, &shdr, sizeof(shdr));
+        memcpy(raw_idx + sizeof(shdr), recs, SESS_MAX_RECS * sizeof(SessionMetaRec));
+        CHECK(atomic_write_file_mode(idxp, raw_idx, tot, 0600), "S41: write full 4096-rec sessions.idx");
+
+        SessionMetaRec created;
+        CHECK(session_reg_create(shome, tmp, sstore, "Rollover #1", "openai", "gpt-5", &created),
+              "S41: create #4097 evicts oldest unpinned (c_s41_0001)");
+        CHECK(access(ev_file, F_OK) != 0 && access(pin_file, F_OK) == 0,
+              "S41: evicted regular .jsonl unlinked (0 orphans) while pinned c_s41_0000 kept");
+        CHECK(session_reg_create(shome, tmp, sstore, "Rollover #2", "openai", "gpt-5", &created),
+              "S41: create #4098 evicts c_s41_0002");
+        struct stat lst;
+        CHECK(lstat(sym_file, &lst) == 0 && S_ISLNK(lst.st_mode),
+              "S41: symlink .jsonl NOT unlinked on eviction (AT_SYMLINK_NOFOLLOW + S_ISREG)");
+
+        /* S41-B3 probe: evicting a record with relative store_dir=".zaiq" and empty cwd="" MUST NOT unlink an unrelated CWD's session! */
+        {
+            char repo_b[240], rb_sess[280], rb_file[340], saved_cwd[4096];
+            snprintf(repo_b, sizeof(repo_b), "%s/repoB", tmp);
+            snprintf(rb_sess, sizeof(rb_sess), "%s/.zaiq/sessions", repo_b);
+            snprintf(rb_file, sizeof(rb_file), "%s/c_rel_emptycwd.jsonl", rb_sess);
+            CHECK(mkdir_p(rb_sess) && atomic_write_file(rb_file, "{}\n", 3u),
+                  "S41-B3: seed unrelated repoB/.zaiq/sessions/c_rel_emptycwd.jsonl");
+            for (uint32_t i = 0; i < SESS_MAX_RECS; i++) {
+                recs[i].flags = (i == 0u) ? SESS_FLAG_PINNED : 0u;
+            }
+            snprintf(recs[1].id, sizeof(recs[1].id), "c_rel_emptycwd");
+            snprintf(recs[1].store_dir, sizeof(recs[1].store_dir), ".zaiq");
+            recs[1].cwd[0] = '\0';
+            memcpy(raw_idx + sizeof(shdr), recs, SESS_MAX_RECS * sizeof(SessionMetaRec));
+            CHECK(atomic_write_file_mode(idxp, raw_idx, tot, 0600), "S41-B3: write empty-cwd relative rec at eviction slot");
+            CHECK(getcwd(saved_cwd, sizeof(saved_cwd)) != NULL && chdir(repo_b) == 0, "S41-B3: chdir into unrelated repoB");
+            CHECK(session_reg_create(shome, repo_b, sstore, "Rollover #3", "openai", "gpt-5", &created),
+                  "S41-B3: evict empty-cwd relative record from unrelated repoB");
+            CHECK(chdir(saved_cwd) == 0, "S41-B3: restore original cwd");
+            CHECK(access(rb_file, F_OK) == 0,
+                  "S41-B3: unrelated repoB/.zaiq/sessions/c_rel_emptycwd.jsonl was NOT unlinked!");
+        }
+
+        /* All 4,096 pinned -> fail closed without evicting any pinned chat */
+        for (uint32_t i = 0; i < SESS_MAX_RECS; i++) recs[i].flags = SESS_FLAG_PINNED;
+        memcpy(raw_idx + sizeof(shdr), recs, SESS_MAX_RECS * sizeof(SessionMetaRec));
+        CHECK(atomic_write_file_mode(idxp, raw_idx, tot, 0600), "S41: write all-pinned sessions.idx");
+        CHECK(!session_reg_create(shome, tmp, sstore, "Should Fail", "openai", "gpt-5", &created),
+              "S41: all-pinned registry fails closed instead of evicting pinned chat");
+        free(raw_idx);
+        free(recs);
+    }
+
+    /* 4. Cron streaming top-K log reader (>300 files + numeric ts order) & automatic <=200 retention rotation */
+    {
+        char chome[320], jdir[380], zdir[360];
+        snprintf(chome, sizeof(chome), "%s/s41_chome", tmp);
+        snprintf(zdir, sizeof(zdir), "%s/.zaiq", chome);
+        snprintf(jdir, sizeof(jdir), "%s/cron_runs/rot-job", zdir);
+        mkdir_p(jdir); (void)chmod(zdir, 0700); (void)chmod(jdir, 0700);
+
+        /* Include a 9-digit older timestamp ("999999999_old.jsonl") that naive strcmp would sort AFTER "1767225600_..."! */
+        {
+            char old9[440];
+            snprintf(old9, sizeof(old9), "%s/999999999_old.jsonl", jdir);
+            CHECK(atomic_write_file_mode(old9, "{\"id\":\"rot-job\",\"ts\":999999999,\"status\":\"ok\",\"output\":\"old9\"}\n", 63u, 0600),
+                  "S41: write 9-digit ts log");
+        }
+        for (int i = 0; i < 320; i++) {
+            char lf[440], body[128];
+            uint64_t ts = 1767225600ULL + (uint64_t)i * 60ULL;
+            snprintf(lf, sizeof(lf), "%s/%llu_%04d.jsonl", jdir, (unsigned long long)ts, i);
+            snprintf(body, sizeof(body), "{\"id\":\"rot-job\",\"ts\":%llu,\"seq\":%d,\"status\":\"ok\",\"output\":\"run\"}\n",
+                     (unsigned long long)ts, i);
+            int fd = open(lf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK(fd >= 0 && write_all_fd(fd, body, strlen(body)), "S41: seed cron log");
+            if (fd >= 0) close(fd);
+        }
+
+        Buf lout; buf_init(&lout);
+        char cerr[128] = {0};
+        CHECK(cron_read_logs(chome, "rot-job", 5u, true, &lout, cerr, sizeof(cerr)) &&
+              strstr(lout.data, "\"seq\":319") != NULL &&
+              strstr(lout.data, "old9") == NULL,
+              "S41: cron_read_logs returns newest seq=319 across 321 files and beats naive strcmp on 9-digit ts");
+        buf_free(&lout);
+
+        /* Trigger a real run -> write_cron_run_log must automatically prune to <= 200 regular files! */
+        CronJob cj;
+        memset(&cj, 0, sizeof(cj));
+        snprintf(cj.id, sizeof(cj.id), "rot-job");
+        snprintf(cj.expr, sizeof(cj.expr), "@hourly");
+        snprintf(cj.cwd, sizeof(cj.cwd), "%s", tmp);
+        snprintf(cj.prompt, sizeof(cj.prompt), "ok");
+        snprintf(cj.mode, sizeof(cj.mode), "chat");
+        cj.enabled = true; cj.read_only = true; cj.timeout_sec = 10;
+        CHECK(cron_add(chome, &cj, cerr, sizeof(cerr)), "S41: add rot-job");
+        Buf rout; buf_init(&rout);
+        CHECK(cron_run_job(chome, "rot-job", "/bin/true", NULL, &rout, cerr, sizeof(cerr)), "S41: run rot-job");
+        buf_free(&rout);
+
+        size_t rem_files = 0;
+        DIR *dp = opendir(jdir);
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL) {
+                size_t nl = strlen(de->d_name);
+                if (nl >= 7u && strcmp(de->d_name + nl - 6u, ".jsonl") == 0) rem_files++;
+            }
+            closedir(dp);
+        }
+        CHECK(rem_files > 0 && rem_files <= 200u, "S41: write_cron_run_log pruned 322 logs down to <= 200 files");
+
+        /* S41 Advisory #3 probe: 205 high-timestamp symlinks in cron_runs MUST NOT crowd out real regular logs! */
+        {
+            char j2dir[380];
+            snprintf(j2dir, sizeof(j2dir), "%s/cron_runs/sym-job", zdir);
+            mkdir_p(j2dir); (void)chmod(j2dir, 0700);
+            for (int i = 0; i < 205; i++) {
+                char slf[440];
+                snprintf(slf, sizeof(slf), "%s/9999999999_sym%03d.jsonl", j2dir, i);
+                CHECK(symlink("/etc/hostname", slf) == 0, "S41: seed high-ts symlink in cron_runs");
+            }
+            for (int i = 0; i < 5; i++) {
+                char rf[440];
+                snprintf(rf, sizeof(rf), "%s/%llu_real%d.jsonl", j2dir, (unsigned long long)(1767225600ULL + (uint64_t)i), i);
+                CHECK(atomic_write_file_mode(rf, "{\"id\":\"sym-job\",\"ts\":1767225600,\"status\":\"ok\",\"output\":\"keep\"}\n", 64u, 0600),
+                      "S41: seed 5 real regular cron logs");
+            }
+            CronJob sj = cj;
+            snprintf(sj.id, sizeof(sj.id), "sym-job");
+            CHECK(cron_add(chome, &sj, cerr, sizeof(cerr)), "S41: add sym-job");
+            Buf sout; buf_init(&sout);
+            CHECK(cron_run_job(chome, "sym-job", "/bin/true", NULL, &sout, cerr, sizeof(cerr)), "S41: run sym-job");
+            buf_free(&sout);
+            size_t reg_left = 0;
+            DIR *dp2 = opendir(j2dir);
+            if (dp2) {
+                struct dirent *de2;
+                while ((de2 = readdir(dp2)) != NULL) {
+                    size_t nl = strlen(de2->d_name);
+                    if (nl < 7u || strcmp(de2->d_name + nl - 6u, ".jsonl") != 0) continue;
+                    char fp[700];
+                    snprintf(fp, sizeof(fp), "%s/%s", j2dir, de2->d_name);
+                    struct stat st2;
+                    if (lstat(fp, &st2) == 0 && S_ISREG(st2.st_mode)) reg_left++;
+                }
+                closedir(dp2);
+            }
+            CHECK(reg_left == 6u, "S41: 205 high-ts symlinks did not crowd out the 6 regular cron logs");
+        }
+    }
+
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -5455,6 +5812,7 @@ int main(void) {
     test_odd_and_cron();
     test_codegraph_and_docs();
     test_multichat_and_desktop();
+    test_s41_5yr_hardening();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

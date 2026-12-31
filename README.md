@@ -22,14 +22,15 @@
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size (all-in-one)** | **~919 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + CodeGraph + Micro-Browser + Crons + Global Vault |
-| **Resident memory (RSS)** | **~2.0 MB** idle (`+424 KB` after 5,000 turns) | ~30–100× lighter than Electron/Node/Python agent apps; zero long-run leaks |
-| **O(1) Memory Lookup (`mem_get`)** | **4 µs p50 · 6 µs p99** (`24,001` records) | Single `mmap` offset read + `pread()` across multi-process global vault |
-| **16-Process Concurrent Vault** | **25,587 ops/s** (`24,001/24,001` intact) | `flock()` + `O(delta)` generation-verified sync; zero torn lines or lost writes |
-| **5,000-Turn Marathon Endurance** | **1.03 s** (`500` rolls · `70 µs` p50 · `120 µs` p99) | Hard `≤128K` ctx / `≤5K` workmem across 25 crash-reloads; `0` FD leaks |
-| **Enterprise Monorepo CodeGraph** | **63 ms cold · 15 ms warm** (`5,001` files / `20k` syms) | Incremental `(mtime, size, hash)` `mmap` CSR index (`340 µs` p50 queries) |
-| **Zero-Idle Cron Tick (`zaiq cron tick`)** | **1.40 ms** (`16`-proc stampede = `1` fire) | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `flock()` exact-once |
-| **Embedded Desktop UI (`zaiq app`)** | **12.9 KB gzip** (`32`-thread storm = `0` errs) | Single-use 256-bit launch code -> Bearer auth, strict RFC 9110/CSP/CSRF guards |
+| **Binary size (all-in-one)** | **~931 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + CodeGraph + Micro-Browser + Crons + Global Vault |
+| **Resident memory (RSS)** | **~2.0 MB** idle (`-480 KB` anon heap drift over `388K` soak ops) | ~30–100× lighter than Electron/Node/Python agent apps; zero leaks under ASan/LSan |
+| **5-Year Global Vault (200K records)** | **213k–235k ops/s (`3 µs` p50 put · `2 µs` get · `317 ms` rebuild)** | Flat `O(1)` supersede hash table + `64 KiB` streaming rebuild across 80 projects |
+| **16-Process Concurrent Vault** | **84,809 ops/s** (`24,001/24,001` intact) | `flock()` + `O(delta)` generation-verified sync; zero torn lines or lost writes |
+| **5,000-Turn Marathon Endurance** | **0.91 s** (`500` rolls · `68 µs` p50 · `112 µs` p99) | Hard `≤128K` ctx / `≤5K` workmem + `> 36 MiB` Day-1 pin/meta prefix preservation |
+| **Giant Production Monorepo CodeGraph** | **Linux kernel (`66,338` files / `2.49M` syms): `22.5s` cold · `3.6s` warm** | Also `kubernetes` (`2.4s`/`293 ms`, `4.6 ms` find) & `vscode` (`3.8s`/`472 ms`, `6.4 ms` find) |
+| **2.15 GiB Blob Store (`> INT32_MAX`)** | **`16 ms` full rebuild · `1 µs` p50 / `3 µs` p99 random preads** | 64-bit offsets verified across `8,800 × 256 KiB` blobs with `0` hash errors |
+| **Zero-Idle Cron Tick & 5-Yr Rotation** | **`1.40 ms` tick · `1.28 ms` top-K over 5,000 logs · auto `≤200` prune** | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `flock()` exact-once, Y2038-safe |
+| **Embedded Desktop UI (`zaiq app`)** | **12.9 KB gzip** (`32`-thread storm & `1,000+` fuzz attacks = `0` errs) | Single-use 256-bit launch code -> Bearer auth, strict RFC 9110/CSP/CSRF guards |
 
 > [!WARNING]
 > **Autonomous (YOLO) execution by default.** ZaiQ runs shell commands, atomic file writes, and memory tools without interactive confirmation prompts so long-running loops never stall. Guard unattended runs with `--verify-cmd`, `--max-tokens`, or read-only workers (`--ro`).
@@ -131,9 +132,10 @@ curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 git clone --depth 1 https://github.com/JuanCG13/zaiq.git
 cd zaiq
 make && make install                 # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
-make test && make asan               # runs 21 unit + loopback E2E + ASan/UBSan/LSan tests
+make test && make asan               # runs 22 unit + loopback E2E + ASan/UBSan/LSan tests
 make stress && make stress-asan      # runs 7-workload enterprise stress + ASan/LSan torture suite
 make stress-tsan                     # runs 7-workload enterprise stress under ThreadSanitizer
+make stress-5yr                      # runs 5-year aging, giant monorepo & security fuzzing lab
 ```
 
 ### Quick Start (Pick Any Provider)

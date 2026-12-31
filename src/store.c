@@ -395,12 +395,146 @@ static bool blob_idx_is_valid(Store *s) {
     return (uint64_t)h.count <= max_entries;
 }
 
+static uint64_t mem_key_ht_hash(uint64_t proj_hash, uint64_t key_hash) {
+    uint64_t x = (proj_hash * 0x9E3779B97F4A7C15ULL) ^ key_hash;
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static void mem_key_ht_free(Store *s) {
+    free(s->mem_key_ht);
+    s->mem_key_ht = NULL;
+    s->mem_key_ht_cap = 0;
+    s->mem_key_ht_used = 0;
+    s->mem_key_ht_cnt = 0;
+    s->mem_key_ht_gen = 0;
+}
+
+static void mem_key_ht_clear(Store *s, uint64_t gen) {
+    if (s->mem_key_ht && s->mem_key_ht_cap > 0) {
+        memset(s->mem_key_ht, 0, (size_t)s->mem_key_ht_cap * sizeof(uint32_t));
+    }
+    s->mem_key_ht_used = 0;
+    s->mem_key_ht_cnt = 0;
+    s->mem_key_ht_gen = gen;
+}
+
+static bool mem_key_ht_ensure(Store *s, uint32_t min_slots) {
+    if (s->mem_key_ht && s->mem_key_ht_cap >= min_slots &&
+        (uint64_t)s->mem_key_ht_used * 2u < (uint64_t)s->mem_key_ht_cap) {
+        return true;
+    }
+    uint32_t new_cap = s->mem_key_ht_cap ? s->mem_key_ht_cap : 256u;
+    while (new_cap < min_slots || (uint64_t)s->mem_key_ht_used * 2u >= (uint64_t)new_cap) {
+        if (new_cap > (1u << 29)) return false;
+        new_cap <<= 1u;
+    }
+    uint32_t *nt = (uint32_t *)calloc(new_cap, sizeof(uint32_t));
+    if (!nt) return false;
+    uint32_t mask = new_cap - 1u;
+    const MemIdxEntry *es = s->mem_map ? mem_entries(s) : NULL;
+    uint32_t cnt = safe_mem_count(s);
+    if (s->mem_key_ht && es) {
+        for (uint32_t i = 0; i < s->mem_key_ht_cap; i++) {
+            uint32_t v = s->mem_key_ht[i];
+            if (v == 0 || v > cnt) continue;
+            const MemIdxEntry *e = &es[v - 1u];
+            uint32_t sl = (uint32_t)mem_key_ht_hash(e->project_hash, e->key_hash) & mask;
+            while (nt[sl] != 0) sl = (sl + 1u) & mask;
+            nt[sl] = v;
+        }
+    }
+    free(s->mem_key_ht);
+    s->mem_key_ht = nt;
+    s->mem_key_ht_cap = new_cap;
+    return true;
+}
+
+static bool mem_key_ht_upsert_idx(Store *s, uint32_t entry_idx) {
+    if (!s->mem_map) return false;
+    const MemIdxEntry *es = mem_entries(s);
+    const MemIdxEntry *ne = &es[entry_idx];
+    if (!ne->key[0]) return true;
+    if (!mem_key_ht_ensure(s, 256u)) return false;
+    uint32_t mask = s->mem_key_ht_cap - 1u;
+    uint32_t sl = (uint32_t)mem_key_ht_hash(ne->project_hash, ne->key_hash) & mask;
+    while (s->mem_key_ht[sl] != 0) {
+        uint32_t ex = s->mem_key_ht[sl] - 1u;
+        const MemIdxEntry *oe = &es[ex];
+        if (oe->project_hash == ne->project_hash &&
+            oe->key_hash == ne->key_hash &&
+            strcmp(oe->project, ne->project) == 0 &&
+            strcmp(oe->key, ne->key) == 0) {
+            s->mem_key_ht[sl] = entry_idx + 1u;
+            return true;
+        }
+        sl = (sl + 1u) & mask;
+    }
+    s->mem_key_ht[sl] = entry_idx + 1u;
+    s->mem_key_ht_used++;
+    return true;
+}
+
+static bool mem_key_ht_sync(Store *s) {
+    if (!s || !s->mem_map) return false;
+    uint32_t cnt = safe_mem_count(s);
+    uint64_t gen = mem_hdr(s)->reserved[0];
+    if (!s->mem_key_ht || s->mem_key_ht_gen != gen || cnt < s->mem_key_ht_cnt) {
+        uint64_t target = (uint64_t)cnt * 2ULL;
+        uint32_t want = 256u;
+        while ((uint64_t)want < target && want < (1u << 29)) want <<= 1u;
+        mem_key_ht_clear(s, gen);
+        if (!mem_key_ht_ensure(s, want)) {
+            mem_key_ht_free(s);
+            return false;
+        }
+    }
+    if (s->mem_key_ht_cnt < cnt) {
+        const MemIdxEntry *es = mem_entries(s);
+        for (uint32_t i = s->mem_key_ht_cnt; i < cnt; i++) {
+            const MemIdxEntry *e = &es[i];
+            if ((e->flags & MEM_FLAG_STALE) == 0 && e->key[0]) {
+                if (!mem_key_ht_upsert_idx(s, i)) {
+                    mem_key_ht_free(s);
+                    return false;
+                }
+            }
+        }
+        s->mem_key_ht_cnt = cnt;
+    }
+    return true;
+}
+
 static void mark_superseded_key(Store *s, uint64_t proj_hash, const char *project,
                                 uint64_t key_hash, const char *key) {
     if (!key || !key[0]) return;
     const char *pr = project ? project : "";
     uint32_t cnt = safe_mem_count(s);
+    if (cnt == 0) return;
     MemIdxEntry *es = mem_entries(s);
+
+    if (mem_key_ht_sync(s) && s->mem_key_ht && s->mem_key_ht_cap > 0) {
+        uint32_t mask = s->mem_key_ht_cap - 1u;
+        uint32_t sl = (uint32_t)mem_key_ht_hash(proj_hash, key_hash) & mask;
+        while (s->mem_key_ht[sl] != 0) {
+            uint32_t idx = s->mem_key_ht[sl] - 1u;
+            if (idx < cnt) {
+                MemIdxEntry *e = &es[idx];
+                if (e->project_hash == proj_hash &&
+                    e->key_hash == key_hash &&
+                    strcmp(e->project, pr) == 0 &&
+                    strcmp(e->key, key) == 0) {
+                    e->flags |= MEM_FLAG_STALE;
+                    return;
+                }
+            }
+            sl = (sl + 1u) & mask;
+        }
+        return;
+    }
+
     for (uint32_t i = cnt; i > 0; i--) {
         MemIdxEntry *e = &es[i - 1u];
         if ((e->flags & MEM_FLAG_STALE) == 0 &&
@@ -409,6 +543,7 @@ static void mark_superseded_key(Store *s, uint64_t proj_hash, const char *projec
             strcmp(e->project, pr) == 0 &&
             strcmp(e->key, key) == 0) {
             e->flags |= MEM_FLAG_STALE;
+            break;
         }
     }
 }
@@ -461,6 +596,7 @@ static bool store_mem_rebuild_unlocked(Store *s) {
 
     uint64_t log_sz = file_size_fd(s->mem_log_fd);
     s->mem_log_size = log_sz;
+    mem_key_ht_clear(s, new_gen);
     if (log_sz == 0) {
         h->source_size = 0;
         s->mem_validated_count = 0;
@@ -469,105 +605,144 @@ static bool store_mem_rebuild_unlocked(Store *s) {
         return true;
     }
 
-    char *raw = (char *)malloc((size_t)log_sz + 1u);
-    if (!raw) return false;
-    ssize_t got = pread_all_fd(s->mem_log_fd, raw, (size_t)log_sz, 0);
-    if (got != (ssize_t)log_sz) {
-        free(raw);
-        return false;
-    }
-    raw[log_sz] = '\0';
-
-    /* B2: Truncate any torn trailing partial JSONL line (missing '\n') so future appends never corrupt it. */
-    if (log_sz > 0 && raw[log_sz - 1u] != '\n') {
-        size_t valid_end = (size_t)log_sz;
-        while (valid_end > 0 && raw[valid_end - 1u] != '\n') valid_end--;
-        if (ftruncate(s->mem_log_fd, (off_t)valid_end) == 0) {
-            log_sz = (uint64_t)valid_end;
+    /* B2/S41-B1: Fail-closed torn-tail truncation (never wipe mem.jsonl on read error or ignore ftruncate failure). */
+    {
+        char last_ch = 0;
+        if (pread_all_fd(s->mem_log_fd, &last_ch, 1u, log_sz - 1u) != 1) return false;
+        if (last_ch != '\n') {
+            uint64_t scan = log_sz;
+            char tbuf[4096];
+            uint64_t valid_end = 0;
+            while (scan > 0) {
+                size_t step = scan > sizeof(tbuf) ? sizeof(tbuf) : (size_t)scan;
+                uint64_t off = scan - step;
+                if (pread_all_fd(s->mem_log_fd, tbuf, step, off) != (ssize_t)step) return false;
+                for (size_t k = step; k > 0; k--) {
+                    if (tbuf[k - 1u] == '\n') { valid_end = off + (uint64_t)k; goto torn_done; }
+                }
+                scan = off;
+            }
+        torn_done:
+            if (ftruncate(s->mem_log_fd, (off_t)valid_end) != 0) return false;
+            log_sz = valid_end;
             s->mem_log_size = log_sz;
-            raw[log_sz] = '\0';
         }
     }
+    if (log_sz == 0) {
+        h->source_size = 0;
+        s->mem_validated_count = 0;
+        s->mem_validated_last_id = 0;
+        s->mem_validated_gen = new_gen;
+        return true;
+    }
 
+    /* Stream mem.jsonl in fixed 64 KiB chunks (O(1) RAM even on multi-GB logs) with O(1) key_ht supersede! */
+    enum { REB_CHUNK = 65536 };
+    char *chunk = (char *)malloc(REB_CHUNK);
+    if (!chunk) return false;
+    Buf lbuf;
+    buf_init(&lbuf);
     Arena a;
     arena_init(&a, 16384u);
-    size_t pos = 0;
-    while (pos < (size_t)log_sz) {
-        size_t nl = pos;
-        while (nl < (size_t)log_sz && raw[nl] != '\n') nl++;
-        size_t line_len = nl - pos;
-        if (line_len > 0) {
-            arena_reset(&a);
-            const JsonVal *v = json_parse(raw + pos, line_len, &a, NULL);
-            if (v && v->type == JSON_OBJ) {
-                /* B3: Replay durable review records cleanly without creating a new entry. */
-                const char *op = json_get_str(v, "op", "");
-                if (strcmp(op, "review") == 0) {
-                    int64_t tid = json_get_i64(v, "target_id", 0);
-                    if (tid > 0) {
-                        MemIdxEntry *te = find_entry_mut_unlocked(s, (uint64_t)tid);
-                        if (te) te->flags &= ~MEM_FLAG_NEEDS_REVIEW;
+
+    uint64_t off = 0;
+    uint64_t line_start_off = 0;
+    bool ok = true;
+    while (off < log_sz) {
+        size_t want = (size_t)((log_sz - off) > (uint64_t)REB_CHUNK ? (uint64_t)REB_CHUNK : (log_sz - off));
+        ssize_t got = pread_all_fd(s->mem_log_fd, chunk, want, off);
+        if (got <= 0) { ok = false; break; }
+        uint64_t chunk_base = off;
+        off += (uint64_t)got;
+
+        size_t p = 0;
+        while (p < (size_t)got) {
+            const char *nl = (const char *)memchr(chunk + p, '\n', (size_t)got - p);
+            size_t seg = nl ? (size_t)(nl - (chunk + p)) : ((size_t)got - p);
+            if (lbuf.len == 0) line_start_off = chunk_base + (uint64_t)p;
+            if (seg > 0 && !buf_append(&lbuf, chunk + p, seg)) { ok = false; break; }
+            if (nl) {
+                size_t line_len = lbuf.len;
+                if (line_len > 0) {
+                    arena_reset(&a);
+                    const JsonVal *v = json_parse(lbuf.data, line_len, &a, NULL);
+                    if (v && v->type == JSON_OBJ) {
+                        const char *op = json_get_str(v, "op", "");
+                        if (strcmp(op, "review") == 0) {
+                            int64_t tid = json_get_i64(v, "target_id", 0);
+                            if (tid > 0) {
+                                MemIdxEntry *te = find_entry_mut_unlocked(s, (uint64_t)tid);
+                                if (te) te->flags &= ~MEM_FLAG_NEEDS_REVIEW;
+                            }
+                        } else {
+                            h = mem_hdr(s);
+                            int64_t id_i = json_get_i64(v, "id", 0);
+                            uint64_t id = id_i > 0 ? (uint64_t)id_i : h->next_id;
+                            if (id >= h->next_id) h->next_id = id + 1u;
+
+                            size_t klen = 0, tlen = 0, blen = 0, plen = 0;
+                            const char *key     = json_get_str_len(v, "key", &klen);
+                            const char *title   = json_get_str_len(v, "title", &tlen);
+                            const char *body    = json_get_str_len(v, "body", &blen);
+                            const char *proj    = json_get_str_len(v, "project", &plen);
+                            (void)body;
+                            const char *kind_s  = json_get_str(v, "kind", "note");
+                            const char *scope_s = json_get_str(v, "scope", "project");
+                            bool pinned = json_get_bool(v, "pinned", false) || (json_get_i64(v, "pinned", 0) != 0);
+                            bool needs_rev = json_get_bool(v, "needs_review", false);
+                            uint64_t ts = (uint64_t)json_get_i64(v, "ts", 0);
+
+                            if (line_len > UINT32_MAX || !mem_idx_grow_if_needed(s)) { ok = false; break; }
+                            h = mem_hdr(s);
+                            MemIdxEntry e;
+                            memset(&e, 0, sizeof(e));
+                            e.id = id;
+                            e.offset = line_start_off;
+                            e.len = (uint32_t)line_len;
+                            e.flags = (pinned ? MEM_FLAG_PINNED : 0u) | (needs_rev ? MEM_FLAG_NEEDS_REVIEW : 0u);
+                            e.ts = ts;
+                            e.kind = mem_kind_from_str(kind_s);
+                            e.scope = mem_scope_from_str(scope_s);
+                            e.body_tokens = (uint32_t)est_tokens_conservative(blen);
+                            if (proj && plen > 0) {
+                                char ptmp[256];
+                                size_t cp = plen < sizeof(ptmp) - 1u ? plen : sizeof(ptmp) - 1u;
+                                memcpy(ptmp, proj, cp);
+                                ptmp[cp] = '\0';
+                                canonical_project_key(ptmp, e.project);
+                                if (e.project[0]) e.project_hash = fnv1a64(e.project, strlen(e.project));
+                            }
+                            if (key && klen > 0) {
+                                copy_single_line_utf8(e.key, sizeof(e.key), key, klen);
+                                e.key_hash = fnv1a64(e.key, strlen(e.key));
+                                mark_superseded_key(s, e.project_hash, e.project, e.key_hash, e.key);
+                            }
+                            if (title && tlen > 0) {
+                                copy_single_line_utf8(e.title, sizeof(e.title), title, tlen);
+                            }
+                            uint32_t new_idx = h->count;
+                            mem_entries(s)[new_idx] = e;
+                            h->count = new_idx + 1u;
+                            if (s->mem_key_ht && s->mem_key_ht_gen == h->reserved[0] && s->mem_key_ht_cnt == new_idx) {
+                                if (!e.key[0] || mem_key_ht_upsert_idx(s, new_idx)) s->mem_key_ht_cnt = h->count;
+                                else mem_key_ht_free(s);
+                            }
+                        }
                     }
-                    pos = (nl < (size_t)log_sz) ? (nl + 1u) : (size_t)log_sz;
-                    continue;
+                    buf_clear(&lbuf);
                 }
-
-                int64_t id_i = json_get_i64(v, "id", 0);
-                uint64_t id = id_i > 0 ? (uint64_t)id_i : h->next_id;
-                if (id >= h->next_id) h->next_id = id + 1u;
-
-                size_t klen = 0, tlen = 0, blen = 0, plen = 0;
-                const char *key     = json_get_str_len(v, "key", &klen);
-                const char *title   = json_get_str_len(v, "title", &tlen);
-                const char *body    = json_get_str_len(v, "body", &blen);
-                const char *proj    = json_get_str_len(v, "project", &plen);
-                (void)body;
-                const char *kind_s  = json_get_str(v, "kind", "note");
-                const char *scope_s = json_get_str(v, "scope", "project");
-                bool pinned = json_get_bool(v, "pinned", false) || (json_get_i64(v, "pinned", 0) != 0);
-                bool needs_rev = json_get_bool(v, "needs_review", false);
-                uint64_t ts = (uint64_t)json_get_i64(v, "ts", 0);
-
-                if (!mem_idx_grow_if_needed(s)) {
-                    arena_free(&a);
-                    free(raw);
-                    return false;
-                }
-                h = mem_hdr(s);
-                MemIdxEntry e;
-                memset(&e, 0, sizeof(e));
-                e.id = id;
-                e.offset = (uint64_t)pos;
-                e.len = (uint32_t)line_len;
-                e.flags = (pinned ? MEM_FLAG_PINNED : 0u) | (needs_rev ? MEM_FLAG_NEEDS_REVIEW : 0u);
-                e.ts = ts;
-                e.kind = mem_kind_from_str(kind_s);
-                e.scope = mem_scope_from_str(scope_s);
-                e.body_tokens = (uint32_t)est_tokens_conservative(blen);
-                if (proj && plen > 0) {
-                    char ptmp[256];
-                    size_t cp = plen < sizeof(ptmp) - 1u ? plen : sizeof(ptmp) - 1u;
-                    memcpy(ptmp, proj, cp);
-                    ptmp[cp] = '\0';
-                    canonical_project_key(ptmp, e.project);
-                    if (e.project[0]) e.project_hash = fnv1a64(e.project, strlen(e.project));
-                }
-                if (key && klen > 0) {
-                    copy_single_line_utf8(e.key, sizeof(e.key), key, klen);
-                    e.key_hash = fnv1a64(e.key, strlen(e.key));
-                    mark_superseded_key(s, e.project_hash, e.project, e.key_hash, e.key);
-                }
-                if (title && tlen > 0) {
-                    copy_single_line_utf8(e.title, sizeof(e.title), title, tlen);
-                }
-                mem_entries(s)[h->count++] = e;
+                p += seg + 1u;
+            } else {
+                p += seg;
             }
         }
-        pos = (nl < (size_t)log_sz) ? (nl + 1u) : (size_t)log_sz;
+        if (!ok) break;
     }
 
     arena_free(&a);
-    free(raw);
+    buf_free(&lbuf);
+    free(chunk);
+    if (!ok) return false;
     mem_hdr(s)->source_size = log_sz;
     uint32_t final_cnt = mem_hdr(s)->count;
     s->mem_validated_count = final_cnt;
@@ -978,6 +1153,7 @@ void store_close(Store *s) {
             msync(s->blob_map, s->blob_map_bytes, MS_ASYNC);
         }
     }
+    mem_key_ht_free(s);
     unmap_mem(s);
     unmap_blob(s);
     if (s->mem_log_fd >= 0)  close(s->mem_log_fd);
@@ -1094,9 +1270,15 @@ uint64_t store_mem_put_ex(Store *s, uint8_t kind, const char *key, const char *t
     }
 
     h = mem_hdr(s);
-    mem_entries(s)[h->count++] = e;
+    uint32_t new_idx = h->count;
+    mem_entries(s)[new_idx] = e;
+    h->count = new_idx + 1u;
     h->next_id = id + 1u;
     h->source_size = s->mem_log_size;
+    if (s->mem_key_ht && s->mem_key_ht_gen == h->reserved[0] && s->mem_key_ht_cnt == new_idx) {
+        if (!e.key[0] || mem_key_ht_upsert_idx(s, new_idx)) s->mem_key_ht_cnt = h->count;
+        else mem_key_ht_free(s);
+    }
     s->mem_validated_count = h->count;
     s->mem_validated_last_id = id;
     s->mem_validated_gen = h->reserved[0];
@@ -1212,6 +1394,24 @@ size_t store_mem_find(const Store *s, const char *query, bool include_stale,
     return found;
 }
 
+static inline bool fast_ci_has(const char *hay, const char *ndl_lo, size_t nlen,
+                               unsigned char c0l, unsigned char c0u) {
+    if (nlen == 0) return true;
+    for (const unsigned char *p = (const unsigned char *)hay; *p; p++) {
+        if (*p == c0l || *p == c0u) {
+            size_t j = 1u;
+            while (j < nlen && p[j]) {
+                unsigned char ch = p[j];
+                if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+                if (ch != (unsigned char)ndl_lo[j]) break;
+                j++;
+            }
+            if (j == nlen) return true;
+        }
+    }
+    return false;
+}
+
 size_t store_mem_find_ex(Store *s, const char *query,
                          const char *project_filter, int scope_filter,
                          bool include_stale, uint64_t *out_ids, size_t max_out) {
@@ -1235,6 +1435,9 @@ size_t store_mem_find_ex(Store *s, const char *query,
     }
 
     char terms[8][48];
+    size_t tlens[8];
+    unsigned char tc0l[8], tc0u[8];
+    bool t_could_kind[8];
     size_t nterms = 0;
     if (query && query[0]) {
         const char *p = query;
@@ -1247,9 +1450,23 @@ size_t store_mem_find_ex(Store *s, const char *query,
                 p++;
             }
             terms[nterms][tl] = '\0';
-            if (tl > 0) nterms++;
+            if (tl > 0) {
+                tlens[nterms] = tl;
+                tc0l[nterms] = (unsigned char)terms[nterms][0];
+                tc0u[nterms] = (unsigned char)toupper(tc0l[nterms]);
+                t_could_kind[nterms] = (tl <= 9u &&
+                    (str_contains_ci("decision", terms[nterms]) ||
+                     str_contains_ci("bugfix", terms[nterms]) ||
+                     str_contains_ci("discovery", terms[nterms]) ||
+                     str_contains_ci("spec", terms[nterms]) ||
+                     str_contains_ci("note", terms[nterms]) ||
+                     str_contains_ci("fact", terms[nterms])));
+                nterms++;
+            }
         }
     }
+    unsigned char q0l = (query && query[0]) ? (unsigned char)tolower((unsigned char)query[0]) : 0u;
+    unsigned char q0u = q0l ? (unsigned char)toupper(q0l) : 0u;
 
     bool filter_proj = (project_filter != NULL);
     char pf_canon[48];
@@ -1281,13 +1498,16 @@ size_t store_mem_find_ex(Store *s, const char *query,
         if (nterms > 0) {
             size_t matched = 0;
             score = 0;
-            if (query && e->key[0] && strcasecmp(e->key, query) == 0) score += 100;
+            if (q0l && ((unsigned char)e->key[0] == q0l || (unsigned char)e->key[0] == q0u) &&
+                strcasecmp(e->key, query) == 0) {
+                score += 100;
+            }
             for (size_t t = 0; t < nterms; t++) {
                 bool hit = false;
-                if (e->key[0] && str_contains_ci(e->key, terms[t]))         { score += 30; hit = true; }
-                if (e->title[0] && str_contains_ci(e->title, terms[t]))     { score += 20; hit = true; }
-                if (e->project[0] && str_contains_ci(e->project, terms[t])) { score += 15; hit = true; }
-                if (str_contains_ci(mem_kind_to_str(e->kind), terms[t]))    { score += 10; hit = true; }
+                if (e->key[0] && fast_ci_has(e->key, terms[t], tlens[t], tc0l[t], tc0u[t]))         { score += 30; hit = true; }
+                if (e->title[0] && fast_ci_has(e->title, terms[t], tlens[t], tc0l[t], tc0u[t]))     { score += 20; hit = true; }
+                if (e->project[0] && fast_ci_has(e->project, terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 15; hit = true; }
+                if (t_could_kind[t] && fast_ci_has(mem_kind_to_str(e->kind), terms[t], tlens[t], tc0l[t], tc0u[t])) { score += 10; hit = true; }
                 if (hit) matched++;
             }
             if (matched == 0) continue;

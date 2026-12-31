@@ -45,8 +45,86 @@ static char **cron_build_envp(const char *home_kv) {
 #define CRON_MAX_REG_BYTES   (512u * 1024u)
 #define CRON_MAX_LOG_CAP     (64u * 1024u)
 #define CRON_LOG_CLIP_RAW    8192u         /* UTF-8 safe raw clip; JSON-escaped stays well under 64 KiB */
-#define CRON_MAX_LOG_FILES   256u
+#define CRON_RETAIN_LOG_FILES 200u         /* Automatic bounded per-job log retention */
+#define CRON_LOG_NAME_MAX    128u
 #define CRON_MAX_SAFE_EPOCH  4102444800LL  /* 2100-01-01T00:00:00Z — prevents signed time_t overflow UB */
+
+/* Compare two "<unix_ts>_<hex>.jsonl" filenames in descending recency order (< 0 means a is newer than b). */
+static int cmp_cron_log_name_desc(const char *a, const char *b) {
+    uint64_t ta = 0, tb = 0;
+    const char *pa = a;
+    while (*pa >= '0' && *pa <= '9') {
+        uint64_t d = (uint64_t)(*pa - '0');
+        ta = (ta > (UINT64_MAX - d) / 10ULL) ? UINT64_MAX : (ta * 10ULL + d);
+        pa++;
+    }
+    const char *pb = b;
+    while (*pb >= '0' && *pb <= '9') {
+        uint64_t d = (uint64_t)(*pb - '0');
+        tb = (tb > (UINT64_MAX - d) / 10ULL) ? UINT64_MAX : (tb * 10ULL + d);
+        pb++;
+    }
+    if (ta != tb) return (ta > tb) ? -1 : 1;
+    return strcmp(b, a);
+}
+
+/* Insert filename into a descending sorted top-K array of fixed CRON_LOG_NAME_MAX slots. */
+static void topk_insert_log_name(char (*top)[CRON_LOG_NAME_MAX], size_t *len_io, size_t k, const char *name) {
+    if (k == 0) return;
+    size_t len = *len_io;
+    if (len == k && cmp_cron_log_name_desc(name, top[len - 1u]) >= 0) return;
+    size_t pos = len;
+    if (pos == k) pos = k - 1u;
+    while (pos > 0 && cmp_cron_log_name_desc(name, top[pos - 1u]) < 0) {
+        memcpy(top[pos], top[pos - 1u], CRON_LOG_NAME_MAX);
+        pos--;
+    }
+    snprintf(top[pos], CRON_LOG_NAME_MAX, "%s", name);
+    if (len < k) *len_io = len + 1u;
+}
+
+/* O(keep) RAM two-pass retention pruner: keeps the `keep` newest regular .jsonl files and unlinks older regular files. */
+static void prune_old_cron_logs(int jfd, size_t keep) {
+    if (jfd < 0 || keep == 0) return;
+    int dupfd = fcntl(jfd, F_DUPFD_CLOEXEC, 3);
+    DIR *dp = (dupfd >= 0) ? fdopendir(dupfd) : NULL;
+    if (!dp) { if (dupfd >= 0) close(dupfd); return; }
+
+    char (*top)[CRON_LOG_NAME_MAX] = (char (*)[CRON_LOG_NAME_MAX])calloc(keep, CRON_LOG_NAME_MAX);
+    if (!top) { closedir(dp); return; }
+
+    size_t top_len = 0, total = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        size_t nl = strlen(de->d_name);
+        if (nl < 7u || nl >= CRON_LOG_NAME_MAX || strcmp(de->d_name + nl - 6u, ".jsonl") != 0) continue;
+        struct stat st;
+        if (fstatat(jfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+        total++;
+        topk_insert_log_name(top, &top_len, keep, de->d_name);
+    }
+
+    if (total > keep && top_len == keep) {
+        char cutoff[CRON_LOG_NAME_MAX];
+        memcpy(cutoff, top[keep - 1u], sizeof(cutoff));
+        rewinddir(dp);
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            size_t nl = strlen(de->d_name);
+            if (nl < 7u || nl >= CRON_LOG_NAME_MAX || strcmp(de->d_name + nl - 6u, ".jsonl") != 0) continue;
+            if (cmp_cron_log_name_desc(de->d_name, cutoff) > 0) {
+                struct stat st;
+                if (fstatat(jfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+                    (void)unlinkat(jfd, de->d_name, 0);
+                }
+            }
+        }
+    }
+
+    free(top);
+    closedir(dp);
+}
 
 /* ---- Strict Validation Helpers ---- */
 
@@ -883,6 +961,7 @@ static void write_cron_run_log(const char *home_dir, const CronJob *job,
     buf_append_str(&log, "}\n");
     (void)write_fd_atomic_0600(jfd, fn, log.data ? log.data : "", log.len);
     buf_free(&log);
+    prune_old_cron_logs(jfd, CRON_RETAIN_LOG_FILES);
     close(jfd);
 }
 
@@ -1213,10 +1292,6 @@ bool cron_tick(const char *home_dir, time_t now_ts, bool sync_wait,
 
 /* ---- Logs Reader & Formatters ---- */
 
-static int cmp_str_desc(const void *a, const void *b) {
-    return strcmp(*(const char *const *)b, *(const char *const *)a);
-}
-
 bool cron_read_logs(const char *home_dir, const char *id, size_t limit, bool as_json,
                     Buf *out, char *err_out, size_t err_cap) {
     if (!cron_valid_id(id) || !out) {
@@ -1252,33 +1327,27 @@ bool cron_read_logs(const char *home_dir, const char *id, size_t limit, bool as_
         close(jfd);
         return false;
     }
-    char **names = NULL;
-    size_t len = 0, cap = 0;
+    /* Stream ALL directory entries maintaining O(limit) top-K newest filenames (no 256-file early cutoff!). */
+    const size_t kcap = limit + 16u;
+    char (*top)[CRON_LOG_NAME_MAX] = (char (*)[CRON_LOG_NAME_MAX])calloc(kcap, CRON_LOG_NAME_MAX);
+    if (!top) { closedir(dp); close(jfd); return false; }
+
+    size_t len = 0;
     struct dirent *de;
-    while ((de = readdir(dp)) != NULL && len < CRON_MAX_LOG_FILES) {
+    while ((de = readdir(dp)) != NULL) {
         if (de->d_name[0] == '.') continue;
         size_t nl = strlen(de->d_name);
-        if (nl < 7u || strcmp(de->d_name + nl - 6u, ".jsonl") != 0) continue;
-        if (len == cap) {
-            size_t nc = cap ? cap * 2u : 16u;
-            char **nn = (char **)realloc(names, nc * sizeof(char *));
-            if (!nn) break;
-            names = nn; cap = nc;
-        }
-        char *cp = (char *)malloc(nl + 1u);
-        if (!cp) break;
-        memcpy(cp, de->d_name, nl + 1u);
-        names[len++] = cp;
+        if (nl < 7u || nl >= CRON_LOG_NAME_MAX || strcmp(de->d_name + nl - 6u, ".jsonl") != 0) continue;
+        topk_insert_log_name(top, &len, kcap, de->d_name);
     }
     closedir(dp);
-    if (len > 1u) qsort(names, len, sizeof(char *), cmp_str_desc);
 
     if (as_json) buf_append_ch(out, '[');
     size_t shown = 0;
     Buf raw;
     buf_init(&raw);
     for (size_t i = 0; i < len && shown < limit; i++) {
-        if (!read_fd_reg_strict(jfd, names[i], false, &raw, 64u * 1024u, NULL)) continue;
+        if (!read_fd_reg_strict(jfd, top[i], false, &raw, 64u * 1024u, NULL)) continue;
         while (raw.len > 0 && (raw.data[raw.len - 1u] == '\n' || raw.data[raw.len - 1u] == '\r')) {
             raw.data[--raw.len] = '\0';
         }
@@ -1293,9 +1362,8 @@ bool cron_read_logs(const char *home_dir, const char *id, size_t limit, bool as_
             } else {
                 time_t ts = (time_t)json_get_i64(jv, "ts", 0);
                 struct tm g;
-                gmtime_r(&ts, &g);
                 char tbuf[32];
-                if (strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%SZ", &g) == 0) {
+                if (!gmtime_r(&ts, &g) || strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%SZ", &g) == 0) {
                     snprintf(tbuf, sizeof(tbuf), "1970-01-01 00:00:00Z");
                 }
                 const char *st = json_get_str(jv, "status", "?");
@@ -1313,8 +1381,7 @@ bool cron_read_logs(const char *home_dir, const char *id, size_t limit, bool as_
     else if (shown == 0) buf_append_str(out, "(no run logs yet)\n");
 
     buf_free(&raw);
-    for (size_t i = 0; i < len; i++) free(names[i]);
-    free(names);
+    free(top);
     close(jfd);
     return true;
 }

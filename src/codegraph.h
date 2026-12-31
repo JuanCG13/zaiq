@@ -9,10 +9,11 @@
 
 #define CG_IDX_MAGIC        0x3158444947435A51ULL /* "QZCGIDX1" LE */
 #define CG_IDX_VERSION      1u
-#define CG_MAX_FILES        32768u
-#define CG_MAX_SYMS         262144u
-#define CG_MAX_EDGES        1048576u
+#define CG_MAX_FILES        131072u
+#define CG_MAX_SYMS         4194304u
+#define CG_MAX_EDGES        8388608u
 #define CG_MAX_FILE_BYTES   (1024u * 1024u) /* Skip files > 1 MB */
+#define CG_HDR_FLAG_TRUNCATED (1u << 0)
 
 enum {
     CG_LANG_UNKNOWN = 0,
@@ -117,6 +118,7 @@ typedef struct {
     uint32_t edge_count;
     uint64_t dt_ms;
     bool     incremental;
+    bool     truncated;
 } CgBuildStats;
 
 const char *cg_sym_kind_str(uint8_t kind);

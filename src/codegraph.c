@@ -404,7 +404,7 @@ bool codegraph_open(CodeGraph *cg, const char *store_dir) {
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(CgHeader) ||
-        (uint64_t)st.st_size > 256ULL * 1024ULL * 1024ULL) {
+        (uint64_t)st.st_size > 1024ULL * 1024ULL * 1024ULL) {
         close(fd);
         return false;
     }
@@ -1007,7 +1007,10 @@ static bool cgb_append_file_result(CgBuilder *b, const CgFileRec *fr_in,
                                    const CgSymRec *fsyms, size_t nsyms,
                                    const CgEdgeRec *fedges, size_t nedges) {
     if (b->file_len >= CG_MAX_FILES || b->sym_len + nsyms > CG_MAX_SYMS ||
-        b->edge_len + nedges > CG_MAX_EDGES) return false;
+        b->edge_len + nedges > CG_MAX_EDGES) {
+        b->stats.truncated = true;
+        return false;
+    }
 
     if (b->file_len == b->file_cap) {
         size_t nc = b->file_cap ? b->file_cap * 2u : 128u;
@@ -1065,31 +1068,37 @@ static bool cgb_append_file_result(CgBuilder *b, const CgFileRec *fr_in,
         }
         /* Counting sort local edges into exact CSR slots */
         size_t cnt = b->edge_len - ebase;
-        CgEdgeRec *tmp = (CgEdgeRec *)malloc(cnt * sizeof(CgEdgeRec));
-        uint32_t *wpos = (uint32_t *)malloc(nsyms * sizeof(uint32_t));
-        if (tmp && wpos) {
-            for (size_t i = 0; i < nsyms; i++) wpos[i] = b->syms[sbase + i].edge_start - ebase;
-            for (size_t i = 0; i < cnt; i++) {
-                uint32_t ls = b->edges[ebase + i].from_sym - sbase;
-                tmp[wpos[ls]++] = b->edges[ebase + i];
+        if (cnt > 0) {
+            CgEdgeRec *tmp = (CgEdgeRec *)malloc(cnt * sizeof(CgEdgeRec));
+            uint32_t *wpos = (uint32_t *)malloc(nsyms * sizeof(uint32_t));
+            if (tmp && wpos) {
+                for (size_t i = 0; i < nsyms; i++) wpos[i] = b->syms[sbase + i].edge_start - ebase;
+                for (size_t i = 0; i < cnt; i++) {
+                    uint32_t ls = b->edges[ebase + i].from_sym - sbase;
+                    tmp[wpos[ls]++] = b->edges[ebase + i];
+                }
+                memcpy(b->edges + ebase, tmp, cnt * sizeof(CgEdgeRec));
+                free(tmp);
+                free(wpos);
+            } else {
+                free(tmp);
+                free(wpos);
+                b->file_len--;
+                b->sym_len = sbase;
+                b->edge_len = ebase;
+                return false;
             }
-            memcpy(b->edges + ebase, tmp, cnt * sizeof(CgEdgeRec));
-            free(tmp);
-            free(wpos);
-        } else {
-            free(tmp);
-            free(wpos);
-            b->file_len--;
-            b->sym_len = sbase;
-            b->edge_len = ebase;
-            return false;
         }
     }
     return true;
 }
 
 static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int depth) {
-    if (depth > CG_MAX_DEPTH || b->file_len >= CG_MAX_FILES) return;
+    if (depth > CG_MAX_DEPTH) return;
+    if (b->stats.truncated || b->file_len >= CG_MAX_FILES || b->sym_len >= CG_MAX_SYMS || b->edge_len >= CG_MAX_EDGES) {
+        b->stats.truncated = true;
+        return;
+    }
     if (cancel_flag_is_set(b->cancel)) return;
 
     int dupfd = fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
@@ -1100,7 +1109,10 @@ static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int de
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         if (cancel_flag_is_set(b->cancel)) break;
-        if (b->file_len >= CG_MAX_FILES) break;
+        if (b->stats.truncated || b->file_len >= CG_MAX_FILES || b->sym_len >= CG_MAX_SYMS || b->edge_len >= CG_MAX_EDGES) {
+            b->stats.truncated = true;
+            break;
+        }
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (!is_safe_utf8_single_line(name, strlen(name) + 1u)) { b->stats.files_skipped++; continue; }
@@ -1161,6 +1173,7 @@ static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int de
                         b->stats.files_reused++;
                     }
                     free(reb);
+                    if (b->stats.truncated) break;
                     continue;
                 }
             }
@@ -1223,6 +1236,7 @@ static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int de
                 }
                 free(reb);
                 free(fbuf);
+                if (b->stats.truncated) break;
                 continue;
             }
         }
@@ -1249,6 +1263,7 @@ static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int de
             b->stats.files_parsed++;
         }
         fe_free(&fe);
+        if (b->stats.truncated) break;
     }
     closedir(dp);
 }
@@ -1292,7 +1307,25 @@ static void cgb_resolve_edges(CgBuilder *b) {
     free(ht);
 }
 
-static bool write_graph_atomic(const char *store_dir, const uint8_t *img, size_t img_len) {
+static bool write_all_stream(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+/* Stream header + files + syms + edges directly to atomic temp file without allocating a duplicate contiguous buffer (-50% Peak RAM). */
+static bool write_graph_sections_atomic(const char *store_dir, const CgHeader *h,
+                                        const CgFileRec *files, size_t n_files,
+                                        const CgSymRec *syms, size_t n_syms,
+                                        const CgEdgeRec *edges, size_t n_edges) {
     int sfd = open_store_dir_nofollow(store_dir, true);
     if (sfd < 0) return false;
     struct stat st;
@@ -1307,19 +1340,11 @@ static bool write_graph_atomic(const char *store_dir, const uint8_t *img, size_t
     int fd = openat(sfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { close(sfd); return false; }
     (void)fchmod(fd, 0600);
-    size_t off = 0;
-    while (off < img_len) {
-        ssize_t w = write(fd, img + off, img_len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            (void)unlinkat(sfd, tmp, 0);
-            close(sfd);
-            return false;
-        }
-        off += (size_t)w;
-    }
-    bool ok = (fsync(fd) == 0);
+    bool ok = write_all_stream(fd, h, sizeof(*h)) &&
+              (n_files == 0 || write_all_stream(fd, files, n_files * sizeof(CgFileRec))) &&
+              (n_syms  == 0 || write_all_stream(fd, syms,  n_syms  * sizeof(CgSymRec))) &&
+              (n_edges == 0 || write_all_stream(fd, edges, n_edges * sizeof(CgEdgeRec))) &&
+              (fsync(fd) == 0);
     close(fd);
     if (!ok || renameat(sfd, tmp, sfd, "graph.idx") != 0) {
         (void)unlinkat(sfd, tmp, 0);
@@ -1369,12 +1394,6 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     uint64_t eoff = soff + (uint64_t)b.sym_len  * (uint64_t)sizeof(CgSymRec);
     uint64_t tot  = eoff + (uint64_t)b.edge_len * (uint64_t)sizeof(CgEdgeRec);
 
-    uint8_t *img = (uint8_t *)calloc(1u, (size_t)tot);
-    if (!img) {
-        cgb_free(&b);
-        if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory serializing codegraph");
-        return false;
-    }
     CgHeader h;
     memset(&h, 0, sizeof(h));
     h.magic      = CG_IDX_MAGIC;
@@ -1382,26 +1401,24 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     h.file_count = (uint32_t)b.file_len;
     h.sym_count  = (uint32_t)b.sym_len;
     h.edge_count = (uint32_t)b.edge_len;
+    h.flags      = b.stats.truncated ? CG_HDR_FLAG_TRUNCATED : 0u;
     h.files_off  = foff;
     h.syms_off   = soff;
     h.edges_off  = eoff;
     h.built_ts   = now_unix_sec();
 
-    memcpy(img, &h, sizeof(h));
-    if (b.file_len) memcpy(img + foff, b.files, b.file_len * sizeof(CgFileRec));
-    if (b.sym_len)  memcpy(img + soff, b.syms,  b.sym_len  * sizeof(CgSymRec));
-    if (b.edge_len) memcpy(img + eoff, b.edges, b.edge_len * sizeof(CgEdgeRec));
-
     b.stats.sym_count = h.sym_count;
     b.stats.edge_count = h.edge_count;
-    b.stats.dt_ms = (now_mono_ns() - t0) / 1000000ULL;
-    if (stats_out) *stats_out = b.stats;
-    cgb_free(&b);
 
     codegraph_close(cg);
     if (!read_only && store_dir && store_dir[0]) {
-        bool wrote = write_graph_atomic(store_dir, img, (size_t)tot);
-        free(img);
+        bool wrote = write_graph_sections_atomic(store_dir, &h,
+                                                 b.files, b.file_len,
+                                                 b.syms,  b.sym_len,
+                                                 b.edges, b.edge_len);
+        b.stats.dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+        if (stats_out) *stats_out = b.stats;
+        cgb_free(&b);
         if (!wrote) {
             if (err_out && err_cap) snprintf(err_out, err_cap, "failed writing %s/graph.idx safely", store_dir);
             return false;
@@ -1412,6 +1429,20 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
         }
         return true;
     }
+
+    uint8_t *img = (uint8_t *)calloc(1u, (size_t)tot);
+    if (!img) {
+        cgb_free(&b);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory serializing codegraph");
+        return false;
+    }
+    memcpy(img, &h, sizeof(h));
+    if (b.file_len) memcpy(img + foff, b.files, b.file_len * sizeof(CgFileRec));
+    if (b.sym_len)  memcpy(img + soff, b.syms,  b.sym_len  * sizeof(CgSymRec));
+    if (b.edge_len) memcpy(img + eoff, b.edges, b.edge_len * sizeof(CgEdgeRec));
+    b.stats.dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+    if (stats_out) *stats_out = b.stats;
+    cgb_free(&b);
 
     /* Read-only / in-memory mode: validate & serve directly from heap_buf with ZERO disk writes! */
     const CgHeader *vh = NULL;
@@ -1440,13 +1471,32 @@ bool codegraph_ensure(CodeGraph *cg, const char *repo_dir, const char *store_dir
 
 /* ---- Query Operations (graph_find, graph_refs, graph_map, Desktop JSON) ---- */
 
-static bool ci_substr(const char *hay, const char *ndl) {
-    if (!ndl || !ndl[0]) return true;
-    size_t nl = strlen(ndl);
-    for (const char *p = hay; *p; p++) {
-        if (strncasecmp(p, ndl, nl) == 0) return true;
+static inline bool fast_ci_substr(const char *hay, const char *ndl_lo, size_t nlen,
+                                  unsigned char c0l, unsigned char c0u) {
+    if (nlen == 0) return true;
+    for (const unsigned char *p = (const unsigned char *)hay; *p; p++) {
+        if (*p == c0l || *p == c0u) {
+            size_t j = 1u;
+            while (j < nlen && p[j]) {
+                unsigned char ch = p[j];
+                if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+                if (ch != (unsigned char)ndl_lo[j]) break;
+                j++;
+            }
+            if (j == nlen) return true;
+        }
     }
     return false;
+}
+
+static inline bool fast_ci_prefix(const char *hay, const char *ndl_lo, size_t nlen) {
+    for (size_t j = 0; j < nlen; j++) {
+        unsigned char ch = (unsigned char)hay[j];
+        if (!ch) return false;
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+        if (ch != (unsigned char)ndl_lo[j]) return false;
+    }
+    return true;
 }
 
 typedef struct {
@@ -1465,27 +1515,36 @@ bool codegraph_find(const CodeGraph *cg, const char *symbol, const char *kind_fi
                     size_t limit, bool as_json, Buf *out) {
     if (!cg || !cg->hdr || !out) return false;
     if (!symbol) symbol = "";
+    size_t qlen = strlen(symbol);
     char clean_sym[128];
-    web_sanitize_line(symbol, strlen(symbol), clean_sym, sizeof(clean_sym));
+    web_sanitize_line(symbol, qlen, clean_sym, sizeof(clean_sym));
     if (limit == 0) limit = 20u;
     if (limit > 100u) limit = 100u;
     uint8_t kf = cg_sym_kind_from_str(kind_filter);
-    uint64_t qh = symbol[0] ? fnv1a64_lower(symbol, strlen(symbol)) : 0;
+    uint64_t qh = qlen ? fnv1a64_lower(symbol, qlen) : 0;
+    char qlow[128];
+    size_t qll = qlen < sizeof(qlow) - 1u ? qlen : sizeof(qlow) - 1u;
+    for (size_t i = 0; i < qll; i++) qlow[i] = (char)tolower((unsigned char)symbol[i]);
+    qlow[qll] = '\0';
+    unsigned char c0l = qll ? (unsigned char)qlow[0] : 0u;
+    unsigned char c0u = qll ? (unsigned char)toupper(c0l) : 0u;
+    bool impossible = (qlen >= sizeof(cg->syms[0].name));
 
     RankedSym top[100];
     size_t ntop = 0;
-    for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
+    for (uint32_t i = 0; !impossible && i < cg->hdr->sym_count; i++) {
         const CgSymRec *s = &cg->syms[i];
         if (kf && s->kind != kf) continue;
-        if (!kf && s->kind == CG_SYM_IMPORT && symbol[0]) continue;
+        if (!kf && s->kind == CG_SYM_IMPORT && qlen) continue;
         int64_t sc = 0;
-        if (!symbol[0]) {
+        if (!qlen) {
             sc = 10LL + (int64_t)s->fan_in;
-        } else if (s->name_hash == qh && strcasecmp(s->name, symbol) == 0) {
+        } else if (s->name_hash == qh && fast_ci_prefix(s->name, qlow, qll) && s->name[qll] == '\0') {
             sc = 10000LL + (int64_t)s->fan_in * 10LL;
-        } else if (strncasecmp(s->name, symbol, strlen(symbol)) == 0) {
+        } else if (((unsigned char)s->name[0] == c0l || (unsigned char)s->name[0] == c0u) &&
+                   fast_ci_prefix(s->name, qlow, qll)) {
             sc = 5000LL + (int64_t)s->fan_in * 5LL;
-        } else if (ci_substr(s->name, symbol)) {
+        } else if (fast_ci_substr(s->name, qlow, qll, c0l, c0u)) {
             sc = 1000LL + (int64_t)s->fan_in * 2LL;
         } else {
             continue;
@@ -1553,9 +1612,17 @@ bool codegraph_refs(const CodeGraph *cg, const char *symbol, int depth,
     }
     if (target == UINT32_MAX) {
         /* Substring fallback */
-        for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
-            if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
-            if (ci_substr(cg->syms[i].name, symbol)) { target = i; break; }
+        size_t slen = strlen(symbol);
+        if (slen < sizeof(cg->syms[0].name)) {
+            char qlow[128];
+            for (size_t k = 0; k < slen; k++) qlow[k] = (char)tolower((unsigned char)symbol[k]);
+            qlow[slen] = '\0';
+            unsigned char c0l = (unsigned char)qlow[0];
+            unsigned char c0u = (unsigned char)toupper(c0l);
+            for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
+                if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
+                if (fast_ci_substr(cg->syms[i].name, qlow, slen, c0l, c0u)) { target = i; break; }
+            }
         }
     }
     if (target == UINT32_MAX) {
