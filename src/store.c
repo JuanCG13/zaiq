@@ -328,8 +328,46 @@ static bool blob_idx_grow_if_needed(Store *s) {
     return map_blob_idx(s, new_cap);
 }
 
+static bool mem_entry_invariants_ok(const MemIdxEntry *e, uint64_t next_id, uint64_t log_sz) {
+    if (!e || e->id == 0 || e->id >= next_id) return false;
+    if (e->offset > log_sz || (uint64_t)e->len > log_sz - e->offset) return false;
+    if (e->project[sizeof(e->project) - 1u] != '\0' ||
+        e->key[sizeof(e->key) - 1u] != '\0' ||
+        e->title[sizeof(e->title) - 1u] != '\0') return false;
+    return true;
+}
+
+static bool mem_idx_validate_range(Store *s, const MemIdxHeader *h,
+                                   uint32_t start_idx, uint64_t prev_id,
+                                   uint64_t *last_id_out) {
+    uint64_t cur_prev = prev_id;
+    if (start_idx < h->count) {
+        MemIdxEntry buf[64];
+        uint32_t idx = start_idx;
+        while (idx < h->count) {
+            uint32_t take = h->count - idx;
+            if (take > 64u) take = 64u;
+            size_t bytes = (size_t)take * sizeof(MemIdxEntry);
+            uint64_t off = sizeof(MemIdxHeader) + (uint64_t)idx * sizeof(MemIdxEntry);
+            if (pread_all_fd(s->mem_idx_fd, buf, bytes, off) != (ssize_t)bytes) return false;
+            for (uint32_t j = 0; j < take; j++) {
+                const MemIdxEntry *e = &buf[j];
+                if (e->id <= cur_prev || !mem_entry_invariants_ok(e, h->next_id, s->mem_log_size)) {
+                    return false;
+                }
+                cur_prev = e->id;
+            }
+            idx += take;
+        }
+    }
+    if (last_id_out) *last_id_out = cur_prev;
+    return true;
+}
+
 /* B2: Validate header, count bounds, monotonic IDs, payload offsets, and NUL terminators. */
 static bool mem_idx_is_valid(Store *s) {
+    s->mem_validated_count = 0;
+    s->mem_validated_last_id = 0;
     uint64_t fsz = file_size_fd(s->mem_idx_fd);
     if (fsz < sizeof(MemIdxHeader)) return false;
     MemIdxHeader h;
@@ -338,29 +376,11 @@ static bool mem_idx_is_valid(Store *s) {
     if (h.source_size != s->mem_log_size || h.next_id < 1u) return false;
     uint64_t max_entries = (fsz - sizeof(MemIdxHeader)) / sizeof(MemIdxEntry);
     if ((uint64_t)h.count > max_entries) return false;
-    if (h.count == 0) return true;
-
-    /* Chunk-scan entries to verify invariants without relying on untrusted mmap contents. */
-    MemIdxEntry buf[64];
-    uint64_t prev_id = 0;
-    uint32_t idx = 0;
-    while (idx < h.count) {
-        uint32_t take = h.count - idx;
-        if (take > 64u) take = 64u;
-        size_t bytes = (size_t)take * sizeof(MemIdxEntry);
-        uint64_t off = sizeof(MemIdxHeader) + (uint64_t)idx * sizeof(MemIdxEntry);
-        if (pread_all_fd(s->mem_idx_fd, buf, bytes, off) != (ssize_t)bytes) return false;
-        for (uint32_t j = 0; j < take; j++) {
-            const MemIdxEntry *e = &buf[j];
-            if (e->id == 0 || e->id <= prev_id || e->id >= h.next_id) return false;
-            if (e->offset > s->mem_log_size || (uint64_t)e->len > s->mem_log_size - e->offset) return false;
-            if (e->project[sizeof(e->project) - 1u] != '\0' ||
-                e->key[sizeof(e->key) - 1u] != '\0' ||
-                e->title[sizeof(e->title) - 1u] != '\0') return false;
-            prev_id = e->id;
-        }
-        idx += take;
-    }
+    uint64_t last_id = 0;
+    if (!mem_idx_validate_range(s, &h, 0u, 0u, &last_id)) return false;
+    s->mem_validated_count = h.count;
+    s->mem_validated_last_id = last_id;
+    s->mem_validated_gen = h.reserved[0];
     return true;
 }
 
@@ -410,20 +430,42 @@ static MemIdxEntry *find_entry_mut_unlocked(Store *s, uint64_t id) {
 
 /* Must be called ONLY under LOCK_EX! */
 static bool store_mem_rebuild_unlocked(Store *s) {
+    uint64_t prev_gen = s->mem_validated_gen;
+    {
+        MemIdxHeader old_h;
+        if (pread_all_fd(s->mem_idx_fd, &old_h, sizeof(old_h), 0) == (ssize_t)sizeof(old_h) &&
+            old_h.magic == HARN_MEM_IDX_MAGIC && old_h.version == HARN_IDX_VERSION &&
+            old_h.reserved[0] != 0) {
+            prev_gen = old_h.reserved[0];
+        }
+    }
+    s->mem_validated_count = 0;
+    s->mem_validated_last_id = 0;
     unmap_mem(s);
     if (ftruncate(s->mem_idx_fd, 0) != 0) return false;
     if (!map_mem_idx(s, INITIAL_MAP_CAP, true)) return false;
+
+    uint64_t new_gen = 0;
+    if (!random_bytes_secure((uint8_t *)&new_gen, sizeof(new_gen)) || new_gen == 0 || new_gen == prev_gen) {
+        new_gen = (prev_gen ^ now_mono_ns() ^ 0x9E3779B97F4A7C15ULL) + 1u;
+        if (new_gen == 0 || new_gen == prev_gen) new_gen = prev_gen + 1u;
+        if (new_gen == 0) new_gen = 1u;
+    }
 
     MemIdxHeader *h = mem_hdr(s);
     memset(h, 0, sizeof(*h));
     h->magic = HARN_MEM_IDX_MAGIC;
     h->version = HARN_IDX_VERSION;
     h->next_id = 1;
+    h->reserved[0] = new_gen;
 
     uint64_t log_sz = file_size_fd(s->mem_log_fd);
     s->mem_log_size = log_sz;
     if (log_sz == 0) {
         h->source_size = 0;
+        s->mem_validated_count = 0;
+        s->mem_validated_last_id = 0;
+        s->mem_validated_gen = new_gen;
         return true;
     }
 
@@ -527,6 +569,10 @@ static bool store_mem_rebuild_unlocked(Store *s) {
     arena_free(&a);
     free(raw);
     mem_hdr(s)->source_size = log_sz;
+    uint32_t final_cnt = mem_hdr(s)->count;
+    s->mem_validated_count = final_cnt;
+    s->mem_validated_last_id = (final_cnt > 0) ? mem_entries(s)[final_cnt - 1u].id : 0u;
+    s->mem_validated_gen = mem_hdr(s)->reserved[0];
     return true;
 }
 
@@ -554,17 +600,68 @@ static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout) {
         /* Safe to read mem_hdr(s) because cur_idx_sz == s->mem_map_bytes >= sizeof(MemIdxHeader). */
         const MemIdxHeader *h = mem_hdr(s);
         if (h->magic != HARN_MEM_IDX_MAGIC || h->version != HARN_IDX_VERSION ||
-            h->source_size != cur_log_sz || h->count > s->mem_map_cap) {
+            h->source_size != cur_log_sz || h->count > s->mem_map_cap ||
+            h->reserved[0] != s->mem_validated_gen) {
             stale = true;
         }
     }
     if (!stale) return true;
 
+    uint64_t prev_log_sz = s->mem_log_size;
     s->mem_log_size = cur_log_sz;
+    /* Enterprise O(delta) fast path (S39-B1 hardened): requires non-shrinking log, matching
+     * 64-bit rebuild_gen (reserved[0]), exact validated anchor (pe.id == mem_validated_last_id
+     * + offset/len/NUL invariants), and validates only newly appended entries [mem_validated_count..h.count). */
+    if (cur_log_sz >= prev_log_sz && cur_idx_sz >= sizeof(MemIdxHeader)) {
+        MemIdxHeader h;
+        if (pread_all_fd(s->mem_idx_fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) &&
+            h.magic == HARN_MEM_IDX_MAGIC && h.version == HARN_IDX_VERSION &&
+            h.source_size == cur_log_sz && h.next_id >= 1u &&
+            h.reserved[0] == s->mem_validated_gen) {
+            uint64_t max_entries = (cur_idx_sz - sizeof(MemIdxHeader)) / sizeof(MemIdxEntry);
+            if ((uint64_t)h.count <= max_entries && h.count >= s->mem_validated_count) {
+                uint64_t prev_id = 0;
+                bool prev_ok = true;
+                if (s->mem_validated_count > 0) {
+                    MemIdxEntry pe;
+                    uint64_t poff = sizeof(MemIdxHeader) + (uint64_t)(s->mem_validated_count - 1u) * sizeof(MemIdxEntry);
+                    if (pread_all_fd(s->mem_idx_fd, &pe, sizeof(pe), poff) == (ssize_t)sizeof(pe) &&
+                        pe.id == s->mem_validated_last_id &&
+                        mem_entry_invariants_ok(&pe, h.next_id, cur_log_sz)) {
+                        prev_id = pe.id;
+                    } else {
+                        prev_ok = false;
+                    }
+                }
+                uint64_t new_last_id = prev_id;
+                if (prev_ok && mem_idx_validate_range(s, &h, s->mem_validated_count, prev_id, &new_last_id)) {
+                    if (s->mem_map && !s->read_only && cur_idx_sz == s->mem_map_bytes) {
+                        s->mem_validated_count = h.count;
+                        s->mem_validated_last_id = new_last_id;
+                        return true;
+                    }
+                    if (map_mem_idx(s, h.count, false)) {
+                        s->mem_validated_count = h.count;
+                        s->mem_validated_last_id = new_last_id;
+                        return true;
+                    }
+                    s->mem_validated_count = 0;
+                    s->mem_validated_last_id = 0;
+                    return false;
+                }
+            }
+        }
+    }
+
+    s->mem_validated_count = 0;
+    s->mem_validated_last_id = 0;
     if (mem_idx_is_valid(s)) {
         MemIdxHeader h;
         if (pread_all_fd(s->mem_idx_fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h)) {
-            return map_mem_idx(s, h.count, false);
+            if (map_mem_idx(s, h.count, false)) return true;
+            s->mem_validated_count = 0;
+            s->mem_validated_last_id = 0;
+            return false;
         }
     }
     if (s->read_only) return false;
@@ -578,7 +675,10 @@ static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout) {
         if (mem_idx_is_valid(s)) {
             MemIdxHeader h;
             if (pread_all_fd(s->mem_idx_fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h)) {
-                return map_mem_idx(s, h.count, false);
+                if (map_mem_idx(s, h.count, false)) return true;
+                s->mem_validated_count = 0;
+                s->mem_validated_last_id = 0;
+                return false;
             }
         }
     }
@@ -596,7 +696,7 @@ bool store_mem_sync_now(Store *s) {
 }
 
 bool store_mem_batch_begin(Store *s) {
-    if (!s || s->batch_locked) return false;
+    if (!s || s->read_only || s->batch_locked) return false;
     if (!store_lock(s, LOCK_EX)) return false;
     bool holds_ex = true;
     if (!store_mem_sync_locked(s, &holds_ex)) {
@@ -997,6 +1097,9 @@ uint64_t store_mem_put_ex(Store *s, uint8_t kind, const char *key, const char *t
     mem_entries(s)[h->count++] = e;
     h->next_id = id + 1u;
     h->source_size = s->mem_log_size;
+    s->mem_validated_count = h->count;
+    s->mem_validated_last_id = id;
+    s->mem_validated_gen = h->reserved[0];
     if (need_lock) store_unlock(s);
     return id;
 }
@@ -1347,7 +1450,7 @@ bool store_mem_catalog(const Store *s, Buf *out, size_t max_tokens, bool pinned_
 
 /* B3: Persist durable review event into mem.jsonl so clearance survives store_mem_rebuild! */
 bool store_mem_mark_reviewed(Store *s, uint64_t id) {
-    if (!s || id == 0 || s->mem_log_fd < 0) return false;
+    if (!s || s->read_only || id == 0 || s->mem_log_fd < 0) return false;
     bool need_lock = !s->batch_locked;
     bool holds_ex = true;
     if (need_lock) {
@@ -1468,7 +1571,7 @@ bool store_mem_list_projects(Store *s, Buf *out) {
 }
 
 uint64_t store_blob_put(Store *s, const char *label, const void *data, size_t len) {
-    if (!s || !s->blob_map || len > UINT32_MAX) return 0;
+    if (!s || s->read_only || !s->blob_map || len > UINT32_MAX) return 0;
     bool need_lock = !s->batch_locked;
     if (need_lock && !store_lock(s, LOCK_EX)) return 0;
 

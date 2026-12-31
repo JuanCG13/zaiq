@@ -5361,6 +5361,69 @@ static void test_multichat_and_desktop(void) {
     desktop_server_stop(srv);
     if (live_sse_fd >= 0) close(live_sse_fd);
     buf_free(&resp);
+
+    /* S39-B1 Regressions: O(delta) store sync MUST reject empty-rebuild stale count,
+     * shrunk mem.jsonl, and cross-process rebuild_gen mismatch with corrupted entries! */
+    {
+        char b1dir[320];
+        snprintf(b1dir, sizeof(b1dir), "%s/s39_b1_store", tmp);
+        Store sb1;
+        CHECK(store_open(&sb1, b1dir), "S39-B1: open store");
+        for (int i = 0; i < 5; i++) {
+            char k[32]; snprintf(k, sizeof(k), "k%d", i);
+            CHECK(store_mem_put(&sb1, MEM_KIND_FACT, k, "T", "Body payload text", NULL, false) == (uint64_t)(i + 1),
+                  "S39-B1: seed 5 records");
+        }
+        /* Probe 1: truncate mem.jsonl -> rebuild -> mem_validated_count MUST reset to 0 */
+        CHECK(ftruncate(sb1.mem_log_fd, 0) == 0 && store_mem_rebuild(&sb1) &&
+              sb1.mem_validated_count == 0u && sb1.mem_validated_last_id == 0u,
+              "S39-B1 P1: empty rebuild resets mem_validated_count/last_id to 0");
+        store_close(&sb1);
+
+        /* Probe 2: shrink mem.jsonl to L/2 while keeping count=5 -> store_mem_sync_now MUST rebuild! */
+        CHECK(store_open(&sb1, b1dir), "S39-B1 P2: reopen store");
+        for (int i = 0; i < 5; i++) {
+            char k[32]; snprintf(k, sizeof(k), "p2_%d", i);
+            CHECK(store_mem_put(&sb1, MEM_KIND_FACT, k, "Title", "Some body bytes here", NULL, false) == (uint64_t)(i + 1),
+                  "S39-B1 P2: write 5 records");
+        }
+        uint64_t half_sz = sb1.mem_log_size / 2u;
+        CHECK(ftruncate(sb1.mem_log_fd, (off_t)half_sz) == 0, "S39-B1 P2: shrink mem.jsonl");
+        MemIdxHeader hdr_p2;
+        CHECK(pread_all_fd(sb1.mem_idx_fd, &hdr_p2, sizeof(hdr_p2), 0) == (ssize_t)sizeof(hdr_p2), "read hdr p2");
+        hdr_p2.source_size = half_sz;
+        CHECK(pwrite(sb1.mem_idx_fd, &hdr_p2, sizeof(hdr_p2), 0) == (ssize_t)sizeof(hdr_p2), "patch hdr source_size");
+        CHECK(store_mem_sync_now(&sb1) && store_mem_count(&sb1) < 5u,
+              "S39-B1 P2: log shrink rejects O(delta) fast path and triggers clean rebuild");
+        store_close(&sb1);
+
+        /* Probe 3: s1 & s2 open -> s2 rebuilds (bumps reserved[0] gen) -> corrupt entry 0 NUL in mem.idx -> s1 sync detects & rebuilds! */
+        char b3dir[320];
+        snprintf(b3dir, sizeof(b3dir), "%s/s39_b1_p3", tmp);
+        Store s1p, s2p;
+        CHECK(store_open(&s1p, b3dir), "S39-B1 P3: open s1");
+        for (int i = 0; i < 5; i++) {
+            char k[32]; snprintf(k, sizeof(k), "p3_%d", i);
+            CHECK(store_mem_put(&s1p, MEM_KIND_FACT, k, "CleanTitle", "Body3", NULL, false) == (uint64_t)(i + 1),
+                  "S39-B1 P3: seed 5");
+        }
+        CHECK(store_open(&s2p, b3dir), "S39-B1 P3: open s2");
+        CHECK(store_mem_rebuild(&s2p), "S39-B1 P3: s2 rebuilds and bumps rebuild_gen");
+        /* Corrupt entry 0's trailing NUL byte of title[111] directly in mem.idx! */
+        MemIdxEntry bad_e;
+        CHECK(pread_all_fd(s2p.mem_idx_fd, &bad_e, sizeof(bad_e), sizeof(MemIdxHeader)) == (ssize_t)sizeof(bad_e), "read e0");
+        bad_e.title[sizeof(bad_e.title) - 1u] = 'X';
+        CHECK(pwrite(s2p.mem_idx_fd, &bad_e, sizeof(bad_e), (off_t)sizeof(MemIdxHeader)) == (ssize_t)sizeof(bad_e), "corrupt e0 NUL");
+        CHECK(store_mem_sync_now(&s1p), "S39-B1 P3: s1 detects gen mismatch, catches corrupt e0, and rebuilds");
+        MemIdxEntry fixed_e;
+        CHECK(store_mem_read_entry(&s1p, 1u, &fixed_e) &&
+              fixed_e.title[sizeof(fixed_e.title) - 1u] == '\0' &&
+              strcmp(fixed_e.title, "CleanTitle") == 0,
+              "S39-B1 P3: rebuilt entry 0 has valid NUL terminator and intact title");
+        store_close(&s2p);
+        store_close(&s1p);
+    }
+
     rm_tree_cmd(tmp);
     g_pass++;
 }

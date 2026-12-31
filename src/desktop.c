@@ -2222,20 +2222,23 @@ static void *accept_thread_fn(void *arg) {
         }
 
         int free_i = -1;
-        pthread_mutex_lock(&srv->mu);
-        if (!atomic_load(&srv->stop)) {
-            for (int i = 0; i < DESKTOP_MAX_CONNS; i++) {
-                if (!srv->conns[i].active) {
-                    srv->conns[i].active = true;
-                    srv->conns[i].finished = false;
-                    srv->conns[i].fd = cfd;
-                    srv->conns[i].srv = srv;
-                    free_i = i;
-                    break;
+        for (int attempt = 0; attempt < 2 && free_i < 0; attempt++) {
+            if (attempt == 1) reap_finished_conns(srv);
+            pthread_mutex_lock(&srv->mu);
+            if (!atomic_load(&srv->stop)) {
+                for (int i = 0; i < DESKTOP_MAX_CONNS; i++) {
+                    if (!srv->conns[i].active) {
+                        srv->conns[i].active = true;
+                        srv->conns[i].finished = false;
+                        srv->conns[i].fd = cfd;
+                        srv->conns[i].srv = srv;
+                        free_i = i;
+                        break;
+                    }
                 }
             }
+            pthread_mutex_unlock(&srv->mu);
         }
-        pthread_mutex_unlock(&srv->mu);
 
         if (free_i < 0) {
             if (!atomic_load(&srv->stop)) {
@@ -2372,7 +2375,7 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(cfg ? cfg->port : 0);
 
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 16) != 0) {
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
         if (err_out && err_cap) snprintf(err_out, err_cap, "bind/listen 127.0.0.1 failed: %s", strerror(errno));
         close(lfd);
         close(srv->wake_pipe[0]); close(srv->wake_pipe[1]);

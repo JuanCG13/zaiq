@@ -16,20 +16,20 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~895 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~50 µs**, indexes monorepos with a native **C11 incremental CodeGraph**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~919 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~70 µs**, indexes monorepos with a native **C11 incremental CodeGraph**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
 
 ### By the Numbers
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size (all-in-one)** | **~895 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + CodeGraph + Micro-Browser + Crons + Global Vault |
-| **Resident memory (RSS)** | **~2.6 MB** idle (`0 MB` idle crons) | ~30–100× lighter than Electron/Node/Python agent apps |
-| **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000+ entries |
-| **Global Vault Migration (`engram`)** | **230 ms** (`9,133` obs, `141` skills) | Non-destructive, idempotent import from Engram/Claude/Codex/Antigravity |
-| **Native CodeGraph (44 files / 1k syms)** | **23 ms cold** · **0 ms warm** | Incremental `(mtime, size, hash)` `mmap` CSR index (C/C++/TS/JS/Py/Go/Rust) |
-| **Zero-Idle Cron Tick (`zaiq cron tick`)** | **1.40 ms** (`flock`-safe) | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `catch_up: false` |
-| **Deterministic Compaction (≤5K)** | **49.94 µs p50** (`0` LLM calls) | Zero summarization tokens, zero latency spikes, pinned facts never dropped |
-| **Embedded Desktop UI (`zaiq app`)** | **12.7 KB gzip** (`127.0.0.1:0`) | 256-bit CSPRNG Bearer auth, strict `Host`/`Origin` anti-CSRF/DNS-rebinding |
+| **Binary size (all-in-one)** | **~919 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + CodeGraph + Micro-Browser + Crons + Global Vault |
+| **Resident memory (RSS)** | **~2.0 MB** idle (`+424 KB` after 5,000 turns) | ~30–100× lighter than Electron/Node/Python agent apps; zero long-run leaks |
+| **O(1) Memory Lookup (`mem_get`)** | **4 µs p50 · 6 µs p99** (`24,001` records) | Single `mmap` offset read + `pread()` across multi-process global vault |
+| **16-Process Concurrent Vault** | **25,587 ops/s** (`24,001/24,001` intact) | `flock()` + `O(delta)` generation-verified sync; zero torn lines or lost writes |
+| **5,000-Turn Marathon Endurance** | **1.03 s** (`500` rolls · `70 µs` p50 · `120 µs` p99) | Hard `≤128K` ctx / `≤5K` workmem across 25 crash-reloads; `0` FD leaks |
+| **Enterprise Monorepo CodeGraph** | **63 ms cold · 15 ms warm** (`5,001` files / `20k` syms) | Incremental `(mtime, size, hash)` `mmap` CSR index (`340 µs` p50 queries) |
+| **Zero-Idle Cron Tick (`zaiq cron tick`)** | **1.40 ms** (`16`-proc stampede = `1` fire) | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `flock()` exact-once |
+| **Embedded Desktop UI (`zaiq app`)** | **12.9 KB gzip** (`32`-thread storm = `0` errs) | Single-use 256-bit launch code -> Bearer auth, strict RFC 9110/CSP/CSRF guards |
 
 > [!WARNING]
 > **Autonomous (YOLO) execution by default.** ZaiQ runs shell commands, atomic file writes, and memory tools without interactive confirmation prompts so long-running loops never stall. Guard unattended runs with `--verify-cmd`, `--max-tokens`, or read-only workers (`--ro`).
@@ -40,8 +40,8 @@
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~895 KB pure C11 all-in-one binary**, ~2.6 MB RSS, zero external deps |
-| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **12.7 KB gzip** pastel-blue dark UI over `127.0.0.1:0` HTTP/1.1 + SSE |
+| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~919 KB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
+| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **12.9 KB gzip** pastel-blue dark UI over `127.0.0.1:0` HTTP/1.1 + SSE |
 | **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` project + global `~/.zaiq/global_mem/` vault** (`flock`-safe, cross-project on demand) |
 | **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 incremental CodeGraph (`23 ms` cold / `0 ms` warm)**: `graph_find`, `graph_refs`, `graph_map` |
 | **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick)** |
@@ -134,8 +134,9 @@ curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```bash
 git clone --depth 1 https://github.com/JuanCG13/zaiq.git
 cd zaiq
-make && make install      # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
-make test && make asan    # runs full unit + loopback E2E + ASan/UBSan suite
+make && make install                 # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
+make test && make asan               # runs 21 unit + loopback E2E + ASan/UBSan/LSan tests
+make stress && make stress-asan      # runs 7-workload enterprise stress + ASan/LSan torture suite
 ```
 
 ### Quick Start (Pick Any Provider)
@@ -248,7 +249,23 @@ Measured with `./build/zaiq bench --n 10000` (gcc `-O3 -march=native`, Linux x86
 | `mem_rebuild` (10k JSONL -> `.idx`) | 10,000 | **46.00 ms** total | — | — |
 | `compact_workmem` (≤5K deterministic) | 500 | **49.94 µs** | 85.63 µs | 18,809 ops/s |
 
-Run `make bench` on your own machine to reproduce. For portable release builds across different CPUs, override `OPT`:
+Run `make bench` or `make stress` on your own machine to reproduce.
+
+### Enterprise Stress & Super-Long-Running SLOs (`make stress`)
+
+Measured empirically on Linux x86_64 (`-O3`, plus verified clean under ASan/UBSan/LSan and ThreadSanitizer `-fsanitize=thread`, `0` FD leaks across all 7 workloads):
+
+| Workload | Scale | Observed Result |
+| :--- | :--- | :--- |
+| **W1: Marathon Endurance** | `5,000` turns, `500` auto-rolls, `25` crash-reloads | `1.03 s` total · compact `p50=70 µs` / `p99=120 µs` · `max_ctx=40.9k/131k` · `max_wm=1.98k/5k` · RSS delta `+424 KB` |
+| **W2: Monorepo CodeGraph** | `5,001` polyglot files (`20,001` syms, `16,000` edges) | `63 ms` cold · `15 ms` warm (`4,976` reused) · `1,000` queries `p50=340 µs` / `p99=932 µs` |
+| **W3: Global Vault Contention** | `16` OS procs (`12` writers × `2,000` + `4` readers) | `24,001/24,001` intact in `938 ms` (**`25,587 ops/s`**) · `O(1)` pread `p50=4 µs` / `p99=6 µs` |
+| **W4: Multi-Chat & Crash Safety** | `8` procs × `40` reg ops + `600` concurrent turns | `256/256` chats (`0600`) + `600/600` turns + simulated `SIGKILL` torn-tail recovery in `347 ms` |
+| **W5: Desktop HTTP/SSE + Chaos** | `32` threads (`2,344+` reqs, Slowloris, smuggling, races) | `1,920` 200s · `0` 503s · `60` SSE · `244` attacks blocked · `0` errs (`p50=1.33 ms` / `p99=4.46 ms`) |
+| **W6: Subagent & Cron Stampede** | `30` subagent workers + `16`-proc simultaneous `cron_tick` | `0` orphan grandchildren (`ESRCH`) · `0` temp leftovers · exact-once cron (`fires=1`) |
+| **W7: Blob Externalization** | `500` heterogeneous blobs (`66.8 MB` `blobs.log`) | `168 ms` write · **`1 ms`** full `blobs.idx` rebuild · `2,000` random 4 KB preads `p50=2 µs` / `p99=4 µs` |
+
+For portable release builds across different CPUs, override `OPT`:
 
 ```bash
 make OPT="-O3"

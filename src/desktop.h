@@ -6,8 +6,8 @@
 #include <pthread.h>
 #include <signal.h>
 
-#define DESKTOP_MAX_CONNS 16
-#define DESKTOP_MAX_SSE   8
+#define DESKTOP_MAX_CONNS 32
+#define DESKTOP_MAX_SSE   12
 
 typedef struct {
     const char *cwd;          /* active workspace root (default getcwd) */

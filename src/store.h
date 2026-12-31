@@ -89,6 +89,9 @@ typedef struct {
     void    *mem_map;
     size_t   mem_map_bytes;
     uint32_t mem_map_cap;
+    uint32_t mem_validated_count;
+    uint64_t mem_validated_last_id;
+    uint64_t mem_validated_gen;
     uint64_t mem_log_size;
 
     int      blob_log_fd;
