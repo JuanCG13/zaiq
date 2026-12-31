@@ -818,15 +818,35 @@ static void prefs_load_file(ExtUserPrefs *prefs, const char *path) {
     if (def && def->type == JSON_OBJ) {
         const char *pv = json_get_str(def, "provider", NULL);
         const char *am = json_get_str(def, "agy_model", NULL);
+        const char *cm = json_get_str(def, "codex_model", NULL);
+        const char *oam = json_get_str(def, "openai_model", NULL);
         const char *om = json_get_str(def, "openrouter_model", NULL);
+        const char *cu = json_get_str(def, "custom_url", NULL);
+        const char *cmod = json_get_str(def, "custom_model", NULL);
+        const char *cke = json_get_str(def, "custom_key_env", NULL);
         const char *ef = json_get_str(def, "effort", NULL);
         if (pv && pv[0]) copy_single_line_utf8(prefs->provider, sizeof(prefs->provider), pv, strlen(pv));
         if (am && am[0]) copy_single_line_utf8(prefs->agy_model, sizeof(prefs->agy_model), am, strlen(am));
+        if (cm && cm[0]) copy_single_line_utf8(prefs->codex_model, sizeof(prefs->codex_model), cm, strlen(cm));
+        if (oam && oam[0]) copy_single_line_utf8(prefs->openai_model, sizeof(prefs->openai_model), oam, strlen(oam));
         if (om && om[0]) copy_single_line_utf8(prefs->openrouter_model, sizeof(prefs->openrouter_model), om, strlen(om));
+        if (cu && cu[0]) copy_single_line_utf8(prefs->custom_url, sizeof(prefs->custom_url), cu, strlen(cu));
+        if (cmod && cmod[0]) copy_single_line_utf8(prefs->custom_model, sizeof(prefs->custom_model), cmod, strlen(cmod));
+        if (cke && cke[0]) copy_single_line_utf8(prefs->custom_key_env, sizeof(prefs->custom_key_env), cke, strlen(cke));
         if (ef && ef[0]) copy_single_line_utf8(prefs->effort, sizeof(prefs->effort), ef, strlen(ef));
     }
     arena_free(&a);
     buf_free(&b);
+}
+
+static bool append_json_kv_if(Buf *out, bool *first, const char *key, const char *val) {
+    if (!val || !val[0]) return true;
+    bool ok = buf_append_str(out, *first ? "\n    " : ",\n    ") &&
+              buf_append_json_str(out, key, strlen(key)) &&
+              buf_append_str(out, ": ") &&
+              buf_append_json_str(out, val, strlen(val));
+    *first = false;
+    return ok;
 }
 
 static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
@@ -851,29 +871,21 @@ static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
                           (i + 1u < cmap->len) ? "," : "");
     }
     ok = ok && buf_append_str(&out, "  }");
-    if (ok && prefs && (prefs->provider[0] || prefs->agy_model[0] ||
-                        prefs->openrouter_model[0] || prefs->effort[0])) {
+    if (ok && prefs && (prefs->provider[0] || prefs->agy_model[0] || prefs->codex_model[0] ||
+                        prefs->openai_model[0] || prefs->openrouter_model[0] ||
+                        prefs->custom_url[0] || prefs->custom_model[0] ||
+                        prefs->custom_key_env[0] || prefs->effort[0])) {
         ok = buf_append_str(&out, ",\n  \"defaults\": {");
         bool first = true;
-        if (ok && prefs->provider[0]) {
-            ok = buf_append_str(&out, "\n    \"provider\": ") &&
-                 buf_append_json_str(&out, prefs->provider, strlen(prefs->provider));
-            first = false;
-        }
-        if (ok && prefs->agy_model[0]) {
-            ok = buf_append_str(&out, first ? "\n    \"agy_model\": " : ",\n    \"agy_model\": ") &&
-                 buf_append_json_str(&out, prefs->agy_model, strlen(prefs->agy_model));
-            first = false;
-        }
-        if (ok && prefs->openrouter_model[0]) {
-            ok = buf_append_str(&out, first ? "\n    \"openrouter_model\": " : ",\n    \"openrouter_model\": ") &&
-                 buf_append_json_str(&out, prefs->openrouter_model, strlen(prefs->openrouter_model));
-            first = false;
-        }
-        if (ok && prefs->effort[0]) {
-            ok = buf_append_str(&out, first ? "\n    \"effort\": " : ",\n    \"effort\": ") &&
-                 buf_append_json_str(&out, prefs->effort, strlen(prefs->effort));
-        }
+        ok = ok && append_json_kv_if(&out, &first, "provider", prefs->provider);
+        ok = ok && append_json_kv_if(&out, &first, "agy_model", prefs->agy_model);
+        ok = ok && append_json_kv_if(&out, &first, "codex_model", prefs->codex_model);
+        ok = ok && append_json_kv_if(&out, &first, "openai_model", prefs->openai_model);
+        ok = ok && append_json_kv_if(&out, &first, "openrouter_model", prefs->openrouter_model);
+        ok = ok && append_json_kv_if(&out, &first, "custom_url", prefs->custom_url);
+        ok = ok && append_json_kv_if(&out, &first, "custom_model", prefs->custom_model);
+        ok = ok && append_json_kv_if(&out, &first, "custom_key_env", prefs->custom_key_env);
+        ok = ok && append_json_kv_if(&out, &first, "effort", prefs->effort);
         ok = ok && buf_append_str(&out, "\n  }");
     }
     ok = ok && buf_append_str(&out, "\n}\n");
@@ -884,6 +896,264 @@ static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
         return false;
     }
     buf_free(&out);
+    return true;
+}
+
+static void ext_wipe_buf_free(Buf *b) {
+    if (b->data && b->cap > 0) {
+        volatile unsigned char *p = (volatile unsigned char *)b->data;
+        for (size_t i = 0; i < b->cap; i++) p[i] = 0;
+    }
+    buf_free(b);
+}
+
+static bool valid_secret_provider(const char *k) {
+    if (!k || !k[0]) return false;
+    return strcmp(k, "openai") == 0 || strcmp(k, "openrouter") == 0 || strcmp(k, "custom") == 0;
+}
+
+static bool valid_api_key_str(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++, n++) {
+        if (n >= 1024u) return false;
+        if (*p <= 0x20u || *p >= 0x7Fu) return false;
+    }
+    return n > 0;
+}
+
+static void ext_wipe_bytes(void *ptr, size_t n) {
+    if (!ptr || n == 0) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (n--) *p++ = 0;
+}
+
+static bool read_secret_file_strict(const char *zdir, char **buf_out, size_t *len_out) {
+    *buf_out = NULL;
+    *len_out = 0;
+    int dfd = open(zdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return false;
+    int fd = openat(dfd, "secrets.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(dfd);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0077u) != 0 ||
+        st.st_size <= 0 || st.st_size > 65536) {
+        close(fd);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *raw = (char *)malloc(sz + 1u);
+    if (!raw) {
+        close(fd);
+        return false;
+    }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, raw + got, sz - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ext_wipe_bytes(raw, sz + 1u);
+            free(raw);
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got == 0) {
+        ext_wipe_bytes(raw, sz + 1u);
+        free(raw);
+        return false;
+    }
+    raw[got] = '\0';
+    *buf_out = raw;
+    *len_out = got;
+    return true;
+}
+
+bool ext_secret_get(const char *home_dir, const char *provider_key, char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (!valid_secret_provider(provider_key)) return false;
+    if (out && out_cap == 0) return false;
+    char hbuf[4096];
+    const char *h = home_dir;
+    if (!h || !h[0]) {
+        if (!ext_resolve_home(hbuf, sizeof(hbuf))) return false;
+        h = hbuf;
+    }
+    char zdir[4096];
+    if (!path_join(zdir, sizeof(zdir), h, ".zaiq")) return false;
+    char *raw = NULL;
+    size_t raw_len = 0;
+    if (!read_secret_file_strict(zdir, &raw, &raw_len)) return false;
+
+    Arena a;
+    arena_init(&a, 8192u);
+    const JsonVal *root = json_parse(raw, raw_len, &a, NULL);
+    const JsonVal *keys = root ? json_get(root, "api_keys") : NULL;
+    const char *v = keys ? json_get_str(keys, provider_key, NULL) : NULL;
+    bool found = false;
+    if (v && valid_api_key_str(v)) {
+        if (!out) {
+            found = true;
+        } else {
+            size_t vl = strlen(v);
+            if (vl < out_cap) {
+                memcpy(out, v, vl + 1u);
+                found = true;
+            }
+        }
+    }
+    arena_wipe_free(&a);
+    ext_wipe_bytes(raw, raw_len + 1u);
+    free(raw);
+    return found;
+}
+
+static bool secrets_mutate(const char *home_dir, const char *provider_key, const char *new_val,
+                           char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!valid_secret_provider(provider_key)) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid provider key (use openai, openrouter, or custom)");
+        return false;
+    }
+    if (new_val && !valid_api_key_str(new_val)) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "API key contains whitespace or invalid control characters");
+        return false;
+    }
+    char hbuf[4096];
+    const char *h = home_dir;
+    if (!h || !h[0]) {
+        if (!ext_resolve_home(hbuf, sizeof(hbuf))) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "HOME directory unavailable");
+            return false;
+        }
+        h = hbuf;
+    }
+    char zdir[4096], spath[4096];
+    if (!path_join(zdir, sizeof(zdir), h, ".zaiq") ||
+        !path_join(spath, sizeof(spath), zdir, "secrets.json")) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "failed resolving ~/.zaiq/secrets.json");
+        return false;
+    }
+    struct stat zst;
+    if (lstat(zdir, &zst) == 0) {
+        if (!S_ISDIR(zst.st_mode)) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "refusing symlinked or non-directory ~/.zaiq");
+            return false;
+        }
+    } else {
+        if (!mkdir_p(zdir)) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "failed creating ~/.zaiq directory");
+            return false;
+        }
+        (void)chmod(zdir, 0700);
+    }
+
+    static const char *const PKEYS[3] = { "openai", "openrouter", "custom" };
+    char vals[3][1024];
+    memset(vals, 0, sizeof(vals));
+    for (int i = 0; i < 3; i++) {
+        (void)ext_secret_get(h, PKEYS[i], vals[i], sizeof(vals[i]));
+        if (strcmp(PKEYS[i], provider_key) == 0) {
+            ext_wipe_bytes(vals[i], sizeof(vals[i]));
+            if (new_val) {
+                size_t nl = strlen(new_val);
+                if (nl < sizeof(vals[i])) memcpy(vals[i], new_val, nl + 1u);
+            }
+        }
+    }
+
+    /* Pre-reserve enough capacity so buf_append never reallocs/copies secret bytes in heap. */
+    Buf out;
+    buf_init(&out);
+    bool ok = buf_reserve(&out, 8192u) && buf_append_str(&out, "{\n  \"api_keys\": {");
+    bool first = true;
+    for (int i = 0; ok && i < 3; i++) {
+        if (vals[i][0]) ok = append_json_kv_if(&out, &first, PKEYS[i], vals[i]);
+    }
+    ok = ok && buf_append_str(&out, first ? "}\n}\n" : "\n  }\n}\n");
+
+    ext_wipe_bytes(vals, sizeof(vals));
+
+    if (!ok || !atomic_write_file_mode(spath, out.data, out.len, 0600)) {
+        ext_wipe_buf_free(&out);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "failed writing ~/.zaiq/secrets.json (0600)");
+        return false;
+    }
+    ext_wipe_buf_free(&out);
+    return true;
+}
+
+bool ext_secret_set(const char *home_dir, const char *provider_key, const char *api_key,
+                    char *err_out, size_t err_cap) {
+    return secrets_mutate(home_dir, provider_key, api_key, err_out, err_cap);
+}
+
+bool ext_secret_clear(const char *home_dir, const char *provider_key,
+                      char *err_out, size_t err_cap) {
+    return secrets_mutate(home_dir, provider_key, NULL, err_out, err_cap);
+}
+
+void ext_secret_mask(const char *secret, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    if (!secret || !secret[0]) {
+        snprintf(out, out_cap, "(unset)");
+        return;
+    }
+    size_t n = strlen(secret);
+    if (n < 14u) {
+        snprintf(out, out_cap, "****");
+        return;
+    }
+    snprintf(out, out_cap, "%.4s...%s", secret, secret + n - 4u);
+}
+
+bool ext_normalize_chat_url(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap < 32u) return false;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    size_t n = strlen(raw);
+    while (n > 0 && (raw[n - 1u] == ' ' || raw[n - 1u] == '\t' || raw[n - 1u] == '\r' || raw[n - 1u] == '\n')) n--;
+    if (n < 8u || n >= out_cap - 24u) return false;
+    if (strncmp(raw, "http://", 7) != 0 && strncmp(raw, "https://", 8) != 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)raw[i] <= 0x20u || (unsigned char)raw[i] >= 0x7Fu) return false;
+    }
+    const char *after_scheme = (raw[4] == 's') ? (raw + 8) : (raw + 7);
+    size_t scheme_len = (size_t)(after_scheme - raw);
+    while (n > scheme_len && raw[n - 1u] == '/') n--;
+    if (n <= scheme_len) return false;
+
+    const char *slash = (const char *)memchr(after_scheme, '/', (size_t)((raw + n) - after_scheme));
+    size_t host_len = slash ? (size_t)(slash - after_scheme) : (size_t)((raw + n) - after_scheme);
+    if (host_len == 0 || after_scheme[0] == '/' || after_scheme[0] == ':' ||
+        after_scheme[0] == '?' || after_scheme[0] == '#') {
+        return false;
+    }
+
+    if (n >= 17u && memcmp(raw + n - 17u, "/chat/completions", 17u) == 0) {
+        memcpy(out, raw, n);
+        out[n] = '\0';
+        return true;
+    }
+    if (!slash) {
+        int w = snprintf(out, out_cap, "%.*s/v1/chat/completions", (int)n, raw);
+        return w > 0 && (size_t)w < out_cap;
+    }
+    if (n >= 7u && memcmp(raw + n - 7u, "/openai", 7u) == 0) {
+        int w = snprintf(out, out_cap, "%.*s/v1/chat/completions", (int)n, raw);
+        return w > 0 && (size_t)w < out_cap;
+    }
+    if ((n >= 3u && memcmp(raw + n - 3u, "/v1", 3u) == 0) ||
+        (n >= 4u && memcmp(raw + n - 4u, "/api", 4u) == 0)) {
+        int w = snprintf(out, out_cap, "%.*s/chat/completions", (int)n, raw);
+        return w > 0 && (size_t)w < out_cap;
+    }
+    memcpy(out, raw, n);
+    out[n] = '\0';
     return true;
 }
 

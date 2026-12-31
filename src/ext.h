@@ -92,17 +92,33 @@ const ExtPlugin *ext_find_plugin(const ExtRegistry *reg, const char *name);
 bool ext_plugin_set_enabled(const ExtRegistry *reg, const char *plugin_name, bool enabled,
                             char *err_out, size_t err_cap);
 
-/* Persisted user defaults (last selected provider, per-provider model, effort) in ~/.zaiq/config.json. */
+/* Persisted user defaults (last selected provider, per-provider model/URL, effort) in ~/.zaiq/config.json. */
 typedef struct {
     char provider[32];
     char agy_model[256];
+    char codex_model[256];
+    char openai_model[256];
     char openrouter_model[256];
+    char custom_url[512];
+    char custom_model[256];
+    char custom_key_env[128];
     char effort[16];
 } ExtUserPrefs;
 
 bool ext_prefs_load(const char *home_dir, ExtUserPrefs *out);
 bool ext_prefs_save(const char *home_dir, const ExtUserPrefs *prefs,
                     char *err_out, size_t err_cap);
+
+/* Secure 0600-permissioned API key storage in $HOME/.zaiq/secrets.json (never repo-local). */
+bool ext_secret_get(const char *home_dir, const char *provider_key, char *out, size_t out_cap);
+bool ext_secret_set(const char *home_dir, const char *provider_key, const char *api_key,
+                    char *err_out, size_t err_cap);
+bool ext_secret_clear(const char *home_dir, const char *provider_key,
+                      char *err_out, size_t err_cap);
+void ext_secret_mask(const char *secret, char *out, size_t out_cap);
+
+/* Normalize an OpenAI-compatible base URL (appends /v1/chat/completions or /chat/completions if needed). */
+bool ext_normalize_chat_url(const char *raw, char *out, size_t out_cap);
 
 /* Clone a plugin git repo into $HOME/.zaiq/plugins/<name> safely (no shell). */
 bool ext_plugin_install_git(const ExtRegistry *reg, const char *git_url,

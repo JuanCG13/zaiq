@@ -881,6 +881,10 @@ static bool static_vision_model(const char *model) {
         "/o3-", "/o4-", "deepseek-v4.1-flash", "pixtral", "qwen2.5-vl", "qwen-vl", "gemma-3",
         "llama-3.2-11b-vision", "llama-3.2-90b-vision", "internvl", "llava", NULL
     };
+    if (strcmp(model, "o3") == 0 || strncmp(model, "o3-", 3) == 0 ||
+        strcmp(model, "o4") == 0 || strncmp(model, "o4-", 3) == 0) {
+        return true;
+    }
     for (int i = 0; hints[i]; i++) {
         if (str_contains_ci(model, hints[i])) return true;
     }
@@ -894,11 +898,14 @@ VisionCap image_check_vision(const char *store_dir, bool is_agy, const char *mod
         return VISION_UNKNOWN;
     }
     if (is_agy) {
-        if (str_contains_ci(model, "gemini") || str_contains_ci(model, "claude")) {
-            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "via read_file");
+        if (str_contains_ci(model, "gemini") || str_contains_ci(model, "claude") ||
+            str_contains_ci(model, "gpt-") || str_contains_ci(model, "codex") ||
+            strcmp(model, "o3") == 0 || strncmp(model, "o3-", 3) == 0 ||
+            strncmp(model, "o4-", 3) == 0) {
+            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "via local file path");
             return VISION_YES;
         }
-        if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "unverified agy model");
+        if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "unverified CLI model");
         return VISION_UNKNOWN;
     }
 

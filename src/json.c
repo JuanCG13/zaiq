@@ -153,12 +153,20 @@ static bool parse_string(JsonParser *p, const char **ptr_out, size_t *len_out) {
     p->pos = end + 1u;
     char *copy = arena_strndup(p->arena, tmp.data ? tmp.data : "", tmp.len);
     size_t slen = tmp.len;
+    if (tmp.data && tmp.cap > 0) {
+        volatile unsigned char *vp = (volatile unsigned char *)tmp.data;
+        for (size_t i = 0; i < tmp.cap; i++) vp[i] = 0;
+    }
     buf_free(&tmp);
     if (!copy) return fail(p, "oom");
     *ptr_out = copy;
     *len_out = slen;
     return true;
 oom:
+    if (tmp.data && tmp.cap > 0) {
+        volatile unsigned char *vp = (volatile unsigned char *)tmp.data;
+        for (size_t i = 0; i < tmp.cap; i++) vp[i] = 0;
+    }
     buf_free(&tmp);
     return fail(p, "oom");
 }

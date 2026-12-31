@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Zero-dependency C11 AI agent CLI harness engineered for microsecond pointer memory, deterministic ≤5K compaction, and long-running autonomous loops.</strong>
+  <strong>Zero-dependency C11 AI agent CLI harness engineered for microsecond pointer memory, deterministic ≤5K compaction, and long-running autonomous loops across OpenAI, OpenRouter, any OpenAI-compatible API, and local models.</strong>
 </p>
 
 <p align="center">
@@ -16,13 +16,13 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~300 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~390 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
 
 ### By the Numbers
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size** | **~300 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
+| **Binary size** | **~390 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
 | **Resident memory (RSS)** | **~2.6 MB** idle | ~30–100× lighter than typical JS/Python agent CLIs |
 | **Build time** | **< 1 second** (`cc` + `make`) | Native install on Linux, macOS, and WSL2 from source |
 | **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000 entries |
@@ -40,28 +40,47 @@
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~300 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
+| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~390 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
 | **Memory lookup** | Scans full JSON/Markdown logs or calls an embedding DB | **O(1) `mmap` index + single `pread()`** (`2.3 µs` p50 across 10,000 entries) |
 | **Compaction** | Slow, lossy LLM summarization calls that cost extra tokens | **Deterministic ≤5K tiered compaction in `~50 µs`** (0 LLM calls, pinned invariants preserved) |
 | **Context runaway** | Silent drift, truncated tool pairs, or broken mid-turn loops | **Hard ≤128K ceiling + 90% auto-roll** preserving intact `assistant(tool_calls)` + `tool` bridges |
 | **Long-running autonomy** | Stops on step limits or loses progress on crashes / `Ctrl+C` | **Unlimited steps by default**, `zaiq goal` + `--verify-cmd`, interrupted-request recovery, `roll/checkpoint` |
+| **Provider freedom** | Locked to one vendor SDK or fragile config files | **OpenAI, OpenRouter, any OpenAI-compatible API** (`groq`, `deepseek`, `xai`, `mistral`, `ollama`, `vLLM`) + **OpenAI Codex Device Code** |
+| **Extensions & MCP** | Heavy plugin runtimes, eager server spawns, schema bloat | **Drop-in `SKILL.md` / plugin discovery (~12 ms)** + **native C11 MCP client** (`mcp_list`/`mcp_call`, SHA-256 trust gate, 0 startup spawns) |
 | **Parallel delegation** | Shared mutable state or heavyweight agent frameworks | **Isolated subprocess fan-out (`/agents`, `subagent run`)**: single `poll()` loop, `O_CLOEXEC` FD isolation, `setpgid` cleanup |
-| **Multimodal & UX** | Flaky paste or blind image sends to text-only models | **`Ctrl+V` / drag-and-drop image paste** with pure-C header parser + lazy OpenRouter vision detection |
 
 ---
 
 ## Architecture
+
+ZaiQ uses a **hexagonal (ports-and-adapters) core in C11**: the memory store, deterministic compactor, terminal UX, subagent pool, and extensions gateway never depend on any specific LLM vendor.
 
 ```mermaid
 flowchart LR
     U["Terminal UI (termios + ANSI 256)<br/>Live /menu · Mid-run Steer · Ctrl+V Images"] --> O["ZaiQ Core Loop (C11)"]
     O --> C["Deterministic Compactor<br/>≤128K Cap · ≤5K WorkMem · 90% Auto-Roll"]
     O --> S["Pointer Store (.zaiq/)<br/>mmap mem.idx / blobs.idx + O(1) pread"]
-    O --> B1["agy Provider (Warm stream-json)<br/>Live commentary · think_tok · read_file vision"]
-    O --> B2["OpenRouter / Local HTTP/1.1<br/>POSIX TCP + pipe-fd curl · Base64 vision"]
+    O --> H["HTTP / OpenAI-Compatible Port<br/>OpenAI · OpenRouter · Custom / Local APIs"]
+    O --> A["Local CLI Subprocess Port<br/>Codex Device Code · Optional CLI Adapters"]
+    O --> E["Extensions & MCP Gateway<br/>SKILL.md · Plugins · Stdio & HTTP MCP"]
     O --> P["Subagent Pool (Single poll() Loop)<br/>≤6 Isolated Workers · --ro · M#/B# Ingest"]
     P --> S
 ```
+
+---
+
+## Supported Backends
+
+Switch backends anytime with `--provider`, `/provider`, or `zaiq auth` — your last selected provider and per-provider model persist automatically in `~/.zaiq/config.json`, while saved API keys are stored atomically with **`0600`** permissions in `~/.zaiq/secrets.json` (never inside your git repo).
+
+| Backend | How to Connect | Notes |
+| :--- | :--- | :--- |
+| **OpenAI API** (`openai`) | `zaiq auth set openai` or `export OPENAI_API_KEY="sk-..."` | `gpt-5`, `gpt-5-mini`, `o3`, `o4-mini`, `gpt-4.1` (`max_completion_tokens` native) |
+| **OpenAI Codex Device Code** (`codex`) | `zaiq auth openai-device` (official `codex login --device-auth`) | ChatGPT / Codex subscription via official Device Code flow — zero credential scraping |
+| **OpenRouter** (`openrouter`) | `zaiq auth set openrouter` or `export OPENROUTER_API_KEY="sk-or-..."` | Multi-model routing, `include_reasoning`, cached 24h vision capability detection |
+| **Any OpenAI-Compatible API** (`custom`) | `zaiq auth set <preset>` or `--url <endpoint> --model <id>` | Built-in 1-word presets: `groq`, `deepseek`, `together`, `fireworks`, `xai`, `mistral`, `ollama` (auto-appends `/chat/completions`) |
+| **Local LLMs (Ollama / vLLM / llama.cpp)** | `zaiq auth set ollama` or `zaiq --url http://127.0.0.1:8000/v1 --model local` | No API key required on localhost; full tool calling + `<=5K` compaction |
+| **Optional Local CLI Adapters** (`agy`) | Auto-detected if `agy` is installed on `PATH`, or `--provider agy` | Delegates to local CLI subprocess with warm `stream-json` and `<=5K` auto-roll |
 
 ---
 
@@ -114,23 +133,30 @@ make && make install      # installs to ~/.local/bin/zaiq (override with PREFIX=
 make test && make asan    # runs full unit + loopback E2E + ASan/UBSan suite
 ```
 
-### First Run & Connecting Backends
+### Quick Start (Pick Any Provider)
 
 ```bash
-# Auto-detected default (uses `agy` if installed on PATH, else OpenRouter)
-export OPENROUTER_API_KEY="sk-or-..."   # skip if using official `agy` CLI
+# 1) OpenAI API (interactive masked prompt -> saved 0600 in ~/.zaiq/secrets.json)
+zaiq auth set openai
 zaiq
 
-# Explicit OpenRouter (pure C11 pread/mmap loop, ~1K base prompt)
-zaiq --provider openrouter
+# 2) OpenAI Codex via official Device Code (works over SSH / headless terminals too)
+zaiq auth openai-device
+zaiq --provider codex
 
-# Any local OpenAI-compatible server (vLLM, llama.cpp, Ollama, etc.)
-zaiq --url http://127.0.0.1:8000/v1/chat/completions --model local
+# 3) Any OpenAI-compatible API in one command (groq, deepseek, xai, mistral, together, fireworks, ollama)
+zaiq auth set groq
+# Or any custom base URL + model:
+zaiq auth set custom --url https://api.deepseek.com/v1 --model deepseek-chat
 
-# Switch live inside the REPL without restarting
-/provider openrouter
+# 4) Or use standard environment variables without saving keys to disk
+export OPENAI_API_KEY="sk-..."        # or OPENROUTER_API_KEY / ZAIQ_API_KEY
+zaiq --provider openai
+
+# 5) Switch backends, models, or keys live inside the REPL
+/provider
 /model
-/effort high
+/auth status
 ```
 
 ---
@@ -156,7 +182,7 @@ Every turn enforces `max_ctx <= 131072` and `max_workmem <= 5000` with zero LLM 
 - **Tier 1**: Pinned invariants & constraints (`/pin`, `[M#*]`) — never evicted.
 - **Tier 2**: Recent memory pointers (`[M#]`).
 - **Tier 3**: Collapsed episodic ledger (`[T#] ... -> B#`).
-- **90% Auto-Roll**: At `>=90%` context (including mid-turn inside `agy`), ZaiQ saves a superseding `roll/checkpoint` pointer, rolls history down to `<=5K` working memory + an intact recent bridge in microseconds, and keeps running seamlessly.
+- **90% Auto-Roll**: At `>=90%` context, ZaiQ saves a superseding `roll/checkpoint` pointer, rolls history down to `<=5K` working memory + an intact recent bridge in microseconds, and keeps running seamlessly.
 
 ### 3. Isolated Parallel Subagents (`/agents`, `subagent run`, `spawn_subagents`)
 Fan out up to **6 workers** (default **4 concurrent**) with bulkhead isolation:
@@ -165,7 +191,7 @@ Fan out up to **6 workers** (default **4 concurrent**) with bulkhead isolation:
 
 ```bash
 # Inside the interactive REPL (aliases: /agents, /sub, /swarm)
-/agents @gemini-helium-low --ro sec: audit auth flow | perf: profile hot loops | docs: verify README flags
+/agents @gpt-5-mini --ro sec: audit auth flow | perf: profile hot loops | docs: verify README flags
 /agents list
 
 # From shell or orchestrated by an agent
@@ -178,21 +204,21 @@ zaiq subagent run --ro --parallel 4 \
 - **`Ctrl+V`** reads clipboard images natively on **Linux** (`wl-paste` on Wayland / `xclip` on X11, including `text/uri-list` paths) and **macOS** (`pngpaste`, built-in `osascript` PNG fallback, or `pbpaste` path fallback).
 - **Bracketed paste / drag-and-drop** auto-detects local paths and `file://` URIs without losing your current draft.
 - **Pure-C header parser** validates magic bytes and extracts exact `W×H` dimensions for **PNG** (`IHDR`), **JPEG** (`SOF`), **GIF** (`87a`/`89a`), and **WebP** (`VP8X`/`VP8L`/`VP8`) up to `20 MiB`.
-- **Automatic vision check**: OpenRouter lazily fetches and caches `/api/v1/models` `input_modalities` for 24 h (with 10-minute offline backoff); `agy` routes saved absolute paths via `read_file`. Sending images to a text-only model (`vision ✗`) is blocked cleanly without losing your typed prompt.
+- **Automatic vision check**: Instant static capability check for OpenAI/Codex/Gemini/Claude vision models plus 24 h cached OpenRouter catalog lookup. Sending images to a text-only model (`vision ✗`) is blocked cleanly without losing your typed prompt.
 
-### 5. Drop-In Skills, Plugins & Native MCP Client (Claude Code + Antigravity Compatible)
-Zero-migration compatibility with existing setups — no files to rewrite and zero startup/context bloat:
+### 5. Drop-In Skills, Plugins & Native MCP Client
+Zero-migration compatibility with existing skill/plugin setups — no files to rewrite and zero startup/context bloat:
 - **Skills (`SKILL.md`) & Rules (`AGENTS.md`/`CLAUDE.md`)**: Auto-discovers `.zaiq/`, `.agents/`, `.claude/` (walking up to `.git`) and `~/.zaiq/`, `~/.agents/`, `~/.claude/`, `~/.gemini/config/`. Parses only the first `2 KB` YAML frontmatter per skill (~12 ms across 150+ skills), caps the progressive-disclosure index at **`<= 1,000` tokens**, and loads full bodies on demand via `skill_read(name)` or `/<skill-name>`.
 - **Plugins**: Supports `plugin.json`, `.claude-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, and `.gemini-plugin/plugin.json` bundles (skills + rules + MCP). Enable/disable overrides persist in `~/.zaiq/config.json` without mutating plugin directories (repo configs can never re-enable disabled global plugins).
 - **Native MCP Client (Stdio JSON-RPC 2.0 + Streamable HTTP 2025-03-26)**:
   - Reads `mcpServers` from `.mcp.json`, `mcp_config.json`, `~/.claude.json`, and enabled plugins with **0 processes spawned at startup**.
   - **Meta-Tool Gateway (`mcp_list` + `mcp_call`)**: ~250 fixed tokens regardless of how many MCP servers you connect; large outputs (`> 2048 B`) automatically externalize to `B#` pointers.
-  - **Hardened for YOLO mode**: Project-local MCP servers require explicit SHA-256-pinned trust (`/mcp trust` / `zaiq mcp trust`) before execution; `${ENV_VAR}` secrets expand strictly in wiped memory (and pass via `/dev/fd` pipe to `curl`, never `argv`/stderr/cache); `--ro` mode enforces live-verified `annotations.readOnlyHint: true` (fail-closed); under `agy`, ZaiQ avoids duplicating Antigravity-managed global MCP servers.
+  - **Hardened for YOLO mode**: Project-local MCP servers require explicit SHA-256-pinned trust (`/mcp trust` / `zaiq mcp trust`) before execution; `${ENV_VAR}` secrets expand strictly in wiped memory (and pass via `/dev/fd` pipe to `curl`, never `argv`/stderr/cache); `--ro` mode enforces live-verified `annotations.readOnlyHint: true` (fail-closed).
 
 ### 6. Real-Time Terminal UX
 - Minimalist pastel-blue ANSI 256 palette (`NO_COLOR` and `isatty` aware; clean raw output when piped).
 - Opens clean on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and text selection always work.
-- Wrapped multi-row `termios` editor, live `/` command dropdown, interactive arrow-key `/model` & `/effort` selectors, live active-model status bar, real-time mid-run steering (`↳ type to steer…`) with microsecond self-pipe spinner wakeup, live commentary (`◆`), and `thinking_tokens` telemetry.
+- Wrapped multi-row `termios` editor, live `/` command dropdown, interactive arrow-key `/provider`, `/model`, and `/effort` selectors, live header & status bar refresh, real-time mid-run steering (`↳ type to steer…`) with microsecond self-pipe spinner wakeup, live commentary (`◆`), and `thinking_tokens` telemetry.
 
 ---
 
@@ -224,8 +250,9 @@ make OPT="-O3"
 | :--- | :--- |
 | `zaiq [chat] [options]` | Interactive REPL (or single-shot with `-p "<prompt>"`) |
 | `zaiq goal "<objective>" [options]` | Autonomous loop with `<=5K` rolls, `--verify-cmd`, `--max-iters`, `--max-tokens` |
+| `zaiq auth [status\|set\|clear\|openai-device]` | Configure `0600` API keys, presets/custom URLs, or OpenAI Codex Device Code login |
 | `zaiq subagent run --task "[role:]brief" ...` | Run up to 6 isolated parallel workers (`--ro`, `--parallel N`, `--timeout S`) |
-| `zaiq skills [list\|find Q\|read NAME]` | Discover, search, and read `SKILL.md` skills across ZaiQ/Claude/Antigravity roots |
+| `zaiq skills [list\|find Q\|read NAME]` | Discover, search, and read `SKILL.md` skills across ZaiQ/Claude/Agents roots |
 | `zaiq plugin [list\|enable\|disable\|install URL]` | Manage compatible plugin bundles and install from Git |
 | `zaiq mcp [list\|tools\|call\|trust\|refresh]` | Inspect, trust, refresh, or invoke Stdio & Streamable HTTP MCP servers |
 | `zaiq mem put\|get\|find\|list\|catalog\|rebuild` | Direct CLI access to the pointer-indexed memory store (`get` accepts `29` or `M29`) |
@@ -238,13 +265,14 @@ make OPT="-O3"
 
 | Command | Action |
 | :--- | :--- |
+| `/auth [status\|set\|url\|openai-device\|clear]` | Configure API keys (`0600`), presets (`groq`/`deepseek`/`ollama`), custom URLs, or OpenAI login (alias `/key`) |
+| `/provider [name\|preset]` | Interactive backend picker or instant switch (`openai`, `openrouter`, `custom`, `codex`, `agy`, or preset) |
+| `/model [id]` / `/effort [level]` | Interactive arrow-key selector or direct model override (persisted automatically) |
 | `/agents [@model] [--ro] <t1> \| <t2>` | Fan out isolated parallel subagents (`/sub`, `/swarm`, `/agents list`) |
 | `/skills [query\|reload]` / `/<skill-name>` | List/search installed skills or activate a skill directly in your prompt |
-| `/plugins [list\|enable\|disable\|install\|reload]` | Manage ZaiQ, Claude Code, and Antigravity plugins live |
+| `/plugins [list\|enable\|disable\|install\|reload]` | Manage compatible plugins live |
 | `/mcp [list\|tools\|trust\|refresh\|restart]` | Inspect, trust project `.mcp.json`, refresh schemas, or restart MCP servers |
 | `/goal <objective>` | Run autonomous goal loop inside the REPL |
-| `/model [id]` / `/effort [level]` | Interactive arrow-key selector or direct override (restarts `agy` cleanly) |
-| `/provider <agy\|openrouter>` | Switch active backend live |
 | `/image [paste\|<path>\|list\|rm N\|clear]` | Manage attached images (also `Ctrl+V` or drag-and-drop; alias `/img`) |
 | `/compact` / `/wm` / `/stats` | Roll to `<=5K` working memory, inspect working memory, or print full metrics |
 | `/mem <query>` / `/pin <constraint>` / `/odd <file>` | Search `mmap` index, pin invariant across rolls, or attach ODD spec |

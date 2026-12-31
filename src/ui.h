@@ -119,6 +119,10 @@ int ui_select_menu(const UiState *ui, const char *title,
                    size_t count, size_t initial_idx,
                    volatile sig_atomic_t *cancel_flag);
 
+/* Read a secret (API key) with echo disabled (masked '*' on TTY, single line on stdin). */
+bool ui_read_secret(const UiState *ui, const char *prompt, char *out, size_t out_cap,
+                    volatile sig_atomic_t *cancel_flag);
+
 /* Read active git branch or short detached HEAD directly from .git/HEAD (no subprocess). */
 void ui_detect_git_branch(const char *cwd, char *dst, size_t dst_cap);
 

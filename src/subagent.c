@@ -287,7 +287,10 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
             argv[ai++] = "--effort";
             argv[ai++] = (char *)cfg->effort;
         }
-        if (cfg->url && cfg->url[0] && cfg->provider && strcmp(cfg->provider, "openrouter") == 0) {
+        if (cfg->url && cfg->url[0] && cfg->provider &&
+            (strcmp(cfg->provider, "openrouter") == 0 ||
+             strcmp(cfg->provider, "openai") == 0 ||
+             strcmp(cfg->provider, "custom") == 0)) {
             argv[ai++] = "--url";
             argv[ai++] = (char *)cfg->url;
         }

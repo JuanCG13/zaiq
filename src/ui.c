@@ -43,7 +43,8 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/image",    "/image [path|cmd]", "Attach clipboard/file image (rm|clear|list)", false },
     { "/model",    "/model [id]",       "Pick model interactively or set by id",      false },
     { "/effort",   "/effort [level]",   "Set agy thinking effort (low..xhigh/max)",   false },
-    { "/provider", "/provider <name>",  "Switch backend: agy (default) or openrouter", true },
+    { "/auth",     "/auth [cmd]",       "Configure API keys, custom URLs, or OpenAI login", false },
+    { "/provider", "/provider [name]",  "Pick or switch backend (openai|openrouter|custom|codex|agy)", false },
     { "/resume",   "/resume",           "Reload .zaiq/session.jsonl",                 false },
     { "/help",     "/help",             "Show this command list",                     false },
     { "/quit",     "/quit",             "Save session metadata and exit",             false },
@@ -1342,6 +1343,145 @@ int ui_select_menu(const UiState *ui, const char *title,
     tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
     g_termios_saved = false;
     return rc;
+}
+
+static void ui_zero_bytes(void *p, size_t n) {
+    volatile unsigned char *vp = (volatile unsigned char *)p;
+    while (n--) *vp++ = 0;
+}
+
+bool ui_read_secret(const UiState *ui, const char *prompt, char *out, size_t out_cap,
+                    volatile sig_atomic_t *cancel_flag) {
+    if (!out || out_cap < 2u) return false;
+    out[0] = '\0';
+
+    if (!ui || !ui->tty_in || !ui->tty_err) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n = getline(&line, &cap, stdin);
+        if (n < 0) {
+            if (line) { ui_zero_bytes(line, cap); free(line); }
+            return false;
+        }
+        size_t s = 0, e = (size_t)n;
+        while (e > s && (line[e - 1u] == '\n' || line[e - 1u] == '\r' ||
+                         line[e - 1u] == ' '  || line[e - 1u] == '\t')) e--;
+        while (s < e && (line[s] == ' ' || line[s] == '\t')) s++;
+        size_t len = e - s;
+        if (len >= out_cap) {
+            ui_zero_bytes(line, cap);
+            free(line);
+            return false;
+        }
+        if (len > 0) memcpy(out, line + s, len);
+        out[len] = '\0';
+        ui_zero_bytes(line, cap);
+        free(line);
+        return len > 0;
+    }
+
+    ui_install_safety_hooks();
+    if (!g_termios_saved && tcgetattr(STDIN_FILENO, &g_orig_termios) != 0) return false;
+    g_termios_saved = true;
+
+    struct termios raw = g_orig_termios;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | IEXTEN);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+    raw.c_cc[VMIN]  = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
+        g_termios_saved = false;
+        return false;
+    }
+
+    bool c = ui->color_err;
+    fprintf(stderr, "  %s%s%s: ", col(c, C_BLUE), prompt ? prompt : "API key", col(c, C_RESET));
+    fflush(stderr);
+
+    size_t len = 0;
+    bool ok = false;
+    bool overflow = false;
+    for (;;) {
+        if (cancel_flag && *cancel_flag) break;
+        unsigned char ch = 0;
+        ssize_t got = read(STDIN_FILENO, &ch, 1);
+        if (got < 0) {
+            if (errno == EINTR) {
+                if (cancel_flag && *cancel_flag) break;
+                continue;
+            }
+            break;
+        }
+        if (got == 0) break;
+        if (ch == 3 || ch == 4) break; /* Ctrl+C / Ctrl+D */
+        if (ch == '\r' || ch == '\n') { ok = !overflow; break; }
+        if (ch == 127 || ch == 8) {
+            if (len > 0) {
+                out[--len] = '\0';
+                fputs("\b \b", stderr);
+                fflush(stderr);
+            }
+            continue;
+        }
+        if (ch == 21) { /* Ctrl+U clear */
+            while (len > 0) {
+                out[--len] = '\0';
+                fputs("\b \b", stderr);
+            }
+            overflow = false;
+            fflush(stderr);
+            continue;
+        }
+        if (ch == 27) { /* Drain escape sequence (e.g. accidental arrow or bracketed paste) */
+            struct termios nb = raw;
+            nb.c_cc[VMIN] = 0;
+            nb.c_cc[VTIME] = 1;
+            tcsetattr(STDIN_FILENO, TCSANOW, &nb);
+            unsigned char s1 = 0;
+            ssize_t r1 = read(STDIN_FILENO, &s1, 1);
+            if (r1 < 0 && errno == EINTR && cancel_flag && *cancel_flag) {
+                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                break;
+            }
+            if (r1 == 1 && s1 == '[') {
+                unsigned char seq = 0;
+                for (int k = 0; k < 8 && read(STDIN_FILENO, &seq, 1) == 1; k++) {
+                    if (seq >= 0x40u && seq <= 0x7eu) break;
+                }
+            }
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+            continue;
+        }
+        if (ch >= 0x20u && ch < 0x7fu) {
+            if (len + 1u < out_cap) {
+                out[len++] = (char)ch;
+                out[len] = '\0';
+                fputc('*', stderr);
+                fflush(stderr);
+            } else {
+                overflow = true;
+            }
+        }
+    }
+
+    fputc('\n', stderr);
+    fflush(stderr);
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &g_orig_termios);
+    g_termios_saved = false;
+
+    if (!ok) {
+        ui_zero_bytes(out, out_cap);
+        return false;
+    }
+    /* Trim surrounding spaces from accidental clipboard padding. */
+    size_t s = 0, e = len;
+    while (e > s && (out[e - 1u] == ' ' || out[e - 1u] == '\t')) e--;
+    while (s < e && (out[s] == ' ' || out[s] == '\t')) s++;
+    size_t trimmed = e - s;
+    if (s > 0 && trimmed > 0) memmove(out, out + s, trimmed);
+    out[trimmed] = '\0';
+    if (trimmed < out_cap) ui_zero_bytes(out + trimmed + 1u, out_cap - trimmed - 1u);
+    return trimmed > 0;
 }
 
 /* ---- Formatting & visual components ---- */

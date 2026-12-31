@@ -93,6 +93,18 @@ void arena_free(Arena *a) {
     a->head = NULL;
 }
 
+void arena_wipe_free(Arena *a) {
+    ArenaChunk *c = a->head;
+    while (c) {
+        ArenaChunk *next = c->next;
+        volatile unsigned char *p = (volatile unsigned char *)c->data;
+        for (size_t i = 0; i < c->cap; i++) p[i] = 0;
+        free(c);
+        c = next;
+    }
+    a->head = NULL;
+}
+
 /* ---- Buf ---- */
 
 void buf_init(Buf *b) {
@@ -340,7 +352,7 @@ bool path_join(char *dst, size_t dst_cap, const char *dir, const char *name) {
     return n > 0 && (size_t)n < dst_cap;
 }
 
-bool atomic_write_file(const char *path, const void *data, size_t len) {
+bool atomic_write_file_mode(const char *path, const void *data, size_t len, mode_t mode) {
     if (!path || !path[0]) return false;
     const char *slash = strrchr(path, '/');
     char dir[4096];
@@ -354,12 +366,6 @@ bool atomic_write_file(const char *path, const void *data, size_t len) {
         memcpy(dir, ".", 2u);
     }
 
-    mode_t mode = 0644;
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-        mode = st.st_mode & 0777u;
-    }
-
     char tmpl[4096];
     int n = snprintf(tmpl, sizeof(tmpl), "%s/.zaiq_tmp_XXXXXX", dir);
     if (n <= 0 || (size_t)n >= sizeof(tmpl)) return false;
@@ -367,8 +373,8 @@ bool atomic_write_file(const char *path, const void *data, size_t len) {
     int fd = mkstemp(tmpl);
     if (fd < 0) return false;
 
-    bool ok = write_all_fd(fd, data, len) &&
-              fchmod(fd, mode) == 0 &&
+    bool ok = fchmod(fd, mode & 0777u) == 0 &&
+              write_all_fd(fd, data, len) &&
               fsync(fd) == 0;
     if (close(fd) != 0) ok = false;
     if (!ok) {
@@ -380,6 +386,16 @@ bool atomic_write_file(const char *path, const void *data, size_t len) {
         return false;
     }
     return true;
+}
+
+bool atomic_write_file(const char *path, const void *data, size_t len) {
+    if (!path || !path[0]) return false;
+    mode_t mode = 0644;
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        mode = st.st_mode & 0777u;
+    }
+    return atomic_write_file_mode(path, data, len, mode);
 }
 
 bool read_file_all(const char *path, Buf *out, size_t max_bytes, bool *truncated_out) {

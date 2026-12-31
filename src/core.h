@@ -1,7 +1,7 @@
 #ifndef HARN_CORE_H
 #define HARN_CORE_H
 
-#define ZAIQ_VERSION "1.0.0"
+#define ZAIQ_VERSION "1.3.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,6 +28,7 @@ char *arena_strndup(Arena *a, const char *s, size_t len);
 char *arena_strdup(Arena *a, const char *s);
 void  arena_reset(Arena *a);
 void  arena_free(Arena *a);
+void  arena_wipe_free(Arena *a);
 
 /* ---- Growable byte buffer ---- */
 
@@ -64,6 +65,7 @@ bool    pipe_cloexec(int fds[2], bool nonblock);
 bool    mkdir_p(const char *path);
 bool    path_join(char *dst, size_t dst_cap, const char *dir, const char *name);
 bool    atomic_write_file(const char *path, const void *data, size_t len);
+bool    atomic_write_file_mode(const char *path, const void *data, size_t len, mode_t mode);
 bool    read_file_all(const char *path, Buf *out, size_t max_bytes, bool *truncated_out);
 bool    read_file_range(const char *path, int start_line, int end_line, Buf *out, int *total_lines_out);
 

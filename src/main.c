@@ -1,4 +1,5 @@
 #include "agy.h"
+#include "codex.h"
 #include "compact.h"
 #include "core.h"
 #include "ext.h"
@@ -45,34 +46,215 @@ static const char *DEFAULT_SYSTEM =
     "- Record durable milestones in the repo ODD file using odd_log or write_atomic.\n"
     "- Prefer read_range over reading huge files whole.";
 
+#define OPENAI_DEFAULT_MODEL         "gpt-5"
+#define OPENAI_DEFAULT_URL           "https://api.openai.com/v1/chat/completions"
 #define OPENROUTER_DEFAULT_MODEL     "deepseek/deepseek-v4.1-flash-1214"
 #define OPENROUTER_DEFAULT_URL       "https://openrouter.ai/api/v1/chat/completions"
+#define CUSTOM_DEFAULT_URL           "http://127.0.0.1:11434/v1/chat/completions"
+#define CUSTOM_DEFAULT_MODEL         "qwen2.5-coder:14b"
 #define AGY_DEFAULT_IDLE_TIMEOUT_SEC 600
 
 typedef enum {
     PROVIDER_AGY = 0,
-    PROVIDER_OPENROUTER
+    PROVIDER_CODEX,
+    PROVIDER_OPENAI,
+    PROVIDER_OPENROUTER,
+    PROVIDER_CUSTOM
 } ProviderKind;
 
+typedef struct {
+    const char *name;
+    const char *url;
+    const char *model;
+    const char *key_env;
+    const char *desc;
+} OpenAiPreset;
+
+static const OpenAiPreset OPENAI_PRESETS[] = {
+    { "groq",      "https://api.groq.com/openai/v1/chat/completions",        "llama-3.3-70b-versatile",               "GROQ_API_KEY",      "Groq LPU OpenAI-compatible API" },
+    { "deepseek",  "https://api.deepseek.com/v1/chat/completions",           "deepseek-chat",                         "DEEPSEEK_API_KEY",  "DeepSeek direct API" },
+    { "together",  "https://api.together.xyz/v1/chat/completions",           "meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHER_API_KEY", "Together AI" },
+    { "fireworks", "https://api.fireworks.ai/inference/v1/chat/completions", "accounts/fireworks/models/deepseek-v3p1", "FIREWORKS_API_KEY", "Fireworks AI" },
+    { "xai",       "https://api.x.ai/v1/chat/completions",                   "grok-3",                                "XAI_API_KEY",       "xAI Grok API" },
+    { "mistral",   "https://api.mistral.ai/v1/chat/completions",             "mistral-large-latest",                  "MISTRAL_API_KEY",   "Mistral AI" },
+    { "ollama",    "http://127.0.0.1:11434/v1/chat/completions",             "qwen2.5-coder:14b",                     "",                  "Local Ollama server (no API key needed)" },
+};
+#define OPENAI_PRESET_COUNT (sizeof(OPENAI_PRESETS) / sizeof(OPENAI_PRESETS[0]))
+
+static const OpenAiPreset *find_openai_preset(const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (size_t i = 0; i < OPENAI_PRESET_COUNT; i++) {
+        if (strcasecmp(OPENAI_PRESETS[i].name, name) == 0) return &OPENAI_PRESETS[i];
+    }
+    return NULL;
+}
+
+static bool provider_is_http(ProviderKind p) {
+    return p == PROVIDER_OPENAI || p == PROVIDER_OPENROUTER || p == PROVIDER_CUSTOM;
+}
+
 static const char *provider_name(ProviderKind p) {
-    return p == PROVIDER_OPENROUTER ? "openrouter" : "agy";
+    switch (p) {
+        case PROVIDER_CODEX:      return "codex";
+        case PROVIDER_OPENAI:     return "openai";
+        case PROVIDER_OPENROUTER: return "openrouter";
+        case PROVIDER_CUSTOM:     return "custom";
+        case PROVIDER_AGY:
+        default:                  return "agy";
+    }
 }
 
 static bool parse_provider(const char *s, ProviderKind *out) {
     if (!s || !s[0]) return false;
-    if (strcmp(s, "agy") == 0 || strcmp(s, "antigravity") == 0) {
+    if (strcasecmp(s, "agy") == 0 || strcasecmp(s, "antigravity") == 0) {
         *out = PROVIDER_AGY;
         return true;
     }
-    if (strcmp(s, "openrouter") == 0 || strcmp(s, "openai") == 0 || strcmp(s, "http") == 0) {
+    if (strcasecmp(s, "codex") == 0 || strcasecmp(s, "openai-device") == 0 ||
+        strcasecmp(s, "openai-codex") == 0 || strcasecmp(s, "chatgpt") == 0) {
+        *out = PROVIDER_CODEX;
+        return true;
+    }
+    if (strcasecmp(s, "openai") == 0) {
+        *out = PROVIDER_OPENAI;
+        return true;
+    }
+    if (strcasecmp(s, "openrouter") == 0 || strcasecmp(s, "or") == 0) {
         *out = PROVIDER_OPENROUTER;
+        return true;
+    }
+    if (strcasecmp(s, "custom") == 0 || strcasecmp(s, "openai-compatible") == 0 ||
+        strcasecmp(s, "compat") == 0 || strcasecmp(s, "http") == 0 || strcasecmp(s, "local") == 0) {
+        *out = PROVIDER_CUSTOM;
         return true;
     }
     return false;
 }
 
 static const char *provider_default_model(ProviderKind p) {
-    return p == PROVIDER_OPENROUTER ? OPENROUTER_DEFAULT_MODEL : AGY_DEFAULT_MODEL;
+    switch (p) {
+        case PROVIDER_CODEX:      return CODEX_DEFAULT_MODEL;
+        case PROVIDER_OPENAI:     return OPENAI_DEFAULT_MODEL;
+        case PROVIDER_OPENROUTER: return OPENROUTER_DEFAULT_MODEL;
+        case PROVIDER_CUSTOM:     return CUSTOM_DEFAULT_MODEL;
+        case PROVIDER_AGY:
+        default:                  return AGY_DEFAULT_MODEL;
+    }
+}
+
+static const char *provider_default_url(ProviderKind p) {
+    switch (p) {
+        case PROVIDER_OPENAI:     return OPENAI_DEFAULT_URL;
+        case PROVIDER_OPENROUTER: return OPENROUTER_DEFAULT_URL;
+        case PROVIDER_CUSTOM:     return CUSTOM_DEFAULT_URL;
+        case PROVIDER_CODEX:
+        case PROVIDER_AGY:
+        default:                  return "";
+    }
+}
+
+static void zero_secret_buf(char *buf, size_t len) {
+    volatile unsigned char *p = (volatile unsigned char *)buf;
+    while (len--) *p++ = 0;
+}
+
+static bool valid_env_var_name(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = strlen(s);
+    if (len >= 128u) return false;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (size_t i = 1; i < len; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) return false;
+    }
+    return true;
+}
+
+static bool is_loopback_http_url(const char *url) {
+    if (!url) return false;
+    return strncmp(url, "http://127.0.0.1:", 17u) == 0 ||
+           strncmp(url, "http://127.0.0.1/", 17u) == 0 ||
+           strncmp(url, "http://localhost:", 17u) == 0 ||
+           strncmp(url, "http://localhost/", 17u) == 0 ||
+           strncmp(url, "http://[::1]:", 13u) == 0 ||
+           strncmp(url, "http://[::1]/", 13u) == 0;
+}
+
+static bool https_host_equals(const char *url, const char *host) {
+    if (!url || !host || strncmp(url, "https://", 8u) != 0) return false;
+    const char *h = url + 8;
+    size_t hlen = strlen(host);
+    if (strncasecmp(h, host, hlen) != 0) return false;
+    const char *after = h + hlen;
+    if (*after == '/' || *after == '\0') return true;
+    if (strncmp(after, ":443", 4u) == 0 && (after[4] == '/' || after[4] == '\0')) return true;
+    return false;
+}
+
+static ProviderKind infer_provider_from_url(const char *url) {
+    if (https_host_equals(url, "api.openai.com")) return PROVIDER_OPENAI;
+    if (https_host_equals(url, "openrouter.ai"))  return PROVIDER_OPENROUTER;
+    return PROVIDER_CUSTOM;
+}
+
+static bool resolve_provider_api_key(const char *home_dir, ProviderKind p,
+                                     const char *active_url, const char *saved_custom_url,
+                                     const char *key_env, bool key_env_explicit,
+                                     char *out, size_t out_cap,
+                                     char *src_out, size_t src_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (src_out && src_cap > 0) copy_single_line_utf8(src_out, src_cap, "none", 4u);
+    if (!provider_is_http(p)) return false;
+
+    const char *env_val = NULL;
+    const char *env_name = NULL;
+    bool loopback = is_loopback_http_url(active_url);
+    bool custom_url_matches = (p != PROVIDER_CUSTOM) || !active_url || !active_url[0] ||
+                              (saved_custom_url && saved_custom_url[0] && strcmp(active_url, saved_custom_url) == 0);
+
+    if (key_env_explicit && key_env && key_env[0]) {
+        env_val = getenv(key_env);
+        if (env_val && env_val[0]) env_name = key_env;
+    } else {
+        if (p == PROVIDER_CUSTOM && key_env && key_env[0] && custom_url_matches) {
+            env_val = getenv(key_env);
+            if (env_val && env_val[0]) env_name = key_env;
+        }
+        if (!env_name && !loopback) {
+            const char *cands[3] = { NULL, NULL, NULL };
+            if (p == PROVIDER_OPENAI) {
+                cands[0] = "OPENAI_API_KEY";
+                cands[1] = "ZAIQ_API_KEY";
+            } else if (p == PROVIDER_OPENROUTER) {
+                cands[0] = "OPENROUTER_API_KEY";
+                cands[1] = "ZAIQ_API_KEY";
+            } else {
+                cands[0] = "ZAIQ_API_KEY";
+            }
+            for (int i = 0; cands[i]; i++) {
+                const char *v = getenv(cands[i]);
+                if (v && v[0]) { env_val = v; env_name = cands[i]; break; }
+            }
+        }
+    }
+
+    if (env_name && env_val && env_val[0]) {
+        size_t len = strlen(env_val);
+        if (out && out_cap > 0) {
+            if (len >= out_cap) return false;
+            memcpy(out, env_val, len + 1u);
+        }
+        if (src_out && src_cap > 0) snprintf(src_out, src_cap, "env:%s", env_name);
+        return true;
+    }
+
+    /* Do not send saved custom secrets to unrelated ad-hoc --url targets or default localhost Ollama. */
+    if (!key_env_explicit && custom_url_matches) {
+        if (ext_secret_get(home_dir, provider_name(p), out, out_cap)) {
+            if (src_out && src_cap > 0) copy_single_line_utf8(src_out, src_cap, "~/.zaiq/secrets.json", 20u);
+            return true;
+        }
+    }
+    return false;
 }
 
 static const char *const AGY_MODEL_IDS[] = {
@@ -125,6 +307,50 @@ static const char *const AGY_MODEL_DESCS[] = {
     "Claude Opus 5.5 (Medium)",
     "Claude Opus 5.5 (High)",
 };
+static const char *const OPENAI_MODEL_IDS[] = {
+    "gpt-5",
+    "gpt-5-mini",
+    "o3",
+    "o4-mini",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+};
+static const char *const OPENAI_MODEL_DESCS[] = {
+    "OpenAI GPT-5 (default, flagship reasoning + coding)",
+    "OpenAI GPT-5 Mini (fast, cost-efficient)",
+    "OpenAI o3 (deep reasoning)",
+    "OpenAI o4-mini (fast reasoning)",
+    "OpenAI GPT-4.1 (1M-trained coding workhorse)",
+    "OpenAI GPT-4.1 Mini (lightweight)",
+};
+static const char *const CODEX_MODEL_IDS[] = {
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5",
+};
+static const char *const CODEX_MODEL_DESCS[] = {
+    "GPT-5.3 Codex (default, agentic coding)",
+    "GPT-5.2 Codex",
+    "GPT-5.1 Codex Max (long-horizon)",
+    "GPT-5.1 Codex Mini (fastest)",
+    "OpenAI GPT-5",
+};
+static const char *const PROVIDER_IDS[] = {
+    "openai",
+    "openrouter",
+    "custom",
+    "codex",
+    "agy",
+};
+static const char *const PROVIDER_DESCS[] = {
+    "OpenAI API (api.openai.com · OPENAI_API_KEY or /auth)",
+    "OpenRouter API (openrouter.ai · OPENROUTER_API_KEY or /auth)",
+    "Any OpenAI-compatible API (Groq, DeepSeek, Ollama, vLLM, --url)",
+    "OpenAI Codex Device Code (codex login --device-auth)",
+    "Local Antigravity CLI adapter (agy)",
+};
 static const char *const OR_MODEL_IDS[] = {
     "deepseek/deepseek-v4.1-flash-1214",
     "google/gemini-2.5-pro",
@@ -164,12 +390,15 @@ typedef struct {
     bool         provider_explicit;
     bool         url_explicit;
     bool         model_explicit;
+    bool         key_env_explicit;
     bool         timeout_explicit;
     const char  *url;
+    char         url_norm_buf[512];
     const char  *model;
     const char  *effort;
     char         saved_model_buf[256];
     char         saved_effort_buf[16];
+    char         saved_key_env_buf[128];
     const char  *key_env;
     const char  *dir;
     const char  *odd_path;
@@ -194,6 +423,7 @@ typedef struct {
     Store        store;
     Session      sess;
     AgySession   agy;
+    CodexSession codex;
     ProviderKind provider;
     UiState      ui;
     UiSteer      steer;
@@ -203,6 +433,9 @@ typedef struct {
     CompactStats last_stats;
     char         objective[512];
     char         odd_buf[4096];
+    char         url_buf[512];
+    char         key_env_buf[128];
+    bool         key_env_explicit;
     char         model_buf[256];
     char         effort_buf[16];
     uint64_t     total_in_tok;
@@ -258,10 +491,11 @@ static void opts_init(CliOpts *o) {
     const char *env_prov = getenv("ZAIQ_PROVIDER");
     const char *env_url  = getenv("ZAIQ_URL");
     const char *env_mod  = getenv("ZAIQ_MODEL");
-    const char *zaiq_key = getenv("ZAIQ_API_KEY");
+    const char *oa_key   = getenv("OPENAI_API_KEY");
     const char *or_key   = getenv("OPENROUTER_API_KEY");
     const char *env_agy  = getenv("ZAIQ_AGY_BIN");
     const char *agy_bin  = (env_agy && env_agy[0]) ? env_agy : "agy";
+    const char *codex_bin = codex_bin_name();
     o->provider = PROVIDER_OPENROUTER;
     ExtUserPrefs prefs;
     memset(&prefs, 0, sizeof(prefs));
@@ -269,29 +503,39 @@ static void opts_init(CliOpts *o) {
     if (env_prov && env_prov[0]) {
         ProviderKind pk;
         if (!parse_provider(env_prov, &pk)) {
-            fprintf(stderr, "error: invalid ZAIQ_PROVIDER '%s' (use agy or openrouter)\n", env_prov);
+            fprintf(stderr, "error: invalid ZAIQ_PROVIDER '%s' (use openai|openrouter|custom|codex|agy)\n", env_prov);
             exit(2);
         }
         o->provider = pk;
         o->provider_explicit = true;
     } else if (env_url && env_url[0]) {
-        o->provider = PROVIDER_OPENROUTER;
+        o->provider = PROVIDER_CUSTOM;
+        o->url_explicit = true;
     } else if (prefs.provider[0]) {
         ProviderKind pk;
         if (parse_provider(prefs.provider, &pk)) {
-            if (pk == PROVIDER_AGY && !bin_in_path(agy_bin)) o->provider = PROVIDER_OPENROUTER;
-            else o->provider = pk;
+            if (pk == PROVIDER_AGY && !bin_in_path(agy_bin)) {
+                o->provider = (oa_key && oa_key[0]) ? PROVIDER_OPENAI : PROVIDER_OPENROUTER;
+            } else if (pk == PROVIDER_CODEX && !bin_in_path(codex_bin)) {
+                o->provider = (oa_key && oa_key[0]) ? PROVIDER_OPENAI : PROVIDER_OPENROUTER;
+            } else {
+                o->provider = pk;
+            }
         } else if (bin_in_path(agy_bin)) {
             o->provider = PROVIDER_AGY;
         }
     } else if (bin_in_path(agy_bin)) {
         o->provider = PROVIDER_AGY;
+    } else if ((oa_key && oa_key[0]) || ext_secret_get(NULL, "openai", NULL, 0)) {
+        o->provider = PROVIDER_OPENAI;
+    } else if ((or_key && or_key[0]) || ext_secret_get(NULL, "openrouter", NULL, 0)) {
+        o->provider = PROVIDER_OPENROUTER;
+    } else if (bin_in_path(codex_bin)) {
+        o->provider = PROVIDER_CODEX;
     }
-    o->url         = (env_url && env_url[0]) ? env_url : OPENROUTER_DEFAULT_URL;
+    o->url         = (env_url && env_url[0]) ? env_url : NULL;
     o->model       = (env_mod && env_mod[0]) ? env_mod : NULL;
-    o->key_env     = (zaiq_key && zaiq_key[0]) ? "ZAIQ_API_KEY"
-                   : (or_key && or_key[0])     ? "OPENROUTER_API_KEY"
-                                               : "ZAIQ_API_KEY";
+    o->key_env     = NULL;
     o->dir         = ".zaiq";
     o->max_ctx     = HARN_MAX_CONTEXT_CEIL;
     o->max_workmem = HARN_MAX_WORKMEM_CEIL;
@@ -305,14 +549,55 @@ static void opts_init(CliOpts *o) {
 }
 
 static void opts_finalize(CliOpts *o) {
-    if (o->url_explicit && !o->provider_explicit) {
-        o->provider = PROVIDER_OPENROUTER;
-    }
     ExtUserPrefs prefs;
     memset(&prefs, 0, sizeof(prefs));
     (void)ext_prefs_load(NULL, &prefs);
+
+    char saved_custom_norm[512];
+    saved_custom_norm[0] = '\0';
+    if (prefs.custom_url[0]) {
+        (void)ext_normalize_chat_url(prefs.custom_url, saved_custom_norm, sizeof(saved_custom_norm));
+    }
+
+    if (o->url && o->url[0]) {
+        if (!ext_normalize_chat_url(o->url, o->url_norm_buf, sizeof(o->url_norm_buf))) {
+            fprintf(stderr, "error: invalid --url '%s' (expected http:// or https:// URL)\n", o->url);
+            exit(2);
+        }
+        o->url = o->url_norm_buf;
+        if (!o->provider_explicit) {
+            o->provider = infer_provider_from_url(o->url);
+        }
+    } else if (o->provider == PROVIDER_CUSTOM) {
+        if (saved_custom_norm[0]) {
+            copy_single_line_utf8(o->url_norm_buf, sizeof(o->url_norm_buf),
+                                  saved_custom_norm, strlen(saved_custom_norm));
+            o->url = o->url_norm_buf;
+        } else {
+            o->url = CUSTOM_DEFAULT_URL;
+        }
+    } else {
+        o->url = provider_default_url(o->provider);
+    }
+
+    bool inherit_custom_env = (!o->url_explicit) ||
+                              (saved_custom_norm[0] && o->url && strcmp(o->url, saved_custom_norm) == 0);
+    if (!o->key_env_explicit && o->provider == PROVIDER_CUSTOM && inherit_custom_env &&
+        prefs.custom_key_env[0] && valid_env_var_name(prefs.custom_key_env)) {
+        copy_single_line_utf8(o->saved_key_env_buf, sizeof(o->saved_key_env_buf),
+                              prefs.custom_key_env, strlen(prefs.custom_key_env));
+        o->key_env = o->saved_key_env_buf;
+    }
+
     if (!o->model || !o->model[0]) {
-        const char *saved = (o->provider == PROVIDER_AGY) ? prefs.agy_model : prefs.openrouter_model;
+        const char *saved = NULL;
+        switch (o->provider) {
+            case PROVIDER_AGY:        saved = prefs.agy_model; break;
+            case PROVIDER_CODEX:      saved = prefs.codex_model; break;
+            case PROVIDER_OPENAI:     saved = prefs.openai_model; break;
+            case PROVIDER_OPENROUTER: saved = prefs.openrouter_model; break;
+            case PROVIDER_CUSTOM:     saved = prefs.custom_model; break;
+        }
         if (saved && saved[0]) {
             copy_single_line_utf8(o->saved_model_buf, sizeof(o->saved_model_buf), saved, strlen(saved));
             o->model = o->saved_model_buf;
@@ -333,14 +618,48 @@ static void save_runtime_prefs(const RuntimeState *rt) {
     (void)ext_prefs_load(rt->ext.home_dir, &prefs);
     const char *pname = provider_name(rt->provider);
     copy_single_line_utf8(prefs.provider, sizeof(prefs.provider), pname, strlen(pname));
-    if (rt->provider == PROVIDER_AGY) {
-        copy_single_line_utf8(prefs.agy_model, sizeof(prefs.agy_model),
-                              rt->model_buf, strlen(rt->model_buf));
-        copy_single_line_utf8(prefs.effort, sizeof(prefs.effort),
-                              rt->effort_buf, strlen(rt->effort_buf));
-    } else {
-        copy_single_line_utf8(prefs.openrouter_model, sizeof(prefs.openrouter_model),
-                              rt->model_buf, strlen(rt->model_buf));
+    switch (rt->provider) {
+        case PROVIDER_AGY:
+            copy_single_line_utf8(prefs.agy_model, sizeof(prefs.agy_model),
+                                  rt->model_buf, strlen(rt->model_buf));
+            copy_single_line_utf8(prefs.effort, sizeof(prefs.effort),
+                                  rt->effort_buf, strlen(rt->effort_buf));
+            break;
+        case PROVIDER_CODEX:
+            copy_single_line_utf8(prefs.codex_model, sizeof(prefs.codex_model),
+                                  rt->model_buf, strlen(rt->model_buf));
+            break;
+        case PROVIDER_OPENAI:
+            copy_single_line_utf8(prefs.openai_model, sizeof(prefs.openai_model),
+                                  rt->model_buf, strlen(rt->model_buf));
+            break;
+        case PROVIDER_OPENROUTER:
+            copy_single_line_utf8(prefs.openrouter_model, sizeof(prefs.openrouter_model),
+                                  rt->model_buf, strlen(rt->model_buf));
+            break;
+        case PROVIDER_CUSTOM: {
+            char old_norm[512], new_norm[512];
+            old_norm[0] = '\0';
+            new_norm[0] = '\0';
+            if (prefs.custom_url[0]) {
+                (void)ext_normalize_chat_url(prefs.custom_url, old_norm, sizeof(old_norm));
+            }
+            if (rt->url_buf[0]) {
+                (void)ext_normalize_chat_url(rt->url_buf, new_norm, sizeof(new_norm));
+            }
+            if (new_norm[0] && old_norm[0] && strcmp(old_norm, new_norm) != 0) {
+                (void)ext_secret_clear(rt->ext.home_dir, "custom", NULL, 0);
+            }
+            copy_single_line_utf8(prefs.custom_model, sizeof(prefs.custom_model),
+                                  rt->model_buf, strlen(rt->model_buf));
+            if (rt->url_buf[0]) {
+                copy_single_line_utf8(prefs.custom_url, sizeof(prefs.custom_url),
+                                      rt->url_buf, strlen(rt->url_buf));
+            }
+            copy_single_line_utf8(prefs.custom_key_env, sizeof(prefs.custom_key_env),
+                                  rt->key_env_buf, strlen(rt->key_env_buf));
+            break;
+        }
     }
     (void)ext_prefs_save(rt->ext.home_dir, &prefs, NULL, 0);
 }
@@ -372,6 +691,7 @@ static void print_usage(void) {
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
+        "  zaiq auth [status|set|clear|openai-device]     Configure API keys, custom URLs, or OpenAI login\n"
         "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
         "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
@@ -388,11 +708,11 @@ static void print_usage(void) {
         "\n"
         "Chat / goal options:\n"
         "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
-        "  --provider <name>       agy (default, env: ZAIQ_PROVIDER) or openrouter\n"
-        "  --url <url>             OpenAI-compatible URL (implies openrouter if no --provider)\n"
+        "  --provider <name>       openai|openrouter|custom|codex|agy (env: ZAIQ_PROVIDER)\n"
+        "  --url <url>             Any OpenAI-compatible URL (auto-normalizes /chat/completions)\n"
         "  --model <name>          Model name (env: ZAIQ_MODEL; default depends on provider)\n"
         "  --effort <level>        agy reasoning effort: none|low|medium|high|xhigh|max\n"
-        "  --key-env <VAR>         Env var with API key (default: ZAIQ_API_KEY, fallback: OPENROUTER_API_KEY)\n"
+        "  --key-env <VAR>         Env var with API key (overrides provider default and ~/.zaiq/secrets.json)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
         "  --odd <path>            Active ODD feature markdown file\n"
         "  --resume                Load prior session.jsonl (after latest roll)\n"
@@ -424,7 +744,15 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     calib_init(&rt->calib);
     turns_init(&rt->turns);
     agy_init(&rt->agy);
+    codex_init(&rt->codex);
     rt->provider = opts->provider;
+    if (opts->url && opts->url[0]) {
+        copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), opts->url, strlen(opts->url));
+    }
+    if (opts->key_env && opts->key_env[0]) {
+        copy_single_line_utf8(rt->key_env_buf, sizeof(rt->key_env_buf), opts->key_env, strlen(opts->key_env));
+    }
+    rt->key_env_explicit = opts->key_env_explicit;
     ui_init(&rt->ui);
     ui_steer_init(&rt->steer);
     image_list_init(&rt->images);
@@ -494,6 +822,7 @@ static void rt_close(RuntimeState *rt) {
                             rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
     }
     agy_close(&rt->agy);
+    codex_reset(&rt->codex);
     mcp_free(&rt->mcp);
     ext_free(&rt->ext);
     image_list_clear(&rt->images);
@@ -585,6 +914,7 @@ static bool rt_roll_keep_recent(RuntimeState *rt, uint32_t iter_num, const char 
         return false;
     }
     agy_close(&rt->agy); /* Next prompt starts a fresh warm agy seeded with <=5K working memory. */
+    codex_reset(&rt->codex);
     size_t kept_n = 0;
     turns_roll_keep_recent(&rt->turns, max_recent_turns, &kept_n);
 
@@ -696,8 +1026,9 @@ static void build_subagent_cfg(const RuntimeState *rt, const CliOpts *opts,
     cfg->provider     = provider_name(rt->provider);
     cfg->model        = rt->model_buf;
     cfg->effort       = rt->effort_buf[0] ? rt->effort_buf : NULL;
-    cfg->url          = opts->url;
-    cfg->key_env      = opts->key_env;
+    cfg->url          = rt->url_buf[0] ? rt->url_buf : NULL;
+    cfg->key_env      = ((rt->key_env_explicit || rt->provider == PROVIDER_CUSTOM) && rt->key_env_buf[0])
+                        ? rt->key_env_buf : NULL;
     cfg->store_dir    = opts->dir;
     cfg->odd_path     = rt->odd_buf[0] ? rt->odd_buf : NULL;
     cfg->max_ctx      = rt->cfg.max_ctx_tokens;
@@ -1049,8 +1380,9 @@ static VisionCap show_image_card(const RuntimeState *rt, const char *store_dir, 
     if (rt->images.count == 0) return VISION_UNKNOWN;
     char reason[128];
     reason[0] = '\0';
-    VisionCap vc = image_check_vision(store_dir, rt->provider == PROVIDER_AGY,
-                                      rt->model_buf, reason, sizeof(reason));
+    bool local_cli = (rt->provider == PROVIDER_AGY || rt->provider == PROVIDER_CODEX);
+    const char *vstore = (rt->provider == PROVIDER_OPENROUTER) ? store_dir : NULL;
+    VisionCap vc = image_check_vision(vstore, local_cli, rt->model_buf, reason, sizeof(reason));
     UiImageLine lines[HARN_IMG_MAX_ATTACH];
     build_ui_image_lines(rt, lines, HARN_IMG_MAX_ATTACH);
     char mlabel[300];
@@ -1436,12 +1768,339 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
     return outcome;
 }
 
+typedef struct {
+    RuntimeState *rt;
+    UiSteer      *live_steer;
+    UiSpinner     llm_sp;
+    UiSpinner     tool_sp;
+    UiLiveStats   live;
+    bool          llm_active;
+    bool          tool_active;
+    int           tool_count;
+    char          recent_tools[8][120];
+    int           recent_n;
+    int           recent_head;
+} CodexUiCtx;
+
+static void codex_cb_stop_spinners(CodexUiCtx *c) {
+    if (c->tool_active) { ui_spinner_stop(&c->tool_sp); c->tool_active = false; }
+    if (c->llm_active)  { ui_spinner_stop(&c->llm_sp);  c->llm_active = false;  }
+}
+
+static void codex_cb_start_llm(CodexUiCtx *c) {
+    codex_cb_stop_spinners(c);
+    c->live.tools = c->tool_count;
+    c->live.mem_count = store_mem_count(&c->rt->store);
+    c->live.blob_count = store_blob_count(&c->rt->store);
+    c->live.tok_tot = c->rt->total_in_tok + c->rt->total_out_tok;
+    ui_spinner_start(&c->llm_sp, &c->rt->ui, c->live_steer, false, NULL, "thinking…",
+                     c->live.step, c->live.max_steps, &c->live);
+    c->llm_active = true;
+}
+
+static void codex_cb_tool_start(void *ctx, const char *name, const char *preview) {
+    CodexUiCtx *c = (CodexUiCtx *)ctx;
+    codex_cb_stop_spinners(c);
+    c->live.tools = c->tool_count;
+    c->live.mem_count = store_mem_count(&c->rt->store);
+    c->live.blob_count = store_blob_count(&c->rt->store);
+    c->live.tok_tot = c->rt->total_in_tok + c->rt->total_out_tok;
+    ui_spinner_start(&c->tool_sp, &c->rt->ui, c->live_steer, true, name, preview, 0, 0, &c->live);
+    c->tool_active = true;
+}
+
+static void codex_cb_tool_done(void *ctx, const char *name, const char *preview,
+                               bool is_err, uint64_t us, const char *detail) {
+    CodexUiCtx *c = (CodexUiCtx *)ctx;
+    codex_cb_stop_spinners(c);
+    ui_tool_line(&c->rt->ui, name, preview, is_err, us, 0u);
+    ui_tool_detail(&c->rt->ui, name, detail ? detail : "", is_err);
+    char rec[120];
+    snprintf(rec, sizeof(rec), "- %s %s (%s)",
+             name ? name : "tool", preview ? preview : "", is_err ? "err" : "ok");
+    if (c->recent_n < 8) {
+        strcpy(c->recent_tools[c->recent_n++], rec);
+    } else {
+        strcpy(c->recent_tools[c->recent_head], rec);
+        c->recent_head = (c->recent_head + 1) % 8;
+    }
+    c->tool_count++;
+    codex_cb_start_llm(c);
+}
+
+static void codex_cb_reasoning(void *ctx, const char *text) {
+    CodexUiCtx *c = (CodexUiCtx *)ctx;
+    if (!text || text_is_blank(text)) return;
+    codex_cb_stop_spinners(c);
+    ui_thinking_block(&c->rt->ui, text, c->rt->thinking);
+    codex_cb_start_llm(c);
+}
+
+static void codex_cb_commentary(void *ctx, const char *text) {
+    CodexUiCtx *c = (CodexUiCtx *)ctx;
+    if (!text || text_is_blank(text)) return;
+    codex_cb_stop_spinners(c);
+    ui_commentary(&c->rt->ui, text);
+    codex_cb_start_llm(c);
+}
+
+static PromptOutcome run_codex_prompt(RuntimeState *rt, const CliOpts *opts,
+                                      const char *user_prompt, const HarnImageList *imgs,
+                                      bool goal_mode,
+                                      Buf *sig_text_out, Buf *last_assistant_out) {
+    if (g_cancel) return PROMPT_CANCELLED;
+    if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+        return PROMPT_BUDGET;
+    }
+
+    Buf stored_prompt;
+    buf_init(&stored_prompt);
+    buf_append_str(&stored_prompt, user_prompt);
+    if (imgs && imgs->count > 0) {
+        buf_append_str(&stored_prompt, "\n\n");
+        image_append_metadata_text(imgs, true, &stored_prompt);
+    }
+    const char *eff_prompt = stored_prompt.data ? stored_prompt.data : user_prompt;
+
+    char usum[180], ushort[120];
+    copy_single_line_utf8(ushort, sizeof(ushort), eff_prompt, strlen(eff_prompt));
+    snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
+    rt_push_turn(rt, TURN_USER, eff_prompt, usum, false, 0, NULL, NULL, NULL);
+
+    PromptOutcome outcome = PROMPT_OK;
+    int turn_idx = 0;
+    Buf cur_prompt;
+    buf_init(&cur_prompt);
+    buf_append_str(&cur_prompt, eff_prompt);
+
+    for (;;) {
+        if (g_cancel) { outcome = PROMPT_CANCELLED; break; }
+        if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
+            outcome = PROMPT_BUDGET;
+            break;
+        }
+        turn_idx++;
+
+        Buf wire;
+        buf_init(&wire);
+        if (!rt->codex.seeded) {
+            Buf wm;
+            buf_init(&wm);
+            compact_build_workmem(&rt->store, &rt->cfg, &rt->calib, &rt->turns, rt->objective, &wm);
+            rt->last_stats.workmem_tokens = calib_est_tokens(&rt->calib, wm.len);
+            buf_append_f(&wire,
+                         "[ZAIQ MEMORY CONTRACT]\n"
+                         "Store dir: %s (pointer-indexed via `zaiq mem` / `zaiq blob`).\n"
+                         "On status questions, check `zaiq mem list --dir %s` and `zaiq mem get <id|M#> --dir %s` first.\n"
+                         "Before finishing any non-trivial fix/feature or decision, save a short pointer:\n"
+                         "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
+                         "For parallel isolated fan-out workers (<=6), you may run:\n"
+                         "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
+                         "Working memory (<=5K deterministic):\n%s\n",
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+            if (opts->read_only) {
+                buf_append_str(&wire,
+                               "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
+            }
+            if (goal_mode) {
+                buf_append_str(&wire,
+                               "Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
+                               "or `[GOAL_BLOCKED] <reason>` if stuck.\n");
+            }
+            ext_append_system_block(&rt->ext, &rt->calib, true, &wire);
+            buf_append_str(&wire, "\n[USER]\n");
+            buf_free(&wm);
+        } else if (goal_mode) {
+            buf_append_str(&wire,
+                           "[Goal mode: end your final line with `[GOAL_DONE] <summary>` once verified, "
+                           "or `[GOAL_BLOCKED] <reason>` if stuck.]\n");
+        }
+        buf_append(&wire, cur_prompt.data ? cur_prompt.data : "", cur_prompt.len);
+
+        CodexUiCtx cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.rt = rt;
+        cctx.live_steer = (rt->ui.tty_in && rt->ui.tty_err) ? &rt->steer : NULL;
+        cctx.live.ctx_used = rt->codex.last_ctx_used;
+        cctx.live.max_ctx = rt->cfg.max_ctx_tokens;
+        cctx.live.wm_used = rt->last_stats.workmem_tokens;
+        cctx.live.max_wm = rt->cfg.max_workmem_tokens;
+        cctx.live.step = turn_idx;
+        cctx.live.max_steps = opts->max_steps;
+        cctx.live.has_stats = true;
+
+        CodexCallbacks cbs = {
+            .on_tool_start = codex_cb_tool_start,
+            .on_tool_done = codex_cb_tool_done,
+            .on_reasoning = codex_cb_reasoning,
+            .on_commentary = codex_cb_commentary,
+            .ctx = &cctx,
+        };
+
+        Buf resp;
+        buf_init(&resp);
+        CodexTurnResult res;
+        codex_cb_start_llm(&cctx);
+        bool interactive_cx = (!goal_mode && !opts->prompt && rt->ui.tty_in);
+        int cx_timeout = opts->timeout_explicit
+            ? opts->timeout_sec
+            : (interactive_cx ? 0 : AGY_DEFAULT_IDLE_TIMEOUT_SEC);
+        bool ok = codex_send_turn(&rt->codex, rt->model_buf, rt->ui.cwd, opts->read_only,
+                                  wire.data, cx_timeout, &g_cancel, &cbs, &res, &resp);
+        codex_cb_stop_spinners(&cctx);
+        buf_free(&wire);
+
+        if (res.cancelled || g_cancel) {
+            rt->last_stats.total_tokens = 0;
+            buf_free(&resp);
+            outcome = PROMPT_CANCELLED;
+            break;
+        }
+
+        rt->total_in_tok += res.in_tok;
+        rt->total_out_tok += res.out_tok;
+        if (res.ctx_used > 0) rt->last_stats.total_tokens = res.ctx_used;
+
+        if (!ok) {
+            ui_err(&rt->ui, res.err[0] ? res.err : "codex turn failed");
+            buf_free(&resp);
+            outcome = PROMPT_ERR;
+            break;
+        }
+        if (rt->codex.thread_id[0]) rt->codex.seeded = true;
+
+        const char *content = resp.data ? resp.data : "";
+        if (!text_is_blank(content)) {
+            char asum[180], ashort[120];
+            copy_single_line_utf8(ashort, sizeof(ashort), content, strlen(content));
+            snprintf(asum, sizeof(asum), "[T%u] assistant: %s", rt->turns.next_id, ashort);
+            rt_push_turn(rt, TURN_ASSISTANT, content, asum, false, 0, NULL, NULL, NULL);
+            if (last_assistant_out) {
+                buf_clear(last_assistant_out);
+                buf_append_str(last_assistant_out, content);
+            }
+            ui_print_assistant(&rt->ui, content);
+        } else {
+            ui_warn(&rt->ui, "codex returned empty response");
+        }
+
+        ui_turn_footer(&rt->ui, res.dt_ms, res.in_tok, res.out_tok, res.tool_count,
+                       rt->last_stats.total_tokens, rt->cfg.max_ctx_tokens,
+                       text_is_blank(content));
+        if (opts->verbose) {
+            fprintf(stderr, "[zaiq] codex thread=%s in=%llu out=%llu cache=%llu ctx=%zu/%zu tools=%d dt=%llums\n",
+                    rt->codex.thread_id[0] ? rt->codex.thread_id : "-",
+                    (unsigned long long)res.in_tok,
+                    (unsigned long long)res.out_tok,
+                    (unsigned long long)res.cache_tok,
+                    res.ctx_used, rt->cfg.max_ctx_tokens,
+                    res.tool_count, (unsigned long long)res.dt_ms);
+        }
+
+        if (goal_mode) {
+            const char *end = content + strlen(content);
+            while (end > content && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+                end--;
+            }
+            const char *lstart = end;
+            while (lstart > content && lstart[-1] != '\n') lstart--;
+            while (lstart < end && (*lstart == ' ' || *lstart == '\t')) lstart++;
+            size_t llen = (size_t)(end - lstart);
+            if (llen >= 11u && strncmp(lstart, "[GOAL_DONE]", 11u) == 0 &&
+                (llen == 11u || lstart[11] == ' ' || lstart[11] == ':')) {
+                const char *s = lstart + 11;
+                while (s < end && (*s == ' ' || *s == ':')) s++;
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append(sig_text_out, s, (size_t)(end - s));
+                }
+                buf_free(&resp);
+                outcome = PROMPT_GOAL_DONE;
+                break;
+            }
+            if (llen >= 14u && strncmp(lstart, "[GOAL_BLOCKED]", 14u) == 0 &&
+                (llen == 14u || lstart[14] == ' ' || lstart[14] == ':')) {
+                const char *s = lstart + 14;
+                while (s < end && (*s == ' ' || *s == ':')) s++;
+                if (sig_text_out) {
+                    buf_clear(sig_text_out);
+                    buf_append(sig_text_out, s, (size_t)(end - s));
+                }
+                buf_free(&resp);
+                outcome = PROMPT_GOAL_BLOCKED;
+                break;
+            }
+        }
+        buf_free(&resp);
+
+        if (res.ctx_used > 0 && rt->cfg.max_ctx_tokens > 0 &&
+            (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens >= HARN_AUTO_ROLL_PCT) {
+            size_t pct = (res.ctx_used * 100u) / rt->cfg.max_ctx_tokens;
+            uint64_t rt0 = now_mono_ns();
+            if (cctx.tool_count > 0) {
+                char ctitle[80], req_short[200];
+                copy_single_line_utf8(req_short, sizeof(req_short), user_prompt, strlen(user_prompt));
+                snprintf(ctitle, sizeof(ctitle), "Auto-roll checkpoint (%d tools, %zu%%)", cctx.tool_count, pct);
+                Buf cbody;
+                buf_init(&cbody);
+                buf_append_f(&cbody, "Request: %s", req_short);
+                if (cctx.recent_n > 0) {
+                    buf_append_str(&cbody, "\nTools:");
+                    int rstart = (cctx.recent_n < 8) ? 0 : cctx.recent_head;
+                    for (int i = 0; i < cctx.recent_n; i++) {
+                        buf_append_f(&cbody, "\n%s", cctx.recent_tools[(rstart + i) % 8]);
+                    }
+                }
+                (void)store_mem_put(&rt->store, MEM_KIND_FACT, "roll/checkpoint",
+                                    ctitle, cbody.data ? cbody.data : "", rt->odd_buf, false);
+                buf_free(&cbody);
+            }
+            size_t kept_n = 0;
+            char rsum[160], imsg[200];
+            snprintf(rsum, sizeof(rsum), "[AUTO-ROLL] codex context hit %zu%% — rolled to <=5K wm", pct);
+            rt_roll_keep_recent(rt, rt->goal_iters, rsum, 3u, &kept_n, true);
+            uint64_t rus = (now_mono_ns() - rt0) / 1000ULL;
+            snprintf(imsg, sizeof(imsg),
+                     "auto-rolled codex context (%zu%% → <=5K wm + %zu recent turn%s · %lluµs)",
+                     pct, kept_n, kept_n == 1u ? "" : "s", (unsigned long long)rus);
+            ui_info(&rt->ui, imsg);
+        }
+
+        if (!goal_mode) {
+            char smsg[UI_STEER_MSG_MAX];
+            buf_clear(&cur_prompt);
+            size_t st_n = 0;
+            while (ui_steer_pop(&rt->steer, smsg, sizeof(smsg))) {
+                char ssum[180], sshort[120];
+                copy_single_line_utf8(sshort, sizeof(sshort), smsg, strlen(smsg));
+                snprintf(ssum, sizeof(ssum), "[T%u] user (steer): %s", rt->turns.next_id, sshort);
+                rt_push_turn(rt, TURN_USER, smsg, ssum, false, 0, NULL, NULL, NULL);
+                ui_queued_line(&rt->ui, smsg);
+                if (cur_prompt.len > 0) buf_append_ch(&cur_prompt, '\n');
+                buf_append_str(&cur_prompt, smsg);
+                st_n++;
+            }
+            if (st_n > 0) continue;
+        }
+        break;
+    }
+
+    buf_free(&cur_prompt);
+    buf_free(&stored_prompt);
+    session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
+                        rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    return outcome;
+}
+
 static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                                          const char *user_prompt, const HarnImageList *imgs,
                                          bool goal_mode,
                                          Buf *sig_text_out, Buf *last_assistant_out) {
     if (rt->provider == PROVIDER_AGY) {
         return run_agy_prompt(rt, opts, user_prompt, imgs, goal_mode, sig_text_out, last_assistant_out);
+    }
+    if (rt->provider == PROVIDER_CODEX) {
+        return run_codex_prompt(rt, opts, user_prompt, imgs, goal_mode, sig_text_out, last_assistant_out);
     }
     if (g_cancel) return PROMPT_CANCELLED;
     if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
@@ -1461,7 +2120,24 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     snprintf(usum, sizeof(usum), "[T%u] user: %s", rt->turns.next_id, ushort);
     rt_push_turn(rt, TURN_USER, eff_prompt, usum, false, 0, NULL, NULL, NULL);
 
-    const char *api_key = (opts->key_env && opts->key_env[0]) ? getenv(opts->key_env) : NULL;
+    char api_key_buf[1024];
+    api_key_buf[0] = '\0';
+    const char *active_url = rt->url_buf[0] ? rt->url_buf : provider_default_url(rt->provider);
+    ExtUserPrefs kprefs;
+    memset(&kprefs, 0, sizeof(kprefs));
+    char saved_custom_norm[512];
+    saved_custom_norm[0] = '\0';
+    if (rt->provider == PROVIDER_CUSTOM) {
+        (void)ext_prefs_load(rt->ext.home_dir, &kprefs);
+        if (kprefs.custom_url[0]) {
+            (void)ext_normalize_chat_url(kprefs.custom_url, saved_custom_norm, sizeof(saved_custom_norm));
+        }
+    }
+    bool has_key = resolve_provider_api_key(rt->ext.home_dir, rt->provider,
+                                            active_url, saved_custom_norm,
+                                            rt->key_env_buf, rt->key_env_explicit,
+                                            api_key_buf, sizeof(api_key_buf), NULL, 0);
+    const char *api_key = has_key ? api_key_buf : NULL;
     Buf sys_buf;
     buf_init(&sys_buf);
     buf_append_str(&sys_buf, DEFAULT_SYSTEM);
@@ -1626,9 +2302,16 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
         buf_append(&req_body, msgs_json.data, msgs_json.len);
         buf_append_str(&req_body, ",\"tools\":");
         buf_append(&req_body, tools_json.data, tools_json.len);
-        buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_tokens\":%zu",
-                     rt->cfg.reserve_out_tokens);
-        if (rt->thinking) buf_append_str(&req_body, ",\"include_reasoning\":true");
+        if (rt->provider == PROVIDER_OPENAI) {
+            buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_completion_tokens\":%zu",
+                         rt->cfg.reserve_out_tokens);
+        } else {
+            buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_tokens\":%zu",
+                         rt->cfg.reserve_out_tokens);
+        }
+        if (rt->thinking && rt->provider == PROVIDER_OPENROUTER) {
+            buf_append_str(&req_body, ",\"include_reasoning\":true");
+        }
         buf_append_ch(&req_body, '}');
         buf_free(&msgs_json);
 
@@ -1654,7 +2337,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
         ui_spinner_start(&llm_sp, &rt->ui, live_steer, false, NULL, "thinking…",
                          step + 1, opts->max_steps, &live);
         uint64_t t0 = now_mono_ns();
-        bool hok = http_post_json_retry(opts->url, api_key, req_body.data, req_body.len,
+        bool hok = http_post_json_retry(active_url, api_key, req_body.data, req_body.len,
                                         opts->timeout_sec, opts->max_retries, &g_cancel, &resp);
         uint64_t dt_ms = (now_mono_ns() - t0) / 1000000ULL;
         last_llm_ms = dt_ms;
@@ -1990,6 +2673,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
 
     session_append_meta(&rt->sess, rt->objective, rt->odd_buf, rt->calib.bytes_per_tok,
                         rt->total_in_tok, rt->total_out_tok, rt->goal_iters);
+    zero_secret_buf(api_key_buf, sizeof(api_key_buf));
     buf_free(&stored_prompt);
     buf_free(&tools_json);
     buf_free(&sys_buf);
@@ -2196,7 +2880,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--provider") == 0 && *i + 1 < argc) {
         const char *pv = argv[++(*i)];
         if (!parse_provider(pv, &opts->provider)) {
-            fprintf(stderr, "error: invalid --provider '%s' (use agy or openrouter)\n", pv);
+            fprintf(stderr, "error: invalid --provider '%s' (use openai|openrouter|custom|codex|agy)\n", pv);
             exit(2);
         }
         opts->provider_explicit = true;
@@ -2216,7 +2900,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
         }
         return true;
     }
-    if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; return true; }
+    if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; opts->key_env_explicit = true; return true; }
     if (strcmp(a, "--dir") == 0 && *i + 1 < argc)        { opts->dir = argv[++(*i)]; return true; }
     if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
     if (strcmp(a, "--verify-cmd") == 0 && *i + 1 < argc) { opts->verify_cmd = argv[++(*i)]; return true; }
@@ -2277,6 +2961,149 @@ static bool is_trivial_objective(const char *s) {
     return false;
 }
 
+static void apply_provider_switch_ex(RuntimeState *rt, const CliOpts *opts,
+                                     ProviderKind np, const OpenAiPreset *preset,
+                                     const char *override_url, const char *override_model,
+                                     bool had_prior) {
+    agy_close(&rt->agy);
+    codex_reset(&rt->codex);
+    rt->last_stats.total_tokens = 0;
+    rt->provider = np;
+    rt->key_env_explicit = false;
+    rt->key_env_buf[0] = '\0';
+
+    ExtUserPrefs sprefs;
+    memset(&sprefs, 0, sizeof(sprefs));
+    (void)ext_prefs_load(rt->ext.home_dir, &sprefs);
+
+    char old_custom_norm[512];
+    old_custom_norm[0] = '\0';
+    if (sprefs.custom_url[0]) {
+        (void)ext_normalize_chat_url(sprefs.custom_url, old_custom_norm, sizeof(old_custom_norm));
+    }
+
+    if (preset) {
+        rt->provider = PROVIDER_CUSTOM;
+        rt->effort_buf[0] = '\0';
+        copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), preset->url, strlen(preset->url));
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), preset->model, strlen(preset->model));
+        if (preset->key_env && preset->key_env[0]) {
+            copy_single_line_utf8(rt->key_env_buf, sizeof(rt->key_env_buf),
+                                  preset->key_env, strlen(preset->key_env));
+        } else {
+            (void)ext_secret_clear(rt->ext.home_dir, "custom", NULL, 0);
+        }
+    } else if (np == PROVIDER_AGY) {
+        rt->url_buf[0] = '\0';
+        const char *dm = sprefs.agy_model[0] ? sprefs.agy_model : provider_default_model(np);
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), dm, strlen(dm));
+        if (sprefs.effort[0] && valid_effort(sprefs.effort)) {
+            copy_single_line_utf8(rt->effort_buf, sizeof(rt->effort_buf),
+                                  sprefs.effort, strlen(sprefs.effort));
+        } else {
+            rt->effort_buf[0] = '\0';
+        }
+    } else if (np == PROVIDER_CODEX) {
+        rt->url_buf[0] = '\0';
+        rt->effort_buf[0] = '\0';
+        const char *dm = sprefs.codex_model[0] ? sprefs.codex_model : provider_default_model(np);
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), dm, strlen(dm));
+    } else if (np == PROVIDER_OPENAI) {
+        rt->effort_buf[0] = '\0';
+        copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), OPENAI_DEFAULT_URL, strlen(OPENAI_DEFAULT_URL));
+        const char *dm = sprefs.openai_model[0] ? sprefs.openai_model : provider_default_model(np);
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), dm, strlen(dm));
+    } else if (np == PROVIDER_OPENROUTER) {
+        rt->effort_buf[0] = '\0';
+        copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), OPENROUTER_DEFAULT_URL, strlen(OPENROUTER_DEFAULT_URL));
+        const char *dm = sprefs.openrouter_model[0] ? sprefs.openrouter_model : provider_default_model(np);
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), dm, strlen(dm));
+    } else {
+        rt->effort_buf[0] = '\0';
+        if (override_url && override_url[0]) {
+            copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), override_url, strlen(override_url));
+        } else if (old_custom_norm[0]) {
+            copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), old_custom_norm, strlen(old_custom_norm));
+        } else {
+            copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), CUSTOM_DEFAULT_URL, strlen(CUSTOM_DEFAULT_URL));
+        }
+        bool same_custom_url = (!override_url || !override_url[0]) ||
+                               (old_custom_norm[0] && strcmp(override_url, old_custom_norm) == 0);
+        if (same_custom_url && sprefs.custom_key_env[0] && valid_env_var_name(sprefs.custom_key_env)) {
+            copy_single_line_utf8(rt->key_env_buf, sizeof(rt->key_env_buf),
+                                  sprefs.custom_key_env, strlen(sprefs.custom_key_env));
+        } else if (!same_custom_url) {
+            (void)ext_secret_clear(rt->ext.home_dir, "custom", NULL, 0);
+        }
+        const char *dm = sprefs.custom_model[0] ? sprefs.custom_model : provider_default_model(PROVIDER_CUSTOM);
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), dm, strlen(dm));
+    }
+    if (override_url && override_url[0] && provider_is_http(rt->provider)) {
+        copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), override_url, strlen(override_url));
+    }
+    if (override_model && override_model[0]) {
+        copy_single_line_utf8(rt->model_buf, sizeof(rt->model_buf), override_model, strlen(override_model));
+    }
+    save_runtime_prefs(rt);
+    refresh_repl_header(rt, opts, had_prior);
+}
+
+static void apply_provider_switch(RuntimeState *rt, const CliOpts *opts,
+                                  ProviderKind np, const OpenAiPreset *preset,
+                                  bool had_prior) {
+    apply_provider_switch_ex(rt, opts, np, preset, NULL, NULL, had_prior);
+}
+
+static void print_auth_status(const char *home_dir, ProviderKind active_prov,
+                              const char *active_url, const char *active_model,
+                              const char *key_env, bool key_env_explicit) {
+    ExtUserPrefs prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    (void)ext_prefs_load(home_dir, &prefs);
+
+    printf("Active backend: %s · model=%s", provider_name(active_prov),
+           (active_model && active_model[0]) ? active_model : provider_default_model(active_prov));
+    if (provider_is_http(active_prov) && active_url && active_url[0]) {
+        printf(" · url=%s", active_url);
+    }
+    putchar('\n');
+
+    char saved_custom_norm[512];
+    saved_custom_norm[0] = '\0';
+    if (prefs.custom_url[0]) {
+        (void)ext_normalize_chat_url(prefs.custom_url, saved_custom_norm, sizeof(saved_custom_norm));
+    }
+
+    static const ProviderKind HTTP_PROVS[] = { PROVIDER_OPENAI, PROVIDER_OPENROUTER, PROVIDER_CUSTOM };
+    for (size_t i = 0; i < 3; i++) {
+        ProviderKind pk = HTTP_PROVS[i];
+        char key[1024], src[64], mask[32];
+        key[0] = '\0';
+        const char *url = (pk == PROVIDER_OPENAI) ? OPENAI_DEFAULT_URL
+                        : (pk == PROVIDER_OPENROUTER) ? OPENROUTER_DEFAULT_URL
+                        : (saved_custom_norm[0] ? saved_custom_norm : CUSTOM_DEFAULT_URL);
+        const char *ke = (pk == active_prov && key_env_explicit) ? key_env
+                       : (pk == PROVIDER_CUSTOM ? (prefs.custom_key_env[0] ? prefs.custom_key_env : key_env) : NULL);
+        bool ex = (pk == active_prov) ? key_env_explicit : false;
+        bool ok = resolve_provider_api_key(home_dir, pk, url, saved_custom_norm,
+                                           ke, ex, key, sizeof(key), src, sizeof(src));
+        if (ok) ext_secret_mask(key, mask, sizeof(mask));
+        else strcpy(mask, "(not set)");
+        zero_secret_buf(key, sizeof(key));
+        printf("  %-11s %-12s %-22s %s\n", provider_name(pk), mask, src, url);
+    }
+    const char *cbin = codex_bin_name();
+    const char *env_agy = getenv("ZAIQ_AGY_BIN");
+    const char *abin = (env_agy && env_agy[0]) ? env_agy : "agy";
+    printf("  %-11s %-12s %s\n", "codex",
+           bin_in_path(cbin) ? "installed" : "not found",
+           "OpenAI Device Code (zaiq auth openai-device)");
+    printf("  %-11s %-12s %s\n", "agy",
+           bin_in_path(abin) ? "installed" : "not found",
+           "Local CLI adapter");
+    printf("Presets: groq, deepseek, together, fireworks, xai, mistral, ollama\n");
+}
+
 static int cmd_chat(int argc, char **argv) {
     CliOpts opts;
     opts_init(&opts);
@@ -2311,13 +3138,27 @@ static int cmd_chat(int argc, char **argv) {
                       rt.cfg.max_ctx_tokens, rt.cfg.max_workmem_tokens, opts.max_steps,
                       rt.odd_buf, had_prior);
         }
-        if (rt.provider == PROVIDER_OPENROUTER &&
-            strcmp(opts.url, OPENROUTER_DEFAULT_URL) == 0) {
-            const char *k = (opts.key_env && opts.key_env[0]) ? getenv(opts.key_env) : NULL;
-            if (!k || !k[0]) {
-                ui_warn(&rt.ui,
-                        "no API key detected (export OPENROUTER_API_KEY=... or ZAIQ_API_KEY=..., "
-                        "pass --url <local-endpoint>, or install 'agy')");
+        if (provider_is_http(rt.provider) && !is_loopback_http_url(rt.url_buf)) {
+            char tmp_key[1024];
+            ExtUserPrefs cp;
+            memset(&cp, 0, sizeof(cp));
+            char saved_cn[512];
+            saved_cn[0] = '\0';
+            if (rt.provider == PROVIDER_CUSTOM) {
+                (void)ext_prefs_load(rt.ext.home_dir, &cp);
+                if (cp.custom_url[0]) (void)ext_normalize_chat_url(cp.custom_url, saved_cn, sizeof(saved_cn));
+            }
+            bool has_k = resolve_provider_api_key(rt.ext.home_dir, rt.provider,
+                                                  rt.url_buf, saved_cn,
+                                                  rt.key_env_buf, rt.key_env_explicit,
+                                                  tmp_key, sizeof(tmp_key), NULL, 0);
+            zero_secret_buf(tmp_key, sizeof(tmp_key));
+            if (!has_k) {
+                char wmsg[300];
+                snprintf(wmsg, sizeof(wmsg),
+                         "no API key configured for %s — run /auth set %s (saved 0600) or /auth openai-device",
+                         provider_name(rt.provider), provider_name(rt.provider));
+                ui_warn(&rt.ui, wmsg);
             }
         }
         if (rt.recovered_interrupted && rt.objective[0]) {
@@ -2424,6 +3265,7 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strcmp(line, "/resume") == 0) {
                 agy_close(&rt.agy);
+                codex_reset(&rt.codex);
                 turns_free(&rt.turns);
                 turns_init(&rt.turns);
                 if (session_load(&rt.sess, &rt.turns,
@@ -2482,11 +3324,27 @@ static int cmd_chat(int argc, char **argv) {
             }
             if (strcmp(line, "/odd") == 0) { ui_info(&rt.ui, "usage: /odd <path>"); continue; }
             if (strcmp(line, "/model") == 0) {
-                const char *const *ids = (rt.provider == PROVIDER_AGY) ? AGY_MODEL_IDS : OR_MODEL_IDS;
-                const char *const *descs = (rt.provider == PROVIDER_AGY) ? AGY_MODEL_DESCS : OR_MODEL_DESCS;
-                size_t cnt = (rt.provider == PROVIDER_AGY)
-                    ? (sizeof(AGY_MODEL_IDS) / sizeof(AGY_MODEL_IDS[0]))
-                    : (sizeof(OR_MODEL_IDS) / sizeof(OR_MODEL_IDS[0]));
+                if (rt.provider == PROVIDER_CUSTOM) {
+                    char msg[960];
+                    snprintf(msg, sizeof(msg),
+                             "custom model = %s (url = %s) · set any model id via: /model <model-id>",
+                             rt.model_buf, rt.url_buf);
+                    ui_info(&rt.ui, msg);
+                    continue;
+                }
+                const char *const *ids = OR_MODEL_IDS;
+                const char *const *descs = OR_MODEL_DESCS;
+                size_t cnt = sizeof(OR_MODEL_IDS) / sizeof(OR_MODEL_IDS[0]);
+                if (rt.provider == PROVIDER_AGY) {
+                    ids = AGY_MODEL_IDS; descs = AGY_MODEL_DESCS;
+                    cnt = sizeof(AGY_MODEL_IDS) / sizeof(AGY_MODEL_IDS[0]);
+                } else if (rt.provider == PROVIDER_OPENAI) {
+                    ids = OPENAI_MODEL_IDS; descs = OPENAI_MODEL_DESCS;
+                    cnt = sizeof(OPENAI_MODEL_IDS) / sizeof(OPENAI_MODEL_IDS[0]);
+                } else if (rt.provider == PROVIDER_CODEX) {
+                    ids = CODEX_MODEL_IDS; descs = CODEX_MODEL_DESCS;
+                    cnt = sizeof(CODEX_MODEL_IDS) / sizeof(CODEX_MODEL_IDS[0]);
+                }
                 size_t cur = 0;
                 for (size_t k = 0; k < cnt; k++) {
                     if (strcmp(ids[k], rt.model_buf) == 0) { cur = k; break; }
@@ -2504,11 +3362,15 @@ static int cmd_chat(int argc, char **argv) {
                             agy_close(&rt.agy);
                             rt.last_stats.total_tokens = 0;
                             restarted = true;
+                        } else if (changed && rt.provider == PROVIDER_CODEX && rt.codex.thread_id[0]) {
+                            codex_reset(&rt.codex);
+                            rt.last_stats.total_tokens = 0;
+                            restarted = true;
                         }
                         if (changed) refresh_repl_header(&rt, &opts, had_prior);
                         char msg[360];
                         snprintf(msg, sizeof(msg), "model = %s%s (saved as default)", rt.model_buf,
-                                 restarted ? " · fresh agy session on next turn" : "");
+                                 restarted ? " · fresh session on next turn" : "");
                         ui_info(&rt.ui, msg);
                     }
                 } else {
@@ -2584,10 +3446,165 @@ static int cmd_chat(int argc, char **argv) {
                 continue;
             }
             if (strcmp(line, "/provider") == 0) {
-                char msg[384];
-                snprintf(msg, sizeof(msg), "provider = %s (model = %s) · usage: /provider <agy|openrouter>",
-                         provider_name(rt.provider), rt.model_buf);
-                ui_info(&rt.ui, msg);
+                size_t cnt = sizeof(PROVIDER_IDS) / sizeof(PROVIDER_IDS[0]);
+                size_t cur = 0;
+                const char *cur_name = provider_name(rt.provider);
+                for (size_t k = 0; k < cnt; k++) {
+                    if (strcmp(PROVIDER_IDS[k], cur_name) == 0) { cur = k; break; }
+                }
+                if (rt.ui.tty_in && rt.ui.tty_err) {
+                    int pick = ui_select_menu(&rt.ui, "Backend provider",
+                                              PROVIDER_IDS, PROVIDER_DESCS, cnt, cur, &g_cancel);
+                    if (pick >= 0 && (size_t)pick < cnt) {
+                        ProviderKind np;
+                        if (parse_provider(PROVIDER_IDS[pick], &np)) {
+                            apply_provider_switch(&rt, &opts, np, NULL, had_prior);
+                            char msg[384];
+                            snprintf(msg, sizeof(msg), "provider = %s · model = %s (saved as default)",
+                                     provider_name(rt.provider), rt.model_buf);
+                            ui_info(&rt.ui, msg);
+                        }
+                    }
+                } else {
+                    char msg[384];
+                    snprintf(msg, sizeof(msg),
+                             "provider = %s (model = %s) · usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|ollama>",
+                             provider_name(rt.provider), rt.model_buf);
+                    ui_info(&rt.ui, msg);
+                }
+                continue;
+            }
+            if (strcmp(line, "/auth") == 0 || strcmp(line, "/key") == 0 ||
+                strncmp(line, "/auth ", 6) == 0 || strncmp(line, "/key ", 5) == 0) {
+                const char *arg = (line[1] == 'a')
+                    ? ((line[5] == ' ') ? (line + 6) : "status")
+                    : ((line[4] == ' ') ? (line + 5) : "status");
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "status") == 0) {
+                    print_auth_status(rt.ext.home_dir, rt.provider, rt.url_buf, rt.model_buf,
+                                      rt.key_env_buf, rt.key_env_explicit);
+                    ui_info(&rt.ui,
+                            "commands: /auth set <openai|openrouter|custom|groq|deepseek|xai|mistral|ollama> | "
+                            "/auth url <url> [model] | /auth openai-device | /auth clear <provider>");
+                } else if (strcmp(arg, "openai-device") == 0 || strcmp(arg, "login") == 0 ||
+                           strcmp(arg, "codex") == 0) {
+                    char derr[256];
+                    derr[0] = '\0';
+                    ui_info(&rt.ui, "launching official OpenAI Codex Device Code login (`codex login --device-auth`)…");
+                    if (codex_run_device_login(derr, sizeof(derr))) {
+                        apply_provider_switch(&rt, &opts, PROVIDER_CODEX, NULL, had_prior);
+                        ui_info(&rt.ui, "OpenAI Device Code login succeeded · switched to provider = codex");
+                    } else {
+                        ui_err(&rt.ui, derr[0] ? derr : "OpenAI device login failed");
+                    }
+                } else if (strncmp(arg, "url ", 4) == 0) {
+                    const char *u = arg + 4;
+                    while (*u == ' ' || *u == '\t') u++;
+                    char raw_url[512], mod[256];
+                    raw_url[0] = '\0'; mod[0] = '\0';
+                    size_t ui_len = 0;
+                    while (u[ui_len] && u[ui_len] != ' ' && u[ui_len] != '\t') ui_len++;
+                    if (ui_len > 0 && ui_len < sizeof(raw_url)) {
+                        memcpy(raw_url, u, ui_len);
+                        raw_url[ui_len] = '\0';
+                    }
+                    const char *mptr = u + ui_len;
+                    while (*mptr == ' ' || *mptr == '\t') mptr++;
+                    if (*mptr) copy_single_line_utf8(mod, sizeof(mod), mptr, strlen(mptr));
+                    char norm[512];
+                    if (!ext_normalize_chat_url(raw_url, norm, sizeof(norm))) {
+                        ui_err(&rt.ui, "invalid URL (expected http:// or https://)");
+                    } else {
+                        ProviderKind np = infer_provider_from_url(norm);
+                        apply_provider_switch_ex(&rt, &opts, np, NULL, norm, mod[0] ? mod : NULL, had_prior);
+                        char msg[960];
+                        snprintf(msg, sizeof(msg), "provider = %s · url = %s · model = %s (saved)",
+                                 provider_name(rt.provider), rt.url_buf, rt.model_buf);
+                        ui_info(&rt.ui, msg);
+                    }
+                } else if (strncmp(arg, "clear ", 6) == 0) {
+                    const char *t = arg + 6;
+                    while (*t == ' ' || *t == '\t') t++;
+                    ProviderKind tp;
+                    if (!parse_provider(t, &tp) || !provider_is_http(tp)) {
+                        ui_err(&rt.ui, "usage: /auth clear <openai|openrouter|custom>");
+                    } else {
+                        char serr[256];
+                        if (ext_secret_clear(rt.ext.home_dir, provider_name(tp), serr, sizeof(serr))) {
+                            char msg[128];
+                            snprintf(msg, sizeof(msg), "cleared saved API key for %s", provider_name(tp));
+                            ui_info(&rt.ui, msg);
+                        } else {
+                            ui_err(&rt.ui, serr[0] ? serr : "failed clearing secret");
+                        }
+                    }
+                } else if (strncmp(arg, "set ", 4) == 0 || strncmp(arg, "preset ", 7) == 0) {
+                    const char *rest = (arg[0] == 'p') ? (arg + 7) : (arg + 4);
+                    while (*rest == ' ' || *rest == '\t') rest++;
+                    char target[64], opt2[160];
+                    target[0] = '\0'; opt2[0] = '\0';
+                    size_t tl = 0;
+                    while (rest[tl] && rest[tl] != ' ' && rest[tl] != '\t') tl++;
+                    if (tl > 0 && tl < sizeof(target)) { memcpy(target, rest, tl); target[tl] = '\0'; }
+                    const char *r2 = rest + tl;
+                    while (*r2 == ' ' || *r2 == '\t') r2++;
+                    if (*r2) copy_single_line_utf8(opt2, sizeof(opt2), r2, strlen(r2));
+
+                    const OpenAiPreset *pre = find_openai_preset(target);
+                    ProviderKind tp = PROVIDER_CUSTOM;
+                    if (!pre && (!parse_provider(target, &tp) || !provider_is_http(tp))) {
+                        ui_err(&rt.ui, "usage: /auth set <openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama> [env:VAR]");
+                    } else {
+                        if (pre) {
+                            apply_provider_switch(&rt, &opts, PROVIDER_CUSTOM, pre, had_prior);
+                        } else {
+                            apply_provider_switch(&rt, &opts, tp, NULL, had_prior);
+                        }
+                        if (strncmp(opt2, "env:", 4) == 0) {
+                            const char *ev = opt2 + 4;
+                            if (!valid_env_var_name(ev)) {
+                                ui_err(&rt.ui, "invalid env var name (use ASCII [A-Za-z_][A-Za-z0-9_]*)");
+                            } else {
+                                copy_single_line_utf8(rt.key_env_buf, sizeof(rt.key_env_buf), ev, strlen(ev));
+                                rt.key_env_explicit = true;
+                                save_runtime_prefs(&rt);
+                                char msg[256];
+                                snprintf(msg, sizeof(msg), "configured %s to read API key from $%s",
+                                         provider_name(rt.provider), rt.key_env_buf);
+                                ui_info(&rt.ui, msg);
+                            }
+                        } else if (pre && (!pre->key_env || !pre->key_env[0])) {
+                            (void)ext_secret_clear(rt.ext.home_dir, "custom", NULL, 0);
+                            char msg[960];
+                            snprintf(msg, sizeof(msg), "configured preset '%s' · url = %s · model = %s (no key required)",
+                                     pre->name, rt.url_buf, rt.model_buf);
+                            ui_info(&rt.ui, msg);
+                        } else {
+                            char prompt[160], secret[1024], serr[256];
+                            secret[0] = '\0'; serr[0] = '\0';
+                            snprintf(prompt, sizeof(prompt), "API key for %s (saved 0600 in ~/.zaiq/secrets.json, Enter to skip)",
+                                     pre ? pre->name : provider_name(rt.provider));
+                            if (ui_read_secret(&rt.ui, prompt, secret, sizeof(secret), &g_cancel)) {
+                                if (ext_secret_set(rt.ext.home_dir, provider_name(rt.provider),
+                                                   secret, serr, sizeof(serr))) {
+                                    char mask[32], msg[256];
+                                    ext_secret_mask(secret, mask, sizeof(mask));
+                                    snprintf(msg, sizeof(msg), "saved %s API key (%s) with 0600 permissions",
+                                             provider_name(rt.provider), mask);
+                                    ui_info(&rt.ui, msg);
+                                } else {
+                                    ui_err(&rt.ui, serr[0] ? serr : "failed saving API key");
+                                }
+                            } else {
+                                ui_info(&rt.ui, "skipped saving key (using environment variable if set)");
+                            }
+                            zero_secret_buf(secret, sizeof(secret));
+                        }
+                    }
+                } else {
+                    ui_info(&rt.ui,
+                            "usage: /auth [status | set <provider|preset> [env:VAR] | url <url> [model] | openai-device | clear <provider>]");
+                }
                 continue;
             }
             if (strcmp(line, "/mem") == 0) { ui_info(&rt.ui, "usage: /mem <query>"); continue; }
@@ -2680,6 +3697,9 @@ static int cmd_chat(int argc, char **argv) {
                         /* Re-seed warm agy with fresh <=5K working memory containing new M#/B# pointers. */
                         agy_close(&rt.agy);
                         rt.last_stats.total_tokens = 0;
+                    } else if (rt.provider == PROVIDER_CODEX && rt.codex.thread_id[0]) {
+                        codex_reset(&rt.codex);
+                        rt.last_stats.total_tokens = 0;
                     }
                 }
                 buf_free(&handoff);
@@ -2695,44 +3715,31 @@ static int cmd_chat(int argc, char **argv) {
                     agy_close(&rt.agy);
                     rt.last_stats.total_tokens = 0;
                     restarted = true;
+                } else if (changed && rt.provider == PROVIDER_CODEX && rt.codex.thread_id[0]) {
+                    codex_reset(&rt.codex);
+                    rt.last_stats.total_tokens = 0;
+                    restarted = true;
                 }
                 if (changed) refresh_repl_header(&rt, &opts, had_prior);
                 char msg[360];
                 snprintf(msg, sizeof(msg), "model = %.250s%s (saved as default)", rt.model_buf,
-                         restarted ? " · fresh agy session on next turn" : "");
+                         restarted ? " · fresh session on next turn" : "");
                 ui_info(&rt.ui, msg);
                 continue;
             }
             if (strncmp(line, "/provider ", 10) == 0) {
-                ProviderKind np;
-                if (!parse_provider(line + 10, &np)) {
-                    ui_err(&rt.ui, "usage: /provider <agy|openrouter>");
+                const char *arg = line + 10;
+                while (*arg == ' ' || *arg == '\t') arg++;
+                const OpenAiPreset *pre = find_openai_preset(arg);
+                ProviderKind np = PROVIDER_CUSTOM;
+                if (!pre && !parse_provider(arg, &np)) {
+                    ui_err(&rt.ui, "usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|together|fireworks|xai|mistral|ollama>");
                     continue;
                 }
-                agy_close(&rt.agy);
-                rt.last_stats.total_tokens = 0;
-                rt.provider = np;
-                ExtUserPrefs sprefs;
-                (void)ext_prefs_load(rt.ext.home_dir, &sprefs);
-                if (np == PROVIDER_AGY) {
-                    const char *dm = sprefs.agy_model[0] ? sprefs.agy_model : provider_default_model(np);
-                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
-                    if (sprefs.effort[0] && valid_effort(sprefs.effort)) {
-                        copy_single_line_utf8(rt.effort_buf, sizeof(rt.effort_buf),
-                                              sprefs.effort, strlen(sprefs.effort));
-                    } else {
-                        rt.effort_buf[0] = '\0';
-                    }
-                } else {
-                    rt.effort_buf[0] = '\0';
-                    const char *dm = sprefs.openrouter_model[0] ? sprefs.openrouter_model : provider_default_model(np);
-                    copy_single_line_utf8(rt.model_buf, sizeof(rt.model_buf), dm, strlen(dm));
-                }
-                save_runtime_prefs(&rt);
-                refresh_repl_header(&rt, &opts, had_prior);
+                apply_provider_switch(&rt, &opts, np, pre, had_prior);
                 char msg[384];
                 snprintf(msg, sizeof(msg), "provider = %s · model = %s (saved as default)",
-                         provider_name(np), rt.model_buf);
+                         provider_name(rt.provider), rt.model_buf);
                 ui_info(&rt.ui, msg);
                 continue;
             }
@@ -2942,8 +3949,10 @@ static int cmd_chat(int argc, char **argv) {
             if (rt.images.count > 0) {
                 char vreason[128];
                 vreason[0] = '\0';
-                VisionCap vc = image_check_vision(opts.dir, rt.provider == PROVIDER_AGY,
-                                                  rt.model_buf, vreason, sizeof(vreason));
+                bool local_cli = (rt.provider == PROVIDER_AGY || rt.provider == PROVIDER_CODEX);
+                const char *vstore = (rt.provider == PROVIDER_OPENROUTER) ? opts.dir : NULL;
+                VisionCap vc = image_check_vision(vstore, local_cli, rt.model_buf,
+                                                  vreason, sizeof(vreason));
                 if (vc == VISION_NO) {
                     char emsg[512];
                     snprintf(emsg, sizeof(emsg),
@@ -3230,7 +4239,8 @@ static int cmd_subagent(int argc, char **argv) {
     scfg.model        = opts.model;
     scfg.effort       = opts.effort;
     scfg.url          = opts.url;
-    scfg.key_env      = opts.key_env;
+    scfg.key_env      = ((opts.key_env_explicit || opts.provider == PROVIDER_CUSTOM) &&
+                         opts.key_env && opts.key_env[0]) ? opts.key_env : NULL;
     scfg.store_dir    = opts.dir;
     scfg.odd_path     = opts.odd_path;
     scfg.max_ctx      = ccfg.max_ctx_tokens;
@@ -3629,6 +4639,212 @@ static int cmd_mcp(int argc, char **argv) {
     return rc;
 }
 
+static int cmd_auth(int argc, char **argv) {
+    const char *sub = (argc >= 1) ? argv[0] : "status";
+    char home[4096];
+    if (!ext_resolve_home(home, sizeof(home))) {
+        fprintf(stderr, "error: cannot resolve HOME directory\n");
+        return 1;
+    }
+
+    if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 || strcmp(sub, "help") == 0) {
+        puts(
+            "Usage:\n"
+            "  zaiq auth [status]                                     Show active backend and masked key status\n"
+            "  zaiq auth openai-device                                Sign in via official `codex login --device-auth`\n"
+            "  zaiq auth set <provider|preset> [options]              Configure API key (0600) and/or custom endpoint\n"
+            "  zaiq auth clear <openai|openrouter|custom>             Remove saved API key from ~/.zaiq/secrets.json\n"
+            "\n"
+            "Providers: openai, openrouter, custom\n"
+            "Presets:   groq, deepseek, together, fireworks, xai, mistral, ollama\n"
+            "\n"
+            "Options for `zaiq auth set`:\n"
+            "  --url <url>          OpenAI-compatible base or chat/completions URL\n"
+            "  --model <id>         Default model ID to save for this provider\n"
+            "  --key-env <VAR>      Environment variable name to read key from\n"
+            "  --api-key-stdin      Read API key from stdin (safe for scripts; never pass keys in argv)\n"
+            "  --no-key             Skip API key prompt (e.g. local Ollama / vLLM)"
+        );
+        return 0;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        CliOpts o;
+        opts_init(&o);
+        opts_finalize(&o);
+        print_auth_status(home, o.provider, o.url, o.model, o.key_env, o.key_env_explicit);
+        return 0;
+    }
+
+    if (strcmp(sub, "openai-device") == 0 || strcmp(sub, "login") == 0 || strcmp(sub, "codex") == 0) {
+        char err[256];
+        err[0] = '\0';
+        if (!codex_run_device_login(err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "OpenAI device login failed");
+            return 1;
+        }
+        ExtUserPrefs prefs;
+        memset(&prefs, 0, sizeof(prefs));
+        (void)ext_prefs_load(home, &prefs);
+        strcpy(prefs.provider, "codex");
+        if (!prefs.codex_model[0]) strcpy(prefs.codex_model, CODEX_DEFAULT_MODEL);
+        (void)ext_prefs_save(home, &prefs, NULL, 0);
+        printf("OpenAI Device Code login complete. Default provider set to 'codex' (model=%s).\n",
+               prefs.codex_model);
+        return 0;
+    }
+
+    if (strcmp(sub, "clear") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq auth clear <openai|openrouter|custom>\n");
+            return 2;
+        }
+        ProviderKind pk;
+        if (!parse_provider(argv[1], &pk) || !provider_is_http(pk)) {
+            fprintf(stderr, "error: provider must be openai, openrouter, or custom\n");
+            return 2;
+        }
+        char err[256];
+        if (!ext_secret_clear(home, provider_name(pk), err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed clearing secret");
+            return 1;
+        }
+        printf("cleared saved API key for %s\n", provider_name(pk));
+        return 0;
+    }
+
+    if (strcmp(sub, "set") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq auth set <openai|openrouter|custom|preset> [--url URL] [--model M] [--key-env VAR] [--api-key-stdin|--no-key]\n");
+            return 2;
+        }
+        const char *target = argv[1];
+        const OpenAiPreset *pre = find_openai_preset(target);
+        ProviderKind pk = PROVIDER_CUSTOM;
+        if (!pre && (!parse_provider(target, &pk) || !provider_is_http(pk))) {
+            fprintf(stderr, "error: unknown provider/preset '%s' (use openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama)\n", target);
+            return 2;
+        }
+        if (pre) pk = PROVIDER_CUSTOM;
+
+        const char *opt_url = pre ? pre->url : NULL;
+        const char *opt_model = pre ? pre->model : NULL;
+        const char *opt_key_env = (pre && pre->key_env && pre->key_env[0]) ? pre->key_env : NULL;
+        bool read_stdin = false;
+        bool no_key = (pre && (!pre->key_env || !pre->key_env[0]));
+
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) opt_url = argv[++i];
+            else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) opt_model = argv[++i];
+            else if (strcmp(argv[i], "--key-env") == 0 && i + 1 < argc) { opt_key_env = argv[++i]; no_key = true; }
+            else if (strcmp(argv[i], "--api-key-stdin") == 0) { read_stdin = true; no_key = false; }
+            else if (strcmp(argv[i], "--no-key") == 0) { no_key = true; }
+            else if (strncmp(argv[i], "--api-key", 9) == 0) {
+                fprintf(stderr, "error: do not pass API keys in argv (visible in process list); use interactive prompt or --api-key-stdin\n");
+                return 2;
+            } else {
+                fprintf(stderr, "error: unknown auth option '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        if (opt_key_env && pk != PROVIDER_CUSTOM) {
+            fprintf(stderr, "error: --key-env persistence is only for custom/preset endpoints (%s already reads %s / ZAIQ_API_KEY)\n",
+                    provider_name(pk), pk == PROVIDER_OPENAI ? "OPENAI_API_KEY" : "OPENROUTER_API_KEY");
+            return 2;
+        }
+
+        char norm_url[512];
+        norm_url[0] = '\0';
+        if (opt_url && opt_url[0]) {
+            if (!ext_normalize_chat_url(opt_url, norm_url, sizeof(norm_url))) {
+                fprintf(stderr, "error: invalid --url '%s' (expected http:// or https:// URL)\n", opt_url);
+                return 2;
+            }
+        }
+        if (opt_key_env && !valid_env_var_name(opt_key_env)) {
+            fprintf(stderr, "error: invalid --key-env '%s'\n", opt_key_env);
+            return 2;
+        }
+
+        ExtUserPrefs prefs;
+        memset(&prefs, 0, sizeof(prefs));
+        (void)ext_prefs_load(home, &prefs);
+        copy_single_line_utf8(prefs.provider, sizeof(prefs.provider), provider_name(pk), strlen(provider_name(pk)));
+        bool custom_url_changed = false;
+        if (pk == PROVIDER_OPENAI) {
+            if (opt_model) copy_single_line_utf8(prefs.openai_model, sizeof(prefs.openai_model), opt_model, strlen(opt_model));
+            else if (!prefs.openai_model[0]) strcpy(prefs.openai_model, OPENAI_DEFAULT_MODEL);
+        } else if (pk == PROVIDER_OPENROUTER) {
+            if (opt_model) copy_single_line_utf8(prefs.openrouter_model, sizeof(prefs.openrouter_model), opt_model, strlen(opt_model));
+            else if (!prefs.openrouter_model[0]) strcpy(prefs.openrouter_model, OPENROUTER_DEFAULT_MODEL);
+        } else {
+            char old_norm[512];
+            old_norm[0] = '\0';
+            if (prefs.custom_url[0]) (void)ext_normalize_chat_url(prefs.custom_url, old_norm, sizeof(old_norm));
+            if (norm_url[0]) {
+                if (old_norm[0] && strcmp(old_norm, norm_url) != 0) custom_url_changed = true;
+                copy_single_line_utf8(prefs.custom_url, sizeof(prefs.custom_url), norm_url, strlen(norm_url));
+            } else if (!prefs.custom_url[0]) {
+                strcpy(prefs.custom_url, CUSTOM_DEFAULT_URL);
+            }
+            if (opt_model) copy_single_line_utf8(prefs.custom_model, sizeof(prefs.custom_model), opt_model, strlen(opt_model));
+            else if (!prefs.custom_model[0]) strcpy(prefs.custom_model, CUSTOM_DEFAULT_MODEL);
+            if (opt_key_env) {
+                copy_single_line_utf8(prefs.custom_key_env, sizeof(prefs.custom_key_env), opt_key_env, strlen(opt_key_env));
+            } else if (pre || custom_url_changed) {
+                prefs.custom_key_env[0] = '\0';
+            }
+        }
+        char perr[256];
+        if (!ext_prefs_save(home, &prefs, perr, sizeof(perr))) {
+            fprintf(stderr, "error: %s\n", perr[0] ? perr : "failed saving config.json");
+            return 1;
+        }
+
+        if (pk == PROVIDER_CUSTOM && (custom_url_changed || (no_key && !opt_key_env))) {
+            (void)ext_secret_clear(home, "custom", NULL, 0);
+        }
+        if (!no_key) {
+            UiState ui;
+            ui_init(&ui);
+            if (read_stdin) ui.tty_in = false;
+            char secret[1024], prompt[160], serr[256];
+            secret[0] = '\0'; serr[0] = '\0';
+            snprintf(prompt, sizeof(prompt), "API key for %s", pre ? pre->name : provider_name(pk));
+            if (ui_read_secret(&ui, prompt, secret, sizeof(secret), &g_cancel)) {
+                if (!ext_secret_set(home, provider_name(pk), secret, serr, sizeof(serr))) {
+                    zero_secret_buf(secret, sizeof(secret));
+                    fprintf(stderr, "error: %s\n", serr[0] ? serr : "failed saving API key");
+                    return 1;
+                }
+                char mask[32];
+                ext_secret_mask(secret, mask, sizeof(mask));
+                zero_secret_buf(secret, sizeof(secret));
+                printf("saved %s API key (%s) in ~/.zaiq/secrets.json (0600)\n",
+                       provider_name(pk), mask);
+            } else {
+                zero_secret_buf(secret, sizeof(secret));
+                if (read_stdin) {
+                    fprintf(stderr, "error: empty or invalid API key on stdin\n");
+                    return 1;
+                }
+                printf("no key entered; kept config for %s\n", provider_name(pk));
+            }
+        }
+        printf("active provider=%s", provider_name(pk));
+        if (pk == PROVIDER_CUSTOM && prefs.custom_url[0]) printf(" url=%s", prefs.custom_url);
+        const char *dm = (pk == PROVIDER_OPENAI) ? prefs.openai_model
+                       : (pk == PROVIDER_OPENROUTER) ? prefs.openrouter_model
+                                                     : prefs.custom_model;
+        if (dm[0]) printf(" model=%s", dm);
+        putchar('\n');
+        return 0;
+    }
+
+    fprintf(stderr, "usage: zaiq auth [status | set <provider|preset> | clear <provider> | openai-device]\n");
+    return 2;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     install_sigint_handler();
@@ -3645,6 +4861,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "chat") == 0)     return cmd_chat(argc - 2, argv + 2);
     if (strcmp(cmd, "goal") == 0)     return cmd_goal(argc - 2, argv + 2);
     if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);
+    if (strcmp(cmd, "auth") == 0)     return cmd_auth(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);
     if (strcmp(cmd, "mcp") == 0)      return cmd_mcp(argc - 2, argv + 2);

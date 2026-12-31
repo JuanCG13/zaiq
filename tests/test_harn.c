@@ -1,4 +1,5 @@
 #include "agy.h"
+#include "codex.h"
 #include "compact.h"
 #include "core.h"
 #include "ext.h"
@@ -2099,6 +2100,269 @@ static void test_mcp_stdio_http_and_security(void) {
     g_pass++;
 }
 
+typedef struct {
+    int  tool_starts;
+    int  tool_dones;
+    int  reasonings;
+    int  commentaries;
+    char last_tool[64];
+} MockCodexCb;
+
+static void mock_cx_tool_start(void *ctx, const char *name, const char *preview) {
+    (void)preview;
+    MockCodexCb *m = (MockCodexCb *)ctx;
+    m->tool_starts++;
+    if (name) copy_single_line_utf8(m->last_tool, sizeof(m->last_tool), name, strlen(name));
+}
+
+static void mock_cx_tool_done(void *ctx, const char *name, const char *preview,
+                              bool is_err, uint64_t dt_us, const char *detail) {
+    (void)name; (void)preview; (void)is_err; (void)dt_us; (void)detail;
+    MockCodexCb *m = (MockCodexCb *)ctx;
+    m->tool_dones++;
+}
+
+static void mock_cx_reasoning(void *ctx, const char *text) {
+    MockCodexCb *m = (MockCodexCb *)ctx;
+    if (text && text[0]) m->reasonings++;
+}
+
+static void mock_cx_commentary(void *ctx, const char *text) {
+    MockCodexCb *m = (MockCodexCb *)ctx;
+    if (text && text[0]) m->commentaries++;
+}
+
+static void test_secrets_urls_and_codex(void) {
+    char tmp[] = "/tmp/zaiq_v13_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp v13");
+
+    char home[512], sec_path[640], cfg_path[640], err[256];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    CHECK(mkdir_p(home), "mkdir home v13");
+
+    /* 1. Secrets storage: strict 0600 permissions, round-trip, masking, validation, no config leak. */
+    CHECK(ext_secret_set(home, "openai", "sk-proj-TestSecretKey1234567890", err, sizeof(err)),
+          "ext_secret_set openai");
+    CHECK(ext_secret_set(home, "custom", "gsk_CustomProviderKey9876543210", err, sizeof(err)),
+          "ext_secret_set custom");
+    CHECK(!ext_secret_set(home, "openai", "bad\nkey", err, sizeof(err)),
+          "ext_secret_set rejects newline");
+    CHECK(!ext_secret_set(home, "openai", "bad key with space", err, sizeof(err)),
+          "ext_secret_set rejects space");
+
+    snprintf(sec_path, sizeof(sec_path), "%s/.zaiq/secrets.json", home);
+    struct stat st;
+    CHECK(stat(sec_path, &st) == 0 && (st.st_mode & 0777u) == 0600u,
+          "secrets.json enforced with exact 0600 mode");
+
+    char got[256], mask[32];
+    CHECK(ext_secret_get(home, "openai", NULL, 0), "B2: ext_secret_get NULL probe returns true");
+    CHECK(ext_secret_get(home, "openai", got, sizeof(got)) &&
+          strcmp(got, "sk-proj-TestSecretKey1234567890") == 0,
+          "ext_secret_get openai round-trip");
+    CHECK(ext_secret_get(home, "custom", got, sizeof(got)) &&
+          strcmp(got, "gsk_CustomProviderKey9876543210") == 0,
+          "ext_secret_get custom coexists");
+    ext_secret_mask("sk-proj-TestSecretKey1234567890", mask, sizeof(mask));
+    CHECK(strcmp(mask, "sk-p...7890") == 0, "ext_secret_mask masks middle");
+    ext_secret_mask("short12345", mask, sizeof(mask));
+    CHECK(strcmp(mask, "****") == 0, "ext_secret_mask masks <14 char secret completely");
+
+    /* B2: Reject overly permissive (0644) or symlinked secrets.json. */
+    CHECK(chmod(sec_path, 0644) == 0, "chmod 0644 test");
+    CHECK(!ext_secret_get(home, "openai", got, sizeof(got)), "B2: reject world-readable secrets.json");
+    CHECK(chmod(sec_path, 0600) == 0, "restore 0600");
+    char sym_home[512], sym_zdir[640], sym_sec[700];
+    snprintf(sym_home, sizeof(sym_home), "%s/symhome", tmp);
+    snprintf(sym_zdir, sizeof(sym_zdir), "%s/.zaiq", sym_home);
+    snprintf(sym_sec, sizeof(sym_sec), "%s/secrets.json", sym_zdir);
+    CHECK(mkdir_p(sym_zdir) && symlink(sec_path, sym_sec) == 0, "setup symlinked secrets.json");
+    CHECK(!ext_secret_get(sym_home, "openai", got, sizeof(got)), "B2: reject symlinked secrets.json");
+
+    CHECK(ext_secret_clear(home, "openai", err, sizeof(err)), "ext_secret_clear openai");
+    CHECK(!ext_secret_get(home, "openai", got, sizeof(got)), "openai cleared");
+    CHECK(ext_secret_get(home, "custom", got, sizeof(got)) &&
+          strcmp(got, "gsk_CustomProviderKey9876543210") == 0,
+          "clearing openai preserves custom secret");
+
+    ExtUserPrefs wp, rp;
+    memset(&wp, 0, sizeof(wp));
+    strcpy(wp.provider, "custom");
+    strcpy(wp.openai_model, "o4-mini");
+    strcpy(wp.codex_model, "gpt-5.3-codex");
+    strcpy(wp.custom_url, "https://api.groq.com/openai/v1/chat/completions");
+    strcpy(wp.custom_model, "llama-3.3-70b-versatile");
+    strcpy(wp.custom_key_env, "GROQ_API_KEY");
+    CHECK(ext_prefs_save(home, &wp, err, sizeof(err)), "ext_prefs_save v13 fields");
+    CHECK(ext_prefs_load(home, &rp) &&
+          strcmp(rp.provider, "custom") == 0 &&
+          strcmp(rp.openai_model, "o4-mini") == 0 &&
+          strcmp(rp.codex_model, "gpt-5.3-codex") == 0 &&
+          strcmp(rp.custom_url, "https://api.groq.com/openai/v1/chat/completions") == 0 &&
+          strcmp(rp.custom_model, "llama-3.3-70b-versatile") == 0 &&
+          strcmp(rp.custom_key_env, "GROQ_API_KEY") == 0,
+          "ext_prefs_load round-trips v13 provider fields");
+
+    snprintf(cfg_path, sizeof(cfg_path), "%s/.zaiq/config.json", home);
+    Buf cfg_raw;
+    buf_init(&cfg_raw);
+    CHECK(read_file_all(cfg_path, &cfg_raw, 64u * 1024u, NULL) &&
+          strstr(cfg_raw.data, "gsk_CustomProvider") == NULL,
+          "config.json never contains API keys");
+    buf_free(&cfg_raw);
+
+    /* 2. URL normalization for OpenAI / Groq / DeepSeek / Ollama / custom servers. */
+    char norm[512];
+    CHECK(ext_normalize_chat_url("https://api.openai.com", norm, sizeof(norm)) &&
+          strcmp(norm, "https://api.openai.com/v1/chat/completions") == 0,
+          "normalize bare openai domain");
+    CHECK(ext_normalize_chat_url("https://api.openai.com/v1/", norm, sizeof(norm)) &&
+          strcmp(norm, "https://api.openai.com/v1/chat/completions") == 0,
+          "normalize /v1/ trailing slash");
+    CHECK(ext_normalize_chat_url("https://api.groq.com/openai", norm, sizeof(norm)) &&
+          strcmp(norm, "https://api.groq.com/openai/v1/chat/completions") == 0,
+          "normalize groq /openai -> /openai/v1/chat/completions");
+    CHECK(ext_normalize_chat_url("https://api.groq.com/openai/v1", norm, sizeof(norm)) &&
+          strcmp(norm, "https://api.groq.com/openai/v1/chat/completions") == 0,
+          "normalize groq /openai/v1");
+    CHECK(ext_normalize_chat_url("https://api.openai.com/v1/chat/completions", norm, sizeof(norm)) &&
+          strcmp(norm, "https://api.openai.com/v1/chat/completions") == 0,
+          "normalize already-complete chat/completions URL");
+    CHECK(ext_normalize_chat_url("http://127.0.0.1:11434/v1", norm, sizeof(norm)) &&
+          strcmp(norm, "http://127.0.0.1:11434/v1/chat/completions") == 0,
+          "normalize localhost ollama /v1");
+    CHECK(!ext_normalize_chat_url("https://", norm, sizeof(norm)), "B7: reject empty-host https://");
+    CHECK(!ext_normalize_chat_url("http:///", norm, sizeof(norm)), "B7: reject empty-host http:///");
+    CHECK(!ext_normalize_chat_url("ftp://example.com/v1", norm, sizeof(norm)),
+          "reject non-http(s) URL");
+    CHECK(!ext_normalize_chat_url("https://example.com/v1\r\nX-Inject: 1", norm, sizeof(norm)),
+          "reject CRLF URL");
+
+    /* 3. /auth slash command filter + Vision check for OpenAI/Codex models. */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/au", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/auth") == 0,
+          "/auth registered in slash command dropdown");
+    char vr[128];
+    CHECK(image_check_vision(NULL, false, "gpt-5", vr, sizeof(vr)) == VISION_YES, "gpt-5 static vision");
+    CHECK(image_check_vision(NULL, false, "o4-mini", vr, sizeof(vr)) == VISION_YES, "o4-mini static vision");
+    CHECK(image_check_vision(NULL, true, "gpt-5.3-codex", vr, sizeof(vr)) == VISION_YES, "codex local vision");
+
+    /* 4. Mock `codex` CLI E2E: device login, exec --json, resume, --ro sandbox, turn.failed, timeout reap. */
+    char mock_cx[512];
+    snprintf(mock_cx, sizeof(mock_cx), "%s/mock_codex.sh", tmp);
+    const char *cx_script =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--device-auth\" ]; then\n"
+        "  echo 'MOCK_DEVICE_AUTH_OK'\n"
+        "  exit 0\n"
+        "fi\n"
+        "ARGS=\"$*\"\n"
+        "PROMPT=$(cat)\n"
+        "case \"$PROMPT\" in\n"
+        "  *HANG_TEST*)\n"
+        "    echo '{\"type\":\"thread.started\",\"thread_id\":\"th_hang\"}'\n"
+        "    sleep 10\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *HUGE_LINE_TEST*)\n"
+        "    echo '{\"type\":\"thread.started\",\"thread_id\":\"th_huge\"}'\n"
+        "    python3 -c 'import sys; sys.stdout.write(\"{\" + \"a\"*2200000 + \"}\\n\")'\n"
+        "    echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"m9\",\"type\":\"agent_message\",\"text\":\"RESYNC_OK\"}}'\n"
+        "    echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}'\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *FAIL_TEST*)\n"
+        "    echo '{\"type\":\"thread.started\",\"thread_id\":\"th_fail\"}'\n"
+        "    echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"rate limited 429\"}}'\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "esac\n"
+        "echo '{\"type\":\"thread.started\",\"thread_id\":\"th_test_42\"}'\n"
+        "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"Inspecting workspace\"}}'\n"
+        "echo '{\"type\":\"item.started\",\"item\":{\"id\":\"c1\",\"type\":\"command_execution\",\"command\":\"ls -la\",\"status\":\"in_progress\"}}'\n"
+        "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"c1\",\"type\":\"command_execution\",\"command\":\"ls -la\",\"aggregated_output\":\"ok\",\"exit_code\":0,\"status\":\"completed\"}}'\n"
+        "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Interim note before final\"}}'\n"
+        "printf '{\"type\":\"item.completed\",\"item\":{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"CODEX_OK args=%s\"}}\\n' \"$ARGS\"\n"
+        "echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"cached_input_tokens\":300,\"output_tokens\":85}}'\n";
+    CHECK(write_str_file(mock_cx, cx_script) && chmod(mock_cx, 0755) == 0, "write mock_codex.sh");
+
+    setenv("ZAIQ_CODEX_BIN", mock_cx, 1);
+    CHECK(codex_run_device_login(err, sizeof(err)), "codex_run_device_login succeeds with mock");
+
+    CodexSession cs;
+    codex_init(&cs);
+    MockCodexCb mcb;
+    memset(&mcb, 0, sizeof(mcb));
+    CodexCallbacks cbs = {
+        .on_tool_start = mock_cx_tool_start,
+        .on_tool_done  = mock_cx_tool_done,
+        .on_reasoning  = mock_cx_reasoning,
+        .on_commentary = mock_cx_commentary,
+        .ctx           = &mcb,
+    };
+    CodexTurnResult res;
+    Buf resp;
+    buf_init(&resp);
+    CHECK(codex_send_turn(&cs, "gpt-5.3-codex", tmp, false, "hello turn 1", 10, NULL, &cbs, &res, &resp),
+          "codex turn 1 succeeds");
+    CHECK(strcmp(cs.thread_id, "th_test_42") == 0, "codex captured thread_id");
+    CHECK(mcb.tool_starts == 1 && mcb.tool_dones == 1 && mcb.reasonings == 1 && mcb.commentaries == 1,
+          "codex callbacks fired for reasoning, tool, and interim commentary");
+    CHECK(res.in_tok == 1200u && res.cache_tok == 300u && res.out_tok == 85u && res.ctx_used == 1200u,
+          "codex usage parsed accurately");
+    CHECK(strstr(resp.data, "CODEX_OK") != NULL &&
+          strstr(resp.data, "--dangerously-bypass-approvals-and-sandbox") != NULL,
+          "YOLO mode passes bypass flag");
+
+    /* B3: Reject leading-dash model option injection before fork. */
+    buf_clear(&resp);
+    CHECK(!codex_send_turn(&cs, "--dangerously-bypass-approvals-and-sandbox", tmp, true,
+                           "inject", 10, NULL, NULL, &res, &resp) &&
+          strstr(res.err, "invalid codex model") != NULL,
+          "B3: reject leading-dash codex model injection");
+
+    /* B4: Turn 2 resumes thread_id with --sandbox read-only placed BEFORE `resume <tid>`. */
+    buf_clear(&resp);
+    CHECK(codex_send_turn(&cs, "gpt-5.3-codex", tmp, true, "turn 2 ro", 10, NULL, &cbs, &res, &resp),
+          "codex turn 2 resume succeeds");
+    const char *p_sbx = strstr(resp.data, "--sandbox read-only");
+    const char *p_res = strstr(resp.data, "resume th_test_42");
+    CHECK(p_sbx != NULL && p_res != NULL && p_sbx < p_res &&
+          strstr(resp.data, "--dangerously-bypass-approvals-and-sandbox") == NULL,
+          "B4: turn 2 places --sandbox read-only before resume <thread_id>");
+
+    /* B6: Oversized (>2 MiB) JSONL line drops cleanly and resyncs on next event. */
+    codex_reset(&cs);
+    buf_clear(&resp);
+    CHECK(codex_send_turn(&cs, "gpt-5.3-codex", tmp, false, "HUGE_LINE_TEST", 15, NULL, NULL, &res, &resp) &&
+          strcmp(resp.data, "RESYNC_OK") == 0 && res.in_tok == 50u,
+          "B6: oversized >2 MiB line resyncs cleanly");
+
+    /* turn.failed error handling. */
+    codex_reset(&cs);
+    buf_clear(&resp);
+    CHECK(!codex_send_turn(&cs, "gpt-5.3-codex", tmp, false, "FAIL_TEST", 10, NULL, NULL, &res, &resp) &&
+          strstr(res.err, "rate limited 429") != NULL,
+          "codex captures turn.failed error message");
+
+    /* Idle timeout kills process group cleanly. */
+    codex_reset(&cs);
+    buf_clear(&resp);
+    CHECK(!codex_send_turn(&cs, "gpt-5.3-codex", tmp, false, "HANG_TEST", 1, NULL, NULL, &res, &resp) &&
+          res.timed_out,
+          "codex idle timeout reaps child cleanly");
+
+    /* Missing binary returns clear install hint. */
+    setenv("ZAIQ_CODEX_BIN", "/nonexistent/zaiq-missing-codex", 1);
+    CHECK(!codex_run_device_login(err, sizeof(err)) && strstr(err, "@openai/codex") != NULL,
+          "missing codex binary prints install hint");
+
+    unsetenv("ZAIQ_CODEX_BIN");
+    buf_free(&resp);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -2108,6 +2372,7 @@ int main(void) {
     test_subagents_and_ro();
     test_ext_skills_and_plugins();
     test_mcp_stdio_http_and_security();
+    test_secrets_urls_and_codex();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

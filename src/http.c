@@ -381,7 +381,7 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
     } else if (ok) {
         ok = send_all_sock(fd, req.data, req.len) && send_all_sock(fd, body, body_len);
     }
-    buf_free(&req);
+    http_wipe_free(&req);
     if (!ok) {
         snprintf(resp->err, sizeof(resp->err), "send failed");
         close(fd);
