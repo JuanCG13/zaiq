@@ -394,6 +394,19 @@ static bool map_mem_idx(Store *s, uint32_t min_cap, bool allow_grow) {
     return true;
 }
 
+static bool map_blob_idx_ro(Store *s, uint32_t min_cap) {
+    uint64_t fsz = file_size_fd(s->blob_idx_fd);
+    uint64_t need = sizeof(BlobIdxHeader) + (uint64_t)min_cap * sizeof(BlobIdxEntry);
+    if (fsz < need || fsz > (1024ULL * 1024ULL * 1024ULL)) return false;
+    unmap_blob(s);
+    void *m = mmap(NULL, (size_t)fsz, PROT_READ, MAP_PRIVATE, s->blob_idx_fd, 0);
+    if (m == MAP_FAILED) return false;
+    s->blob_map = m;
+    s->blob_map_bytes = (size_t)fsz;
+    s->blob_map_cap = (uint32_t)((fsz - sizeof(BlobIdxHeader)) / sizeof(BlobIdxEntry));
+    return true;
+}
+
 static bool map_blob_idx(Store *s, uint32_t min_cap) {
     uint64_t fsz = file_size_fd(s->blob_idx_fd);
     uint64_t need = sizeof(BlobIdxHeader) + (uint64_t)min_cap * sizeof(BlobIdxEntry);
@@ -1243,9 +1256,9 @@ static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool i
     strcpy(s->dir, dir_label);
     (void)path_join(s->mem_tri_path, sizeof(s->mem_tri_path), dir_label, "mem.tri");
 
-    s->lock_fd     = openat(dfd, ".store.lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    s->mem_log_fd  = openat(dfd, "mem.jsonl",   O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    s->mem_idx_fd  = openat(dfd, "mem.idx",     O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    s->lock_fd     = openat(dfd, ".store.lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    s->mem_log_fd  = openat(dfd, "mem.jsonl",   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    s->mem_idx_fd  = openat(dfd, "mem.idx",     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (s->mem_log_fd < 0 || s->mem_idx_fd < 0) {
         store_close(s);
         return false;
@@ -1255,6 +1268,22 @@ static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool i
         fstat(s->mem_idx_fd, &st2) != 0 || !S_ISREG(st2.st_mode)) {
         store_close(s);
         return false;
+    }
+    int bl_fd = openat(dfd, "blobs.log", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int bi_fd = openat(dfd, "blobs.idx", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (bl_fd >= 0 && bi_fd >= 0) {
+        struct stat sb1, sb2;
+        if (fstat(bl_fd, &sb1) == 0 && S_ISREG(sb1.st_mode) &&
+            fstat(bi_fd, &sb2) == 0 && S_ISREG(sb2.st_mode)) {
+            s->blob_log_fd = bl_fd;
+            s->blob_idx_fd = bi_fd;
+        } else {
+            close(bl_fd);
+            close(bi_fd);
+        }
+    } else {
+        if (bl_fd >= 0) close(bl_fd);
+        if (bi_fd >= 0) close(bi_fd);
     }
     if (!store_lock(s, LOCK_SH)) { store_close(s); return false; }
     s->mem_log_size = file_size_fd(s->mem_log_fd);
@@ -1266,9 +1295,54 @@ static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool i
             if (ok) (void)mem_tri_try_attach_locked(s);
         }
     }
+    if (ok && s->blob_log_fd >= 0 && s->blob_idx_fd >= 0) {
+        s->blob_log_size = file_size_fd(s->blob_log_fd);
+        if (blob_idx_is_valid(s)) {
+            BlobIdxHeader bh;
+            if (pread_all_fd(s->blob_idx_fd, &bh, sizeof(bh), 0) == (ssize_t)sizeof(bh)) {
+                (void)map_blob_idx_ro(s, bh.count);
+            }
+        }
+    }
     store_unlock(s);
     if (!ok) { store_close(s); return false; }
     return true;
+}
+
+bool store_read_lock(Store *s) {
+    if (!s || s->mem_log_fd < 0 || s->mem_idx_fd < 0) return false;
+    if (!store_lock(s, LOCK_SH)) return false;
+    bool holds_ex = false;
+    bool lock_held = true;
+    if (!store_mem_sync_locked(s, &holds_ex, &lock_held)) {
+        if (lock_held) store_unlock(s);
+        return false;
+    }
+    if (!lock_held) {
+        if (!store_lock(s, LOCK_SH)) return false;
+    } else if (holds_ex) {
+        if (!store_lock(s, LOCK_SH)) { store_unlock(s); return false; }
+    }
+    if (s->read_only && s->blob_log_fd >= 0 && s->blob_idx_fd >= 0) {
+        uint64_t bsz = file_size_fd(s->blob_log_fd);
+        if (bsz != s->blob_log_size || !s->blob_map) {
+            s->blob_log_size = bsz;
+            if (blob_idx_is_valid(s)) {
+                BlobIdxHeader bh;
+                if (pread_all_fd(s->blob_idx_fd, &bh, sizeof(bh), 0) == (ssize_t)sizeof(bh)) {
+                    (void)map_blob_idx_ro(s, bh.count);
+                }
+            } else {
+                unmap_blob(s);
+            }
+        }
+    }
+    return true;
+}
+
+void store_read_unlock(Store *s) {
+    if (!s) return;
+    store_unlock(s);
 }
 
 bool store_open_ro(Store *s, const char *dir) {

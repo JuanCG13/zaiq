@@ -1,5 +1,6 @@
 #include "desktop.h"
 #include "codegraph.h"
+#include "compact.h"
 #include "cron.h"
 #include "desktop_assets.h"
 #include "ext.h"
@@ -11,6 +12,7 @@
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
+#include "ui.h"
 #include "web.h"
 
 #include <arpa/inet.h>
@@ -47,7 +49,7 @@ extern char **environ;
 #define DESKTOP_HDR_TIMEOUT_NS   (5000000000ULL)  /* 5s total header wall deadline (anti-Slowloris) */
 #define DESKTOP_BODY_TIMEOUT_NS  (15000000000ULL) /* 15s total body wall deadline */
 #define DESKTOP_SSE_QUEUE_MAX    (256u * 1024u)
-#define DESKTOP_LAUNCH_TTL_SEC   30ULL
+#define DESKTOP_LAUNCH_TTL_SEC   120ULL
 
 typedef struct {
     bool      active;
@@ -68,7 +70,7 @@ struct DesktopServer {
     int                   listen_fd;
     uint16_t              port;
     char                  auth_token[65];   /* Permanent 256-bit CSPRNG Bearer token (never placed in browser argv!) */
-    char                  launch_code[65];  /* Single-use 256-bit bootstrap code (30s TTL, burned on /api/auth/exchange) */
+    char                  launch_code[65];  /* Single-use 256-bit bootstrap code (120s TTL, burned on /api/auth/exchange) */
     uint64_t              launch_expires;
     bool                  launch_used;
 
@@ -1057,6 +1059,95 @@ cleanup:
 
 /* ---- API Handlers ---- */
 
+static void desk_compute_telemetry(const DesktopServer *srv, const char *chat_id,
+                                   const char *safe_odd_path,
+                                   uint32_t *mem_cnt_out, uint32_t *blob_cnt_out,
+                                   size_t *wm_tok_out, size_t *ctx_tok_out,
+                                   uint64_t *in_tok_out, uint64_t *out_tok_out) {
+    *mem_cnt_out = 0;
+    *blob_cnt_out = 0;
+    *wm_tok_out = 0;
+    *ctx_tok_out = 0;
+    *in_tok_out = 0;
+    *out_tok_out = 0;
+
+    TokenCalib calib;
+    calib_init(&calib);
+    TurnList tl;
+    turns_init(&tl);
+    char objective[512] = {0};
+    uint64_t in_tok = 0, out_tok = 0;
+
+    bool is_legacy = (!chat_id || !chat_id[0] || strcmp(chat_id, "default") == 0);
+    if (is_legacy || session_valid_id(chat_id)) {
+        int dfd = desk_open_leaf_dir_nofollow(srv->store_dir, false, 0755);
+        if (dfd >= 0) {
+            int sfd_file = -1;
+            if (is_legacy) {
+                sfd_file = openat(dfd, "session.jsonl", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            } else {
+                int dirfd = openat(dfd, "sessions", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (dirfd >= 0) {
+                    char fn[80];
+                    snprintf(fn, sizeof(fn), "%s.jsonl", chat_id);
+                    sfd_file = openat(dirfd, fn, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    close(dirfd);
+                }
+            }
+            close(dfd);
+            if (sfd_file >= 0) {
+                struct stat st_sess;
+                if (fstat(sfd_file, &st_sess) == 0 && S_ISREG(st_sess.st_mode)) {
+                    Session sess;
+                    memset(&sess, 0, sizeof(sess));
+                    sess.fd = sfd_file;
+                    sess.size = (uint64_t)st_sess.st_size;
+                    (void)session_load(&sess, &tl, objective, sizeof(objective),
+                                       NULL, 0, &calib,
+                                       &in_tok, &out_tok, NULL);
+                }
+                close(sfd_file);
+            }
+        }
+    }
+
+    Store st;
+    size_t wm_tok = 0;
+    if (store_open_ro(&st, srv->store_dir)) {
+        if (store_read_lock(&st)) {
+            *mem_cnt_out = store_mem_count(&st);
+            *blob_cnt_out = store_blob_count(&st);
+            CompactCfg ccfg;
+            compact_cfg_init(&ccfg);
+            if (safe_odd_path && safe_odd_path[0]) ccfg.odd_path = safe_odd_path;
+            Buf wm;
+            buf_init(&wm);
+            if (compact_build_workmem(&st, &ccfg, &calib, &tl, objective, &wm)) {
+                wm_tok = calib_est_tokens(&calib, wm.len);
+                if (wm_tok > HARN_MAX_WORKMEM_CEIL) wm_tok = HARN_MAX_WORKMEM_CEIL;
+            }
+            buf_free(&wm);
+            store_read_unlock(&st);
+        }
+        store_close(&st);
+    }
+
+    size_t turns_bytes = 0;
+    for (size_t i = 0; i < tl.len; i++) {
+        if (tl.items[i].content) turns_bytes += strlen(tl.items[i].content);
+        if (tl.items[i].tool_calls_json) turns_bytes += strlen(tl.items[i].tool_calls_json);
+        turns_bytes += 24u;
+    }
+    size_t ctx_tok = wm_tok + calib_est_tokens(&calib, turns_bytes);
+    if (ctx_tok > HARN_MAX_CONTEXT_CEIL) ctx_tok = HARN_MAX_CONTEXT_CEIL;
+
+    *wm_tok_out = wm_tok;
+    *ctx_tok_out = ctx_tok;
+    *in_tok_out = in_tok;
+    *out_tok_out = out_tok;
+    turns_free(&tl);
+}
+
 static void handle_api_state(DesktopServer *srv, int fd) {
     OddEngine odd;
     (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
@@ -1073,6 +1164,15 @@ static void handle_api_state(DesktopServer *srv, int fd) {
 
     const char *base = strrchr(srv->cwd, '/');
     const char *cwd_short = (base && base[1]) ? (base + 1) : srv->cwd;
+    char git_branch[128] = {0};
+    ui_detect_git_branch(srv->cwd, git_branch, sizeof(git_branch));
+
+    uint32_t mem_cnt = 0, blob_cnt = 0;
+    size_t wm_tok = 0, ctx_tok = 0;
+    uint64_t in_tok = 0, out_tok = 0;
+    desk_compute_telemetry(srv, achat, odd.doc_path[0] ? odd.doc_path : NULL,
+                           &mem_cnt, &blob_cnt,
+                           &wm_tok, &ctx_tok, &in_tok, &out_tok);
 
     Buf b; buf_init(&b);
     buf_append_str(&b, "{\"version\":");
@@ -1081,6 +1181,8 @@ static void handle_api_state(DesktopServer *srv, int fd) {
     buf_append_json_str(&b, srv->cwd, strlen(srv->cwd));
     buf_append_str(&b, ",\"cwd_short\":");
     buf_append_json_str(&b, cwd_short, strlen(cwd_short));
+    buf_append_str(&b, ",\"git_branch\":");
+    buf_append_json_str(&b, git_branch, strlen(git_branch));
     buf_append_str(&b, ",\"project\":");
     buf_append_json_str(&b, srv->project_id, strlen(srv->project_id));
     buf_append_str(&b, ",\"provider\":");
@@ -1094,7 +1196,16 @@ static void handle_api_state(DesktopServer *srv, int fd) {
     buf_append_json_str(&b, om, strlen(om));
     buf_append_str(&b, ",\"active_chat\":");
     buf_append_json_str(&b, achat, strlen(achat));
-    buf_append_f(&b, ",\"running\":%s,\"read_only\":%s}",
+    buf_append_f(&b,
+                 ",\"mem_count\":%u,\"blob_count\":%u"
+                 ",\"wm_tokens\":%zu,\"wm_max_tokens\":%u"
+                 ",\"ctx_tokens\":%zu,\"max_ctx_tokens\":%u"
+                 ",\"in_tokens\":%llu,\"out_tokens\":%llu"
+                 ",\"running\":%s,\"read_only\":%s}",
+                 mem_cnt, blob_cnt,
+                 wm_tok, (unsigned)HARN_MAX_WORKMEM_CEIL,
+                 ctx_tok, (unsigned)HARN_MAX_CONTEXT_CEIL,
+                 (unsigned long long)in_tok, (unsigned long long)out_tok,
                  running ? "true" : "false", srv->read_only ? "true" : "false");
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
@@ -1448,7 +1559,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         return;
     }
 
-    /* 3b. Single-use 30s bootstrap code -> permanent Bearer token exchange (keeps Bearer token out of ps aux!). */
+    /* 3b. Single-use 120s bootstrap code -> permanent Bearer token exchange (keeps Bearer token out of ps aux!). */
     if (strcmp(req.path, "/api/auth/exchange") == 0) {
         Arena ea; arena_init(&ea, 4096u);
         const char *jtxt = (req.body.data && req.body.len > 0) ? req.body.data : "{}";
@@ -2302,7 +2413,7 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
         srv->subs[i].wake_fd[1] = -1;
     }
 
-    /* Fail-closed 256-bit CSPRNG permanent token + separate single-use 30s launch code! */
+    /* Fail-closed 256-bit CSPRNG permanent token + separate single-use 120s launch code! */
     if (!random_hex_token(srv->auth_token, 32u) || strlen(srv->auth_token) != 64u ||
         !random_hex_token(srv->launch_code, 32u) || strlen(srv->launch_code) != 64u) {
         if (err_out && err_cap) snprintf(err_out, err_cap, "CSPRNG failed generating 256-bit auth secrets");
@@ -2433,7 +2544,7 @@ bool desktop_server_copy_launch_code(DesktopServer *srv, char *out, size_t cap) 
     return ok;
 }
 
-/* Uses ONLY the single-use 30s launch code (/#code=...) and pre-fork() core_resolve_exec() + execv()! */
+/* Uses ONLY the single-use 120s launch code (/#code=...) and pre-fork() core_resolve_exec() + execv()! */
 bool desktop_launch_window(uint16_t port, const char *launch_code) {
     if (port == 0 || !launch_code || strlen(launch_code) != 64u) return false;
     char url[160], app_arg[180];

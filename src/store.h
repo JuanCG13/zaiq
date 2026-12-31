@@ -200,6 +200,10 @@ bool     store_mem_rebuild(Store *s);
 /* Ensure persistent mem.tri trigram index is attached (and built/refreshed if writable & due). */
 bool     store_mem_tri_ensure(Store *s);
 
+/* Shared read-lock helpers for multi-process safe read-only mmap scans (e.g. compact_build_workmem). */
+bool     store_read_lock(Store *s);
+void     store_read_unlock(Store *s);
+
 /* Blob operations */
 uint64_t store_blob_put(Store *s, const char *label, const void *data, size_t len);
 const BlobIdxEntry *store_blob_entry(const Store *s, uint64_t id);

@@ -5007,6 +5007,8 @@ static void test_multichat_and_desktop(void) {
         CHECK(store_open(&st, sdir), "open store for desktop test");
         CHECK(store_mem_put(&st, MEM_KIND_DECISION, "desk/key", "Desktop Seed", "Remembered value 42", NULL, true) == 1u,
               "seed M1 for desktop memory API");
+        CHECK(store_blob_put(&st, "desk-blob", "blob-payload-data", 17u) == 1u,
+              "seed B1 for desktop blob telemetry");
         store_close(&st);
         snprintf(p, sizeof(p), "%s/desk_sample.c", repo);
         const char *code = "int desk_sym(int x) { return x * 2; }\nint desk_caller(void) { return desk_sym(5); }\n";
@@ -5186,8 +5188,14 @@ static void test_multichat_and_desktop(void) {
     snprintf(req, sizeof(req),
              "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
              (unsigned)port, tok);
-    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"" ZAIQ_VERSION "\"") != NULL,
-          "authenticated GET /api/state returns current ZAIQ_VERSION JSON");
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+          strstr(resp.data, "\"" ZAIQ_VERSION "\"") != NULL &&
+          strstr(resp.data, "\"git_branch\":") != NULL &&
+          strstr(resp.data, "\"mem_count\":1") != NULL &&
+          strstr(resp.data, "\"blob_count\":1") != NULL &&
+          strstr(resp.data, "\"max_ctx_tokens\":131072") != NULL &&
+          strstr(resp.data, "\"wm_max_tokens\":5000") != NULL,
+          "authenticated GET /api/state returns ZAIQ_VERSION + live telemetry JSON (incl. blob_count=1)");
 
     snprintf(req, sizeof(req),
              "GET /api/memory?q=Desktop&scope=project HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",

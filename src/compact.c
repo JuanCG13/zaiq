@@ -1,8 +1,12 @@
 #include "compact.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 void calib_init(TokenCalib *c) {
     c->bytes_per_tok = 3.2;
@@ -239,9 +243,35 @@ bool compact_externalize(Store *s, size_t threshold_bytes, const char *label,
 
 static void extract_odd_snapshot(const char *odd_path, Buf *out) {
     if (!odd_path || !odd_path[0]) return;
+    int fd = open(odd_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
     Buf raw;
     buf_init(&raw);
-    if (!read_file_all(odd_path, &raw, 32768u, NULL)) {
+    char tmp[4096];
+    while (raw.len < 32768u) {
+        size_t want = 32768u - raw.len;
+        if (want > sizeof(tmp)) want = sizeof(tmp);
+        ssize_t r = read(fd, tmp, want);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            buf_free(&raw);
+            close(fd);
+            return;
+        }
+        if (r == 0) break;
+        if (!buf_append(&raw, tmp, (size_t)r)) {
+            buf_free(&raw);
+            close(fd);
+            return;
+        }
+    }
+    close(fd);
+    if (raw.len == 0) {
         buf_free(&raw);
         return;
     }

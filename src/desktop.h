@@ -24,7 +24,7 @@ typedef struct DesktopServer DesktopServer;
 /* Start the loopback-only (127.0.0.1:<port>) HTTP/1.1 + SSE server with fresh 256-bit CSPRNG token & one-time launch code. */
 DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t err_cap);
 
-/* Accessors for bound loopback port, permanent 256-bit Bearer token, and thread-safe copy of single-use 30s launch code. */
+/* Accessors for bound loopback port, permanent 256-bit Bearer token, and thread-safe copy of single-use 120s launch code. */
 uint16_t    desktop_server_port(const DesktopServer *srv);
 const char *desktop_server_token(const DesktopServer *srv);
 bool        desktop_server_copy_launch_code(DesktopServer *srv, char *out, size_t cap);
