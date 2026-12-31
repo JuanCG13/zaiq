@@ -16,21 +16,21 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~935 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~50–71 µs**, searches multi-million-symbol monorepos in **microseconds** via a native **C11 incremental CodeGraph v2 inverted trigram index**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~959 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
 
-### By the Numbers (`v1.10.0`)
+### By the Numbers (`v1.11.0`)
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size (all-in-one)** | **~935 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + Trigram CodeGraph + Micro-Browser + Crons + Global Vault |
+| **Binary size (all-in-one)** | **~959 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + Trigram CodeGraph & Memory + Micro-Browser + Crons + Global Vault |
 | **Resident memory (RSS)** | **~2.0 MB** idle (`-100 KB` anon heap drift over `260K` soak ops) | ~30–100× lighter than Electron/Node/Python agent apps; zero leaks under ASan/LSan |
-| **50-Year Global Vault (`2,000,000` records)** | **201k–241k ops/s (`3 µs` p50 put · `2 µs` get · `4.84 s` rebuild)** | Flat `O(1)` supersede hash table + `64 KiB` streaming rebuild (`0` heap spike) across `200` projects (`1.1 GiB` on disk) |
+| **50-Year Global Vault (`2,000,000` records)** | **`mem_find` `1.47 µs` (10K) · `7 µs` miss / `112 µs` hit / `847 µs` proj (2M)** | **`mem.tri` LSM trigram sidecar (`17,912×` faster global miss at 2M, `0` parity errors)** + flat `O(1)` put (`3 µs`) & `2 µs` pread get across `200` projects |
 | **Linux Kernel CodeGraph v2 (Trigram)** | **`66,338` files · `2.49M` syms · `31.2M` trigram postings -> `60 µs` p50 find** | **`958×` faster** than linear scan (`57.5 ms -> 60 µs`), `0 µs` miss, `0` parity errors vs brute-force; also `kubernetes` (`49 µs`) & `vscode` (`43 µs`) |
-| **16-Process Concurrent Vault** | **80,003 ops/s** (`24,001/24,001` intact in `300 ms`) | `flock()` + `O(delta)` generation-verified sync; zero torn lines or lost writes |
-| **5,000-Turn Marathon + `135 MiB` Session** | **0.91 s** (`500` rolls · `71 µs` p50) · `135 MiB` load in **`61 ms`** | Hard `≤128K` ctx / `≤5K` workmem + `100%` Day-1 pin & objective survival past `4×` the `32 MiB` window |
+| **16-Process Concurrent Vault** | **74,769–80,003 ops/s** (`24,001/24,001` intact · full find `402 µs`) | `flock()` + `O(delta)` generation-verified sync + atomic `mem.tri`; zero torn lines or lost writes |
+| **5,000-Turn Marathon + `135 MiB` Session** | **0.88 s** (`500` rolls · `67 µs` p50) · `135 MiB` load in **`61 ms`** | Hard `≤128K` ctx / `≤5K` workmem + `100%` Day-1 pin & objective survival past `4×` the `32 MiB` window |
 | **4.30 GiB Blob Store (`> UINT32_MAX`)** | **`36 ms` full rebuild · `1 µs` p50 / `4 µs` p99 random preads** | True 64-bit offsets verified across `17,600 × 256 KiB` blobs crossing both `2 GiB` and `4 GiB` (`0` hash errors) |
 | **50-Year Cron Clock & Log Rotation** | **`1,774,433` fires (`2026..2076`, 12 leap days, Y2038+38y) · `0` errs** | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `50,000` logs read in `15 ms`, auto-pruned to `≤200` |
-| **Adversarial Fuzz & Desktop Storm** | **`1,200` corrupt indexes + `8,000` parser + `300` HTTP attacks = `0` crashes** | Verified clean under `ASan + UBSan + LSan` & `ThreadSanitizer`; `32`-thread Desktop storm `0` errors / `0` 503s |
+| **Adversarial Fuzz & Desktop Storm** | **`1,500` corrupt indexes (incl. `mem.tri` & `graph.idx`) + `8,000` parser + `300` HTTP = `0` crashes** | Verified clean under `ASan + UBSan + LSan` & `ThreadSanitizer`; `32`-thread Desktop storm `0` errors / `0` 503s |
 
 > [!WARNING]
 > **Autonomous (YOLO) execution by default.** ZaiQ runs shell commands, atomic file writes, and memory tools without interactive confirmation prompts so long-running loops never stall. Guard unattended runs with `--verify-cmd`, `--max-tokens`, or read-only workers (`--ro`).
@@ -39,14 +39,14 @@
 
 ## How ZaiQ Compares to Modern Agent Harnesses
 
-Modern coding agents optimize for different constraints. The table below compares **ZaiQ v1.10.0** honestly against the leading open-source and vendor CLIs based on their published architectures:
+Modern coding agents optimize for different constraints. The table below compares **ZaiQ v1.11.0** honestly against the leading open-source and vendor CLIs based on their published architectures:
 
-| Capability | **ZaiQ (`v1.10.0`)** | **Claude Code** | **OpenAI Codex CLI** | **Pi (`pi-coding-agent`)** | **OpenCode** | **Gemini CLI** |
+| Capability | **ZaiQ (`v1.11.0`)** | **Claude Code** | **OpenAI Codex CLI** | **Pi (`pi-coding-agent`)** | **OpenCode** | **Gemini CLI** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Runtime & Binary** | **~935 KB pure C11** (`0` runtime deps; static musl Linux / native macOS) | TypeScript / Bun standalone (~100+ MB runtime) | Rust (`codex-rs`) native binary + app-server | TypeScript (Node.js / Bun + `pi-tui`) | TypeScript / Bun server + SolidJS TUI / Tauri desktop | TypeScript (Node.js / Bun + React / Ink) |
+| **Runtime & Binary** | **~959 KB pure C11** (`0` runtime deps; static musl Linux / native macOS) | TypeScript / Bun standalone (~100+ MB runtime) | Rust (`codex-rs`) native binary + app-server | TypeScript (Node.js / Bun + `pi-tui`) | TypeScript / Bun server + SolidJS TUI / Tauri desktop | TypeScript (Node.js / Bun + React / Ink) |
 | **Idle RAM Footprint** | **~2.0 MB RSS** | ~100–300+ MB | ~20–60 MB | ~50–120 MB | ~100–300 MB (higher with Tauri webview) | ~100–250 MB |
-| **Context Compaction** | **Deterministic `≤5K` tiered roll in `~50–71 µs`** (`0` LLM calls, pinned invariants never evicted) | LLM-based `/compact` summarization | LLM-based compaction / thread roll | LLM-based tree-session compaction | LLM-based compaction | LLM-based `/compress` |
-| **Durable Memory** | **O(1) `mmap` + `pread` project + global vault** (`2M` records tested, `flock`-safe, cross-project on demand) | Markdown files (`CLAUDE.md` / auto-memory notes) | `AGENTS.md` + local session rollout files | Tree-structured JSONL sessions + extensions | SQLite (Drizzle) sessions + `AGENTS.md` | `GEMINI.md` + file-based memory |
+| **Context Compaction** | **Deterministic `≤5K` tiered roll in `~47–71 µs`** (`0` LLM calls, pinned invariants never evicted) | LLM-based `/compact` summarization | LLM-based compaction / thread roll | LLM-based tree-session compaction | LLM-based compaction | LLM-based `/compress` |
+| **Durable Memory** | **O(1) `mmap` + `pread` + `mem.tri` trigram sidecar** (`2M` records tested: `7 µs` miss / `112 µs` hit, `flock`-safe) | Markdown files (`CLAUDE.md` / auto-memory notes) | `AGENTS.md` + local session rollout files | Tree-structured JSONL sessions + extensions | SQLite (Drizzle) sessions + `AGENTS.md` | `GEMINI.md` + file-based memory |
 | **Monorepo CodeGraph** | **Built-in C11 incremental v2 trigram CSR (`graph.idx`)** — `60 µs` p50 on Linux kernel (`2.49M` syms) | Shell `grep` / `ripgrep` + optional LSP/MCP | Shell `ripgrep` + optional MCP | 4-tool minimalist core (`read`/`write`/`edit`/`bash`) | Built-in `ripgrep` + optional LSP/MCP | Shell `grep` / `glob` + optional MCP |
 | **Native Desktop App** | **Built-in `zaiq app` (`12.9 KB` gzip UI)** over `127.0.0.1:0` HTTP/SSE (`0` Electron) | Separate Electron desktop app / web UI | Separate Codex app / IDE extension | Terminal-first (extensible via RPC/SDK) | Separate Tauri desktop / web client | Terminal-first / IDE companion |
 | **Web Search & Browser** | **Built-in zero-key federated C11 search + pure-C11 CDP micro-browser** (Lightpanda / Chrome) | Provider web search tool + MCP | Built-in OpenAI web search (`--search`) | Via extensions / MCP | Provider web search + MCP | Built-in Google Search grounding |
@@ -67,9 +67,9 @@ Modern coding agents optimize for different constraints. The table below compare
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~935 KB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
+| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~959 KB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
 | **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **12.9 KB gzip** pastel-blue dark UI over `127.0.0.1:0` HTTP/1.1 + SSE |
-| **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` project + global `~/.zaiq/global_mem/` vault** (`2M` records, `flock`-safe, cross-project on demand) |
+| **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` + `mem.tri` trigram sidecar** (`1.47 µs` at 10K · `7 µs` miss / `112 µs` hit at `2M` records, `flock`-safe) |
 | **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 CodeGraph v2 trigram CSR (`60 µs` on Linux kernel)**: `graph_find`, `graph_refs`, `graph_map` |
 | **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick, 50-yr verified)** |
 | **Ecosystem migration** | Manual copy-paste of skills, MCPs, and memories | **1-command `zaiq migrate all`** from Engram, Claude Code, Codex TOML, and Antigravity (with rollback) |
@@ -118,7 +118,7 @@ Switch backends anytime with `--provider`, `/provider`, or `zaiq auth` — your 
 
 ## Install (Linux, macOS, Windows)
 
-The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% static musl on Linux x86_64/arm64, native Apple Silicon & Intel binaries on macOS — **no compiler required**) in under 2 seconds, and falls back transparently to compiling from source if needed (pass `--from-source` or `--version v1.10.0` to customize).
+The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% static musl on Linux x86_64/arm64, native Apple Silicon & Intel binaries on macOS — **no compiler required**) in under 2 seconds, and falls back transparently to compiling from source if needed (pass `--from-source` or `--version v1.11.0` to customize).
 
 ### Linux (Ubuntu / Debian / Fedora / Arch / Alpine)
 
@@ -280,32 +280,32 @@ Run `make bench` or `make stress` on your own machine to reproduce.
 
 ### Enterprise Stress & Super-Long-Running SLOs (`make stress`)
 
-Measured empirically on Linux x86_64 (`-O3`, `v1.10.0`, plus verified clean under `ASan/UBSan/LSan` and `ThreadSanitizer`, `0` FD leaks across all 7 workloads — `Wall = 4.04 s`):
+Measured empirically on Linux x86_64 (`-O3`, `v1.11.0`, plus verified clean under `ASan/UBSan/LSan` and `ThreadSanitizer`, `0` FD leaks across all 7 workloads — `Wall = 3.98 s`):
 
 | Workload | Scale | Observed Result |
 | :--- | :--- | :--- |
-| **W1: Marathon Endurance** | `5,000` turns, `500` auto-rolls, `25` crash-reloads | `914 ms` total · compact `p50=71 µs` / `p99=148 µs` · `max_ctx=40.9k/131k` · `max_wm=1.98k/5k` · RSS delta `+500 KB` |
-| **W2: Monorepo CodeGraph v2** | `5,001` polyglot files (`20,001` syms, `16,000` edges) | `63 ms` cold · `21 ms` warm (`4,976` reused) · `1,000` find/refs/map queries **`p50=30 µs` / `p99=393 µs`** |
-| **W3: Global Vault Contention** | `16` OS procs (`12` writers × `2,000` + `4` readers) | `24,001/24,001` intact in `300 ms` (**`80,003 ops/s`**) · `O(1)` pread `p50=4 µs` / `p99=6 µs` · full find `678 µs` |
-| **W4: Multi-Chat & Crash Safety** | `8` procs × `40` reg ops + `600` concurrent turns | `256/256` chats (`0600`) + `600/600` turns + simulated `SIGKILL` torn-tail recovery in `156 ms` |
-| **W5: Desktop HTTP/SSE + Chaos** | `32` threads (`2,344+` reqs, Slowloris, smuggling, races) | `1,920` 200s · `0` 503s · `60` SSE · `244` attacks blocked · `0` errs (`p50=1.29 ms` / `p99=3.81 ms`) |
+| **W1: Marathon Endurance** | `5,000` turns, `500` auto-rolls, `25` crash-reloads | `884 ms` total · compact `p50=67 µs` / `p99=117 µs` · `max_ctx=40.9k/131k` · `max_wm=1.98k/5k` · RSS delta `+500 KB` |
+| **W2: Monorepo CodeGraph v2** | `5,001` polyglot files (`20,001` syms, `16,000` edges) | `65 ms` cold · `22 ms` warm (`4,976` reused) · `1,000` find/refs/map queries **`p50=29 µs` / `p99=353 µs`** |
+| **W3: Global Vault Contention** | `16` OS procs (`12` writers × `2,000` + `4` readers) | `24,001/24,001` intact in `321 ms` (**`74,769 ops/s`**) · `O(1)` pread `p50=4 µs` / `p99=6 µs` · full find **`402 µs`** |
+| **W4: Multi-Chat & Crash Safety** | `8` procs × `40` reg ops + `600` concurrent turns | `256/256` chats (`0600`) + `600/600` turns + simulated `SIGKILL` torn-tail recovery in `145 ms` |
+| **W5: Desktop HTTP/SSE + Chaos** | `32` threads (`2,344+` reqs, Slowloris, smuggling, races) | `1,920` 200s · `0` 503s · `60` SSE · `244` attacks blocked · `0` errs (`p50=1.18 ms` / `p99=2.97 ms`) |
 | **W6: Subagent & Cron Stampede** | `30` subagent workers + `16`-proc simultaneous `cron_tick` | `0` orphan grandchildren (`ESRCH`) · `0` temp leftovers · exact-once cron (`fires=1`) |
-| **W7: Blob Externalization** | `500` heterogeneous blobs (`66.8 MB` `blobs.log`) | `169 ms` write · **`1 ms`** full `blobs.idx` rebuild · `2,000` random 4 KB preads `p50=2 µs` / `p99=4 µs` |
+| **W7: Blob Externalization** | `500` heterogeneous blobs (`66.8 MB` `blobs.log`) | `172 ms` write · **`1 ms`** full `blobs.idx` rebuild · `2,000` random 4 KB preads `p50=2 µs` / `p99=3 µs` |
 
 ### 50-Year Production Aging, Real Giant Monorepos & Adversarial Fuzz Lab (`make stress-50yr`)
 
-To catch decade-scale aging cliffs before users ever hit them, ZaiQ `v1.10.0` was stress-tested on a dedicated cloud CPU VM (**AMD EPYC 7B12, 8 vCPU, 50 GiB RAM, GCC 13.3.0**) simulating **50 years of continuous production usage**, indexing three of the largest open-source repositories on earth, and hammering binary parsers & HTTP endpoints under **`ASan + UBSan + LSan`**:
+To catch decade-scale aging cliffs before users ever hit them, ZaiQ was stress-tested on a dedicated cloud CPU VM (**AMD EPYC 7B12, 8 vCPU, 50 GiB RAM, GCC 13.3.0**) plus local Linux `v1.11.0` `P1`/`P6` re-verification simulating **50 years of continuous production usage**, indexing three of the largest open-source repositories on earth, and hammering binary parsers & HTTP endpoints under **`ASan + UBSan + LSan`**:
 
-**Overall 50-Year Lab Result**: `ProbesOK=7/7 | Findings=0 | HardFailures=0 | Wall=211.22s | PeakRSS=926 MB | FinalFDs=3`
+**Overall 50-Year Lab Result**: `ProbesOK=7/7 | Findings=0 | HardFailures=0 | Wall=211.22s | PeakRSS=926 MB | FinalFDs=3` (`v1.11.0` `mem.tri` `P1`+`P6` verified clean at `2,000,000` records & `1,500` corrupt indexes)
 
-| Probe | 50-Year / Production Scale | Observed Result (`v1.10.0`) |
+| Probe | 50-Year / Production Scale | Observed Result (`v1.10.0` -> `v1.11.0`) |
 | :--- | :--- | :--- |
-| **P1: 50-Year Global Vault** | **`2,000,000` memories** (`50 yrs × 40K`, `200` projects, `40%` key churn, `1.1 GiB` on disk) | Flat `O(1)` throughput Year 1 (`231k ops/s`, `3 µs`) -> Year 50 (**`201k ops/s`, `3 µs`**); `get = 2 µs`; full 2M streaming rebuild in **`4.84 s` (`0` heap spike)** |
+| **P1: 50-Year Global Vault (`mem.tri` LSM Trigram)** | **`2,000,000` memories** (`50 yrs × 40K`, `200` projects, `40%` key churn, `1.53 GiB` on disk incl. `430 MB` `mem.tri`) | Flat `O(1)` put Year 1 -> Year 50 (`138k–241k ops/s`, `3–8 µs`); `get = 2–3 µs`; **`find_miss = 7 µs` (`17,912×` faster vs `125.4 ms`)**, **`find_hit = 112 µs`**, **`find_proj = 847 µs` (`24.5×` faster vs `20.7 ms`)**, **`parity_err = 0`**; full 2M streaming rebuild in **`2.43–4.84 s` (`0` heap spike)** |
 | **P2: Real Giant Monorepos (CodeGraph v2 Trigram)** | **`torvalds/linux`** (`66,338` files, `2,486,917` syms, `3.29M` edges, `31.19M` postings)<br>**`kubernetes/kubernetes`** (`13,978` files, `175,719` syms, `2.32M` postings)<br>**`microsoft/vscode`** (`15,853` files, `402,940` syms, `8.07M` postings)<br>+ **50 consecutive yearly mutations** on `1,000` files + hostile symlink/binary tree | `linux`: `23.7s` cold · `4.7s` warm · **`find p50 = 60 µs`** (**`958×` faster** vs `57.5 ms` linear scan) · `miss = 0 µs` · **`0` parity errors**<br>`kubernetes`: `2.6s` cold · `413 ms` warm · **`find p50 = 49 µs`** (**`94×` faster** vs `4.6 ms` linear scan) · **`0` parity errors**<br>`vscode`: `4.8s` cold · `907 ms` warm · **`find p50 = 43 µs`** (**`149×` faster** vs `6.4 ms` linear scan) · **`0` parity errors**<br>50-yr incremental churn: **`warm p50 = 18 ms / p99 = 24 ms` (`0` errs)** |
 | **P3: Multi-Chat Rollover & `135 MiB` Session** | `4,296` chats rolling past `4,096` cap (`50` pinned) + single **`135 MiB` session** (`> 4×` past `32 MiB`) | `4,096/4,096` intact, `50/50` pinned survived, **`0` orphaned `.jsonl` files**; `135 MiB` session loaded in **`61 ms`** with **`3/3` Day-1 pins & objective/ODD preserved** |
 | **P4: `4.30 GiB` Blob Store (`> UINT32_MAX`)** | `17,600 × 256 KiB` blobs crossing **both `INT32_MAX` (`2 GiB`) and `UINT32_MAX` (`4 GiB`)** | Written in `15.3 s` · full `blobs.idx` rebuild in **`36 ms` (`0` heap spike)** · `0` FNV-1a64 hash errors across `2 GiB`/`4 GiB` boundaries · random 4 KB preads **`p50 = 1 µs / p99 = 4 µs`** |
 | **P5: 50-Year Cron Calendar & `50,000` Logs** | **`1,774,433` cron fires** (`2026..2076`, `12` leap days, Y2038+38y) + **`50,000` run logs** | `2.29 s` (`0` errs); streaming top-`K` returned newest `seq=49999` in **`15.0 ms`**; automatic rotation pruned `50,001 -> 200` files |
-| **P6: Adversarial Binary & HTTP Fuzzing (`ASan+UBSan+LSan`)** | **`1,200` corrupt binary-index mutations** (incl. v2 `graph.idx` trigram dir/postings) + **`8,000` parser cases** + **`300` live HTTP chaos packets** | **`0` crashes · `0` ASan/UBSan errors · `0` leaks · `server_alive = YES` · `FDs 3->3`** (`13.3 s` under ASan+UBSan+LSan) |
+| **P6: Adversarial Binary & HTTP Fuzzing (`ASan+UBSan+LSan`)** | **`1,500` corrupt binary-index mutations** (incl. `mem.tri` & v2 `graph.idx` trigram tables) + **`8,000` parser cases** + **`300` live HTTP chaos packets** | **`0` crashes · `0` ASan/UBSan errors · `0` leaks · `server_alive = YES` · `FDs 3->3`** (`0` FDs leaked under ASan+UBSan+LSan) |
 | **P7: Continuous Mixed Soak** | `25 s` concurrent HTTP + Global Vault + Compaction soak (`-O3` & `ASan+LSan`) | `-O3`: **`260,282` ops · `0` errs · `RssAnon` drift `-100 KB` · `FDs 3->3`**; `ASan+LSan`: `86,826` ops · **`0` leaked bytes** |
 
 > [!TIP]
