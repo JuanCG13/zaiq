@@ -24,9 +24,9 @@ clang -O2 -fobjc-arc -Wall -Wextra -Werror \
   "$SCRIPT_DIR/zaiq_window_macos.m" -o "$APP_DIR/Contents/MacOS/ZaiQ"
 strip -x "$APP_DIR/Contents/MacOS/ZaiQ"
 
-# 2. Bundle Universal 2 zaiq C11 engine binary inside Contents/MacOS/zaiq
-lipo -create -output "$APP_DIR/Contents/MacOS/zaiq" "$ARM_BIN" "$X64_BIN"
-chmod 755 "$APP_DIR/Contents/MacOS/ZaiQ" "$APP_DIR/Contents/MacOS/zaiq"
+# 2. Bundle Universal 2 zaiq C11 engine binary as zaiq-engine (distinct from ZaiQ on case-insensitive APFS!)
+lipo -create -output "$APP_DIR/Contents/MacOS/zaiq-engine" "$ARM_BIN" "$X64_BIN"
+chmod 755 "$APP_DIR/Contents/MacOS/ZaiQ" "$APP_DIR/Contents/MacOS/zaiq-engine"
 
 # 3. Generate AppIcon.icns from Memory Ribbon Fold 1024px PNG
 ICONSET="$WORK_DIR/AppIcon.iconset"
@@ -44,7 +44,7 @@ sed "s/__VERSION__/${VER}/g" "$SCRIPT_DIR/Info.plist" > "$APP_DIR/Contents/Info.
 
 # 5. Ad-hoc sign inner binary first, then outer bundle (avoiding deprecated codesign --deep)
 SIGN_ID="${MACOS_SIGN_IDENTITY:--}"
-codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/zaiq"
+codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/zaiq-engine"
 codesign --force --sign "$SIGN_ID" "$APP_DIR"
 
 # 6. Produce tarball without BSD AppleDouble (._*) or xattrs (so install.sh strict tar gate passes) and drag-and-drop DMG

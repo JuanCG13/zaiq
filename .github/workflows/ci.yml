@@ -49,8 +49,9 @@ jobs:
           else
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=12.0 \
               -framework Cocoa -framework WebKit \
-              packaging/macos/zaiq_window_macos.m -o build/ZaiQ
-            ls -lh build/ZaiQ
+              packaging/macos/zaiq_window_macos.m -o build/ZaiQ-window
+            ls -lh build/ZaiQ-window
+            ./build/ZaiQ-window --help
           fi
           ./build/zaiq --version
           ./build/zaiq bench --n 2000

@@ -10,7 +10,7 @@ cask "zaiq" do
   depends_on macos: ">= :monterey"
 
   app "ZaiQ.app"
-  binary "#{appdir}/ZaiQ.app/Contents/MacOS/zaiq"
+  binary "#{appdir}/ZaiQ.app/Contents/MacOS/zaiq-engine", target: "zaiq"
 
   zap trash: [
     "~/.zaiq",

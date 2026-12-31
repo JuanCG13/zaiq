@@ -3022,7 +3022,8 @@ static bool find_native_window_helper(const char *self_exe, char *out, size_t ca
     if (sl && (size_t)(sl - resolved_self) < 3900u) {
         char cand[4096];
         snprintf(cand, sizeof(cand), "%.*s/ZaiQ", (int)(sl - resolved_self), resolved_self);
-        if (strcmp(cand, resolved_self) != 0 && core_resolve_exec(cand, out, cap)) return true;
+        /* strcasecmp avoids self-collision on case-insensitive macOS APFS (zaiq vs ZaiQ) */
+        if (strcasecmp(cand, resolved_self) != 0 && core_resolve_exec(cand, out, cap)) return true;
     }
     if (core_resolve_exec("/Applications/ZaiQ.app/Contents/MacOS/ZaiQ", out, cap)) return true;
     const char *home = getenv("HOME");

@@ -79,7 +79,7 @@ static bool isExternalWeb(NSURL *url) {
 
 - (BOOL)spawnBundledDaemon {
     NSString *binDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
-    NSString *zaiqBin = [binDir stringByAppendingPathComponent:@"zaiq"];
+    NSString *zaiqBin = [binDir stringByAppendingPathComponent:@"zaiq-engine"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:zaiqBin]) {
         zaiqBin = @"/usr/local/bin/zaiq";
     }
@@ -354,7 +354,10 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *launchURL = nil;
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--url-stdin") == 0) {
+            if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+                puts("usage: ZaiQ [--url-stdin]");
+                return 0;
+            } else if (strcmp(argv[i], "--url-stdin") == 0) {
                 char buf[512];
                 if (!fgets(buf, sizeof(buf), stdin)) return 2;
                 size_t len = strlen(buf);
