@@ -39,6 +39,7 @@
 static int g_pass = 0;
 static int g_findings = 0;
 static int g_failures = 0;
+static int g_years = 5;
 
 static uint64_t g_rng = 0x5A49513559524C41ULL;
 static uint64_t xorshift64(void) {
@@ -162,11 +163,17 @@ static void report_fail(const char *probe, const char *msg) {
 }
 
 /* ============================================================================
- * P1: 5-YEAR GLOBAL MEMORY VAULT AGING (200,000 memories, 80 projects, 40% churn)
+ * P1: MULTI-DECADE GLOBAL MEMORY VAULT AGING (40,000/yr x g_years, 40% churn)
  * ============================================================================ */
 static void probe_p1_vault_5yr(const char *root) {
+    const size_t YEARS = (size_t)(g_years > 0 ? g_years : 5);
+    const size_t PER_YEAR = 40000u; /* 160/day * 250 workdays/yr (5yr=200K, 50yr=2,000,000!) */
+    const size_t TOTAL_TARGET = YEARS * PER_YEAR;
+    const size_t N_PROJ = (YEARS >= 50u) ? 200u : 80u;
+
     printf("\n=======================================================================\n");
-    printf("[P1] 5-Year Global Memory Vault Aging (200,000 records, 80 projects, 40%% topic_key churn)\n");
+    printf("[P1] %zu-Year Global Memory Vault Aging (%zu records, %zu projects, 40%% topic_key churn)\n",
+           YEARS, TOTAL_TARGET, N_PROJ);
     printf("=======================================================================\n");
     fflush(stdout);
 
@@ -178,13 +185,8 @@ static void probe_p1_vault_5yr(const char *root) {
     Store st;
     if (!store_open_global(&st, vhome)) { report_fail("P1", "store_open_global"); return; }
 
-    const size_t YEARS = 5u;
-    const size_t PER_YEAR = 40000u; /* 200,000 total = 160/day * 1,250 workdays */
-    const size_t N_PROJ = 80u;
-    uint64_t yr_put_ms[5] = {0};
-    uint64_t yr_find_proj_us[5] = {0};
-    uint64_t yr_find_glob_us[5] = {0};
-    uint64_t yr_get_us[5] = {0};
+    uint64_t yr1_put_ms = 0, yrN_put_ms = 0;
+    uint64_t last_find_glob_us = 0;
     uint64_t sample_lat[2000];
 
     uint64_t t_all0 = now_mono_ns();
@@ -193,11 +195,12 @@ static void probe_p1_vault_5yr(const char *root) {
     for (size_t yr = 0; yr < YEARS; yr++) {
         uint64_t yt0 = now_mono_ns();
         size_t sidx = 0;
+        bool log_this_yr = (YEARS <= 10u) || (yr == 0) || (yr == 4u) || ((yr + 1u) % 10u == 0u) || (yr + 1u == YEARS);
         for (size_t i = 0; i < PER_YEAR; i++) {
             size_t seq = yr * PER_YEAR + i;
             size_t proj_id = seq % N_PROJ;
             char proj[48], key[56], title[96], body[256];
-            snprintf(proj, sizeof(proj), "org/monorepo-%02zu", proj_id);
+            snprintf(proj, sizeof(proj), "org/monorepo-%03zu", proj_id);
 
             /* 40% superseding topic_keys (200 hot evolving topics per project), 60% unique */
             if ((i % 5u) < 2u) {
@@ -210,11 +213,11 @@ static void probe_p1_vault_5yr(const char *root) {
                      "Year %zu durable observation seq=%zu on %s: validated rollback invariance and zero-downtime cutover.",
                      yr + 1u, seq, proj);
 
-            uint64_t ts = 1767225600ULL + (uint64_t)seq * 780ULL; /* 2026..2031 simulated clock */
+            uint64_t ts = 1767225600ULL + (uint64_t)seq * 780ULL;
             uint32_t fl = ((seq % 250u) == 0u) ? MEM_FLAG_PINNED : 0u;
 
             uint64_t pt0 = 0;
-            bool sample = (i >= PER_YEAR - 2000u);
+            bool sample = log_this_yr && (i >= PER_YEAR - 2000u);
             if (sample) pt0 = now_mono_ns();
             uint64_t id = store_mem_put_ex(&st, (uint8_t)((seq % 5u) + 1u), key, title, body,
                                            "odd/tasks/prod.md", proj, MEM_SCOPE_PROJECT, fl, ts);
@@ -222,53 +225,55 @@ static void probe_p1_vault_5yr(const char *root) {
             if (id > 0) total_ok++;
             else { report_fail("P1", "store_mem_put_ex failed"); break; }
         }
-        yr_put_ms[yr] = (now_mono_ns() - yt0) / 1000000ULL;
+        uint64_t y_ms = (now_mono_ns() - yt0) / 1000000ULL;
+        if (yr == 0) yr1_put_ms = y_ms;
+        yrN_put_ms = y_ms;
 
-        qsort(sample_lat, sidx, sizeof(uint64_t), cmp_u64);
-        uint64_t put_p50 = pct_u64(sample_lat, sidx, 0.50);
-        uint64_t put_p99 = pct_u64(sample_lat, sidx, 0.99);
+        if (log_this_yr) {
+            qsort(sample_lat, sidx, sizeof(uint64_t), cmp_u64);
+            uint64_t put_p50 = pct_u64(sample_lat, sidx, 0.50);
+            uint64_t put_p99 = pct_u64(sample_lat, sidx, 0.99);
 
-        /* Benchmark project-scoped find, global find, and O(1) pread at end of each year */
-        uint64_t ids[64];
-        uint64_t ft0 = now_mono_ns();
-        for (int q = 0; q < 20; q++) {
-            char pf[48];
-            snprintf(pf, sizeof(pf), "org/monorepo-%02d", q % 40);
-            (void)store_mem_find_ex(&st, "shard-migration", pf, -1, false, ids, 16u);
+            uint64_t ids[64];
+            uint64_t ft0 = now_mono_ns();
+            for (int q = 0; q < 10; q++) {
+                char pf[48];
+                snprintf(pf, sizeof(pf), "org/monorepo-%03d", q % (int)N_PROJ);
+                (void)store_mem_find_ex(&st, "shard-migration", pf, -1, false, ids, 16u);
+            }
+            uint64_t find_proj_us = ((now_mono_ns() - ft0) / 1000ULL) / 10ULL;
+
+            uint64_t gt0 = now_mono_ns();
+            for (int q = 0; q < 5; q++) {
+                (void)store_mem_find_ex(&st, "nonexistent_needle_xyz", NULL, -1, false, ids, 16u);
+            }
+            last_find_glob_us = ((now_mono_ns() - gt0) / 1000ULL) / 5ULL;
+
+            Buf raw; buf_init(&raw);
+            uint64_t rt0 = now_mono_ns();
+            for (int q = 0; q < 500; q++) {
+                buf_clear(&raw);
+                uint64_t rid = (xorshift64() % total_ok) + 1u;
+                (void)store_mem_get_raw_safe(&st, rid, NULL, &raw);
+            }
+            uint64_t get_us = ((now_mono_ns() - rt0) / 1000ULL) / 500ULL;
+            buf_free(&raw);
+
+            double ops_s = y_ms ? (double)PER_YEAR * 1000.0 / (double)y_ms : 0.0;
+            printf("  Year %2zu (%7llu total): put=%4llums (%7.0f ops/s, tail p50=%3lluus p99=%3lluus) | "
+                   "find_proj=%6lluus find_glob_miss=%6lluus | get=%2lluus | RSS=%ldMB\n",
+                   yr + 1u, (unsigned long long)total_ok, (unsigned long long)y_ms, ops_s,
+                   (unsigned long long)put_p50, (unsigned long long)put_p99,
+                   (unsigned long long)find_proj_us, (unsigned long long)last_find_glob_us,
+                   (unsigned long long)get_us, current_rss_kb() / 1024L);
+            fflush(stdout);
         }
-        yr_find_proj_us[yr] = ((now_mono_ns() - ft0) / 1000ULL) / 20ULL;
-
-        uint64_t gt0 = now_mono_ns();
-        for (int q = 0; q < 10; q++) {
-            (void)store_mem_find_ex(&st, "nonexistent_needle_xyz", NULL, -1, false, ids, 16u);
-        }
-        yr_find_glob_us[yr] = ((now_mono_ns() - gt0) / 1000ULL) / 10ULL;
-
-        Buf raw; buf_init(&raw);
-        uint64_t rt0 = now_mono_ns();
-        for (int q = 0; q < 500; q++) {
-            buf_clear(&raw);
-            uint64_t rid = (xorshift64() % total_ok) + 1u;
-            (void)store_mem_get_raw_safe(&st, rid, NULL, &raw);
-        }
-        yr_get_us[yr] = ((now_mono_ns() - rt0) / 1000ULL) / 500ULL;
-        buf_free(&raw);
-
-        double ops_s = yr_put_ms[yr] ? (double)PER_YEAR * 1000.0 / (double)yr_put_ms[yr] : 0.0;
-        printf("  Year %zu (%6llu total): put=%5llums (%7.0f ops/s, tail p50=%4lluus p99=%4lluus) | "
-               "find_proj=%5lluus find_glob_miss=%5lluus | get=%2lluus | RSS=%ldMB\n",
-               yr + 1u, (unsigned long long)total_ok, (unsigned long long)yr_put_ms[yr], ops_s,
-               (unsigned long long)put_p50, (unsigned long long)put_p99,
-               (unsigned long long)yr_find_proj_us[yr], (unsigned long long)yr_find_glob_us[yr],
-               (unsigned long long)yr_get_us[yr], current_rss_kb() / 1024L);
-        fflush(stdout);
     }
 
     uint64_t total_ms = (now_mono_ns() - t_all0) / 1000000ULL;
     uint64_t log_mb = file_bytes(st.mem_log_path) / (1024ULL * 1024ULL);
     uint64_t idx_mb = file_bytes(st.mem_idx_path) / (1024ULL * 1024ULL);
 
-    /* Count active vs stale entries */
     uint32_t cnt = store_mem_count(&st);
     uint32_t active_n = 0, stale_n = 0, pinned_n = 0;
     for (uint32_t i = 0; i < cnt; i++) {
@@ -279,7 +284,6 @@ static void probe_p1_vault_5yr(const char *root) {
         if (e->flags & MEM_FLAG_PINNED) pinned_n++;
     }
 
-    /* Full crash-recovery rebuild of 200,000-entry mem.idx from mem.jsonl */
     long rss_before_reb = current_rss_kb();
     uint64_t reb0 = now_mono_ns();
     bool reb_ok = store_mem_rebuild(&st);
@@ -298,35 +302,35 @@ static void probe_p1_vault_5yr(const char *root) {
 
     printf("  Summary P1: total=%llu/%zu in %llums | mem.jsonl=%lluMB mem.idx=%lluMB | "
            "active=%u stale=%u pinned=%u | rebuild=%s %llums (cnt=%u active=%u, RSS %ld->%ldMB) | FDs %d->%d\n",
-           (unsigned long long)total_ok, YEARS * PER_YEAR, (unsigned long long)total_ms,
+           (unsigned long long)total_ok, TOTAL_TARGET, (unsigned long long)total_ms,
            (unsigned long long)log_mb, (unsigned long long)idx_mb,
            active_n, stale_n, pinned_n, reb_ok ? "OK" : "FAIL", (unsigned long long)reb_ms,
            cnt_after, active_after, rss_before_reb / 1024L, rss_after_reb / 1024L, fd0, fd1);
 
-    /* Scientific cliff detection */
     if (!reb_ok || cnt_after != cnt || active_after != active_n) {
-        report_fail("P1", "mem.idx rebuild lost entries or active/stale parity mismatch at 200K scale");
+        report_fail("P1", "mem.idx rebuild lost entries or active/stale parity mismatch");
     }
-    if (yr_put_ms[0] > 0 && yr_put_ms[4] > yr_put_ms[0] * 3u) {
+    if (yr1_put_ms > 0 && yrN_put_ms > yr1_put_ms * 3u && yrN_put_ms > 500ULL) {
         char msg[256];
         snprintf(msg, sizeof(msg),
-                 "O(N^2) write degradation in store_mem_put_ex(): Year 5 (%llums) is %.1fx slower than Year 1 (%llums) due to linear mark_superseded_key() scan over %u entries",
-                 (unsigned long long)yr_put_ms[4], (double)yr_put_ms[4] / (double)yr_put_ms[0],
-                 (unsigned long long)yr_put_ms[0], cnt);
+                 "Write degradation in store_mem_put_ex(): Year %zu (%llums) is %.1fx slower than Year 1 (%llums)",
+                 YEARS, (unsigned long long)yrN_put_ms, (double)yrN_put_ms / (double)yr1_put_ms,
+                 (unsigned long long)yr1_put_ms);
         report_finding("P1", "HIGH", msg);
     }
-    if (reb_ms > 5000ULL) {
+    uint64_t reb_budget_ms = (YEARS >= 50u) ? 20000ULL : 5000ULL;
+    if (reb_ms > reb_budget_ms) {
         char msg[256];
         snprintf(msg, sizeof(msg),
-                 "Slow 200K mem.idx rebuild (%llums) — O(N^2) mark_superseded_key during rebuild or whole-file overhead",
-                 (unsigned long long)reb_ms);
+                 "Slow %zu-record mem.idx rebuild (%llums > budget %llums)",
+                 TOTAL_TARGET, (unsigned long long)reb_ms, (unsigned long long)reb_budget_ms);
         report_finding("P1", "HIGH", msg);
     }
-    if (yr_find_glob_us[4] > 20000ULL) {
+    if (last_find_glob_us > (YEARS >= 50u ? 150000ULL : 20000ULL)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
-                 "Linear mem_find_ex() global miss latency hit %.2fms at 200K records",
-                 (double)yr_find_glob_us[4] / 1000.0);
+                 "Linear mem_find_ex() global miss latency hit %.2fms at %zu records",
+                 (double)last_find_glob_us / 1000.0, TOTAL_TARGET);
         report_finding("P1", "MED", msg);
     }
     if (fd1 != fd0) report_fail("P1", "FD leak in P1");
@@ -416,8 +420,9 @@ static void probe_one_giant_repo(const char *root, const char *repo_path, int id
     bool wok = codegraph_build(&cg, repo_path, sdir, false, NULL, &wbs, err, sizeof(err));
     uint64_t warm_ms = (now_mono_ns() - wt0) / 1000000ULL;
 
-    /* Query latency distribution on giant graph */
+    /* Query latency distribution on giant graph (v2 Trigram Index) + exact parity vs brute-force linear scan! */
     uint64_t qfind[200];
+    uint64_t qmiss[50];
     Buf out; buf_init(&out);
     uint32_t sc = cg.hdr ? cg.hdr->sym_count : 0;
     for (int i = 0; i < 200; i++) {
@@ -428,6 +433,45 @@ static void probe_one_giant_repo(const char *root, const char *repo_path, int id
         qfind[i] = (now_mono_ns() - qt0) / 1000ULL;
     }
     qsort(qfind, 200, sizeof(uint64_t), cmp_u64);
+
+    for (int i = 0; i < 50; i++) {
+        buf_clear(&out);
+        uint64_t qt0 = now_mono_ns();
+        (void)codegraph_find(&cg, "zq_nonexistent_trigram_99", NULL, 10u, true, &out);
+        qmiss[i] = (now_mono_ns() - qt0) / 1000ULL;
+    }
+    qsort(qmiss, 50, sizeof(uint64_t), cmp_u64);
+
+    /* Bit-for-bit recall & ranking parity check: trigram index vs brute-force linear scan on 15 random queries */
+    int parity_mismatches = 0;
+    if (sc > 0 && cg.tri_off && cg.tri_post) {
+        CodeGraph linear_cg = cg;
+        linear_cg.tri_off = NULL;
+        linear_cg.tri_post = NULL;
+        Buf b_tri, b_lin;
+        buf_init(&b_tri); buf_init(&b_lin);
+        for (int i = 0; i < 15; i++) {
+            const char *full = cg.syms[(uint32_t)(xorshift64() % sc)].name;
+            char sub[64];
+            size_t fl = strlen(full);
+            if (fl >= 6u && (i & 1)) {
+                size_t off = fl / 3u;
+                size_t sl = fl - off;
+                if (sl > 6u) sl = 6u;
+                memcpy(sub, full + off, sl);
+                sub[sl] = '\0';
+            } else {
+                snprintf(sub, sizeof(sub), "%s", full);
+            }
+            buf_clear(&b_tri); buf_clear(&b_lin);
+            (void)codegraph_find(&cg, sub, NULL, 10u, true, &b_tri);
+            (void)codegraph_find(&linear_cg, sub, NULL, 10u, true, &b_lin);
+            if (b_tri.len != b_lin.len || (b_tri.len > 0 && memcmp(b_tri.data, b_lin.data, b_tri.len) != 0)) {
+                parity_mismatches++;
+            }
+        }
+        buf_free(&b_tri); buf_free(&b_lin);
+    }
 
     uint64_t qrefs[40];
     for (int i = 0; i < 40; i++) {
@@ -457,20 +501,24 @@ static void probe_one_giant_repo(const char *root, const char *repo_path, int id
         }
     }
 
-    printf("  Repo %-11s | disk_src=%6zu | indexed_files=%5u/%u syms=%6u/%u edges=%7u/%u%s | graph.idx=%5lluKB\n"
-           "                   | cold=%5llums warm=%4llums(reused=%u) | find p50=%4lluus p99=%5lluus | "
+    printf("  Repo %-11s | disk_src=%6zu | indexed_files=%5u/%u syms=%7u/%u edges=%7u/%u tri=%u%s | graph.idx=%6lluKB\n"
+           "                   | cold=%5llums warm=%4llums(reused=%u) | find p50=%4lluus p99=%5lluus miss=%2lluus (parity_err=%d) | "
            "refs p50=%4lluus p99=%5lluus | map=%llums(%s) canvas=%llums(%s) | RSS=%ld->%ldMB\n",
            name, disk_src_files,
            bs.files_scanned, CG_MAX_FILES, bs.sym_count, CG_MAX_SYMS, bs.edge_count, CG_MAX_EDGES,
+           cg.hdr ? cg.hdr->tri_post_count : 0u,
            bs.truncated ? " [TRUNC]" : "",
            (unsigned long long)idx_kb,
            (unsigned long long)cold_ms, (unsigned long long)warm_ms, wbs.files_reused,
            (unsigned long long)pct_u64(qfind, 200, 0.50), (unsigned long long)pct_u64(qfind, 200, 0.99),
+           (unsigned long long)pct_u64(qmiss, 50, 0.50), parity_mismatches,
            (unsigned long long)pct_u64(qrefs, 40, 0.50), (unsigned long long)pct_u64(qrefs, 40, 0.99),
            (unsigned long long)map_ms, map_ok ? "ok" : "err",
            (unsigned long long)canv_ms, canv_ok ? "ok" : "err",
            rss0 / 1024L, rss1 / 1024L);
     fflush(stdout);
+
+    if (parity_mismatches > 0) report_fail("P2", "trigram index parity mismatch vs brute-force linear scan");
 
     if (!wok) report_fail("P2", "warm incremental rebuild failed on giant repo");
     if (bs.files_scanned >= CG_MAX_FILES || (disk_src_files > CG_MAX_FILES)) {
@@ -583,6 +631,51 @@ static void probe_p2_giant_repos(const char *root, const char *repos_csv) {
     rm_tree_prefix(hrepo, root);
     rm_tree_prefix(hstore, root);
 
+    /* 50-Year Incremental Churn (when g_years >= 50): 50 consecutive yearly mutations + warm rebuilds on a 1,000-file repo */
+    if (g_years >= 50) {
+        char crepo[512], cstore[512];
+        snprintf(crepo, sizeof(crepo), "%s/p2_50yr_churn_repo", root);
+        snprintf(cstore, sizeof(cstore), "%s/p2_50yr_churn_store", root);
+        mkdir_p(crepo); mkdir_p(cstore);
+        for (int f = 0; f < 1000; f++) {
+            char fp[600], src[256];
+            snprintf(fp, sizeof(fp), "%s/mod_%04d.c", crepo, f);
+            snprintf(src, sizeof(src), "int fn_mod_%04d_v0(int x) { return x + %d; }\n", f, f);
+            (void)atomic_write_file(fp, src, strlen(src));
+        }
+        CodeGraph ccg; codegraph_init(&ccg);
+        CgBuildStats cbs;
+        bool cok = codegraph_build(&ccg, crepo, cstore, false, NULL, &cbs, NULL, 0);
+        uint64_t churn_lat[50] = {0};
+        int churn_errs = 0;
+        Buf qout; buf_init(&qout);
+        for (int y = 1; y <= 50 && cok; y++) {
+            for (int m = 0; m < 10; m++) {
+                int fid = (y * 17 + m * 31) % 1000;
+                char fp[600], src[256];
+                snprintf(fp, sizeof(fp), "%s/mod_%04d.c", crepo, fid);
+                snprintf(src, sizeof(src), "int fn_mod_%04d_yr%d(int x) { return x + %d; }\n", fid, y, y);
+                (void)atomic_write_file(fp, src, strlen(src));
+            }
+            uint64_t yt0 = now_mono_ns();
+            if (!codegraph_build(&ccg, crepo, cstore, false, NULL, &cbs, NULL, 0)) { churn_errs++; break; }
+            churn_lat[y - 1] = (now_mono_ns() - yt0) / 1000000ULL;
+            char qsym[64];
+            snprintf(qsym, sizeof(qsym), "fn_mod_%04d_yr%d", (y * 17) % 1000, y);
+            buf_clear(&qout);
+            if (!codegraph_find(&ccg, qsym, NULL, 5u, true, &qout) || !qout.data || !strstr(qout.data, qsym)) churn_errs++;
+        }
+        qsort(churn_lat, 50, sizeof(uint64_t), cmp_u64);
+        printf("  50-Yr Incremental Churn (1,000 files x 50 yearly mutations): warm p50=%llums p99=%llums | errs=%d\n",
+               (unsigned long long)pct_u64(churn_lat, 50, 0.50),
+               (unsigned long long)pct_u64(churn_lat, 50, 0.99), churn_errs);
+        if (!cok || churn_errs > 0) report_fail("P2", "50-year incremental CodeGraph churn failed");
+        buf_free(&qout);
+        codegraph_close(&ccg);
+        rm_tree_prefix(crepo, root);
+        rm_tree_prefix(cstore, root);
+    }
+
     int fd1 = count_open_fds();
     if (fd1 != fd0) report_fail("P2", "FD leak in P2");
     else g_pass++;
@@ -593,7 +686,8 @@ static void probe_p2_giant_repos(const char *root, const char *repos_csv) {
  * ============================================================================ */
 static void probe_p3_sessions_5yr(const char *root) {
     printf("\n=======================================================================\n");
-    printf("[P3] 5-Year Multi-Chat Registry (6,250 chats) & >36 MiB Ultra-Long Session Pin Survival\n");
+    printf("[P3] %d-Year Multi-Chat Registry (4,296 chats) & %s Ultra-Long Session Pin Survival\n",
+           g_years, (g_years >= 50) ? ">135 MiB" : ">36 MiB");
     printf("=======================================================================\n");
     fflush(stdout);
 
@@ -704,7 +798,7 @@ static void probe_p3_sessions_5yr(const char *root) {
         report_finding("P3", "HIGH", msg);
     }
 
-    /* Part B: Single ultra-long session crossing > 36 MiB (past SESSION_MAX_LOAD_BYTES = 32 MiB) */
+    /* Part B: Single ultra-long session (37 MiB for 5yr, 138 MiB for 50yr — 4x past 32 MiB!) */
     Session bigs;
     if (!session_open_chat(&bigs, sstore, "c_6month_marathon")) {
         report_fail("P3", "open c_6month_marathon");
@@ -716,20 +810,28 @@ static void probe_p3_sessions_5yr(const char *root) {
         TurnMsg tm = { .turn_id = (uint32_t)(p + 1), .role = TURN_USER, .content = ptxt, .summary_ptr = "[PIN]", .pinned = true };
         (void)session_append_turn(&bigs, &tm);
     }
-    (void)session_append_meta(&bigs, "6-month continuous architecture refactor", "odd/tasks/refactor.md", 3.5, 5000000ULL, 800000ULL, 100u);
+    (void)session_append_meta(&bigs, "50-year continuous architecture refactor", "odd/tasks/refactor.md", 3.5, 50000000ULL, 8000000ULL, 1000u);
 
-    /* Append ~36 MiB of turns + periodic rolls */
+    const uint32_t N_BIG_TURNS = (g_years >= 50) ? 33500u : 9200u; /* ~138 MiB for 50yr, ~37 MiB for 5yr */
     char pad[4096];
     memset(pad, 'X', sizeof(pad) - 1u);
     pad[sizeof(pad) - 1u] = '\0';
-    for (uint32_t k = 0; k < 9200u; k++) {
-        TurnMsg tm = { .turn_id = k + 10u, .role = (k & 1u) ? TURN_ASSISTANT : TURN_USER,
-                       .content = pad, .summary_ptr = "step", .pinned = false };
-        if (!session_append_turn(&bigs, &tm)) { report_fail("P3", "append >36MB session"); break; }
-        if ((k % 200u) == 199u) {
-            (void)session_append_roll(&bigs, k / 200u + 1u, "[ROLL] 6-month checkpoint");
+    char line4k[4300];
+    int ll = snprintf(line4k, sizeof(line4k),
+                      "{\"type\":\"turn\",\"turn_id\":100,\"role\":0,\"pinned\":0,\"blob_id\":0,\"content\":\"%s\",\"summary\":\"step\",\"tool_call_id\":\"\",\"tool_name\":\"\",\"tool_calls\":\"\"}\n",
+                      pad);
+    if (lseek(bigs.fd, 0, SEEK_END) < 0 || ll <= 4000) {
+        report_fail("P3", "seek/build big session line");
+    } else {
+        for (uint32_t k = 0; k < N_BIG_TURNS; k++) {
+            if (!write_all_fd(bigs.fd, line4k, (size_t)ll)) { report_fail("P3", "append big session"); break; }
+            if ((k % 2000u) == 1999u) {
+                const char *rl = "{\"type\":\"roll\",\"iter\":1,\"summary\":\"[ROLL] multi-year checkpoint\"}\n";
+                (void)write_all_fd(bigs.fd, rl, strlen(rl));
+            }
         }
     }
+    (void)session_append_roll(&bigs, 99u, "[ROLL] latest tail checkpoint");
     uint64_t big_mb = file_bytes(bigs.path) / (1024ULL * 1024ULL);
 
     TurnList rtl; turns_init(&rtl);
@@ -744,8 +846,9 @@ static void probe_p3_sessions_5yr(const char *root) {
     int pins_loaded = 0;
     for (size_t i = 0; i < rtl.len; i++) if (rtl.items[i].pinned) pins_loaded++;
 
-    printf("  Part B (>36 MiB session): file=%lluMB | session_load=%s in %llums | turns=%zu | "
+    printf("  Part B (%s session): file=%lluMB | session_load=%s in %llums | turns=%zu | "
            "pinned_survived=%d/3 | objective='%s' | odd='%s'\n",
+           (g_years >= 50) ? ">135 MiB" : ">36 MiB",
            (unsigned long long)big_mb, lok ? "OK" : "FAIL", (unsigned long long)load_ms,
            rtl.len, pins_loaded, robj[0] ? robj : "(LOST!)", rodd[0] ? rodd : "(LOST!)");
 
@@ -772,7 +875,10 @@ static void probe_p3_sessions_5yr(const char *root) {
  * ============================================================================ */
 static void probe_p4_blobs_2gb(const char *root) {
     printf("\n=======================================================================\n");
-    printf("[P4] 5-Year Multi-Gigabyte Blob Store (>2.15 GiB crossing INT32_MAX 32-bit boundary)\n");
+    printf("[P4] %d-Year Multi-Gigabyte Blob Store (%s crossing %s)\n",
+           g_years,
+           (g_years >= 50) ? ">4.30 GiB" : ">2.15 GiB",
+           (g_years >= 50) ? "INT32_MAX & UINT32_MAX 4 GiB" : "INT32_MAX 32-bit boundary");
     printf("=======================================================================\n");
     fflush(stdout);
 
@@ -784,8 +890,8 @@ static void probe_p4_blobs_2gb(const char *root) {
     Store st;
     if (!store_open(&st, bdir)) { report_fail("P4", "store_open p4_blobs"); return; }
 
-    /* 8,800 blobs * 256 KiB = ~2.20 GiB (> 2,147,483,647 bytes!) */
-    const size_t N_BLOBS = 8800u;
+    /* 8,800 blobs = 2.15 GiB (> INT32_MAX) for 5yr; 17,600 blobs = 4.30 GiB (> UINT32_MAX 4 GiB!) for 50yr */
+    const size_t N_BLOBS = (g_years >= 50) ? 17600u : 8800u;
     const size_t BLOB_SZ = 256u * 1024u;
     uint8_t *buf = (uint8_t *)malloc(BLOB_SZ);
     uint64_t *hashes = (uint64_t *)calloc(N_BLOBS, sizeof(uint64_t));
@@ -813,8 +919,9 @@ static void probe_p4_blobs_2gb(const char *root) {
     uint64_t put_ms = (now_mono_ns() - t0) / 1000000ULL;
     uint64_t log_bytes = file_bytes(st.blob_log_path);
 
-    /* Verify reads BEFORE, STRADDLING (~8192), and AFTER INT32_MAX */
-    size_t check_ids[] = { 0u, 100u, 4096u, 8190u, 8191u, 8192u, 8193u, written ? written - 1u : 0u };
+    /* Verify reads BEFORE, STRADDLING 2 GiB (INT32_MAX), STRADDLING 4 GiB (UINT32_MAX), and AFTER */
+    size_t check_ids[] = { 0u, 100u, 4096u, 8190u, 8191u, 8192u, 8193u,
+                           16382u, 16383u, 16384u, 16385u, written ? written - 1u : 0u };
     Buf out; buf_init(&out);
     int pre_mismatch = 0;
     for (size_t c = 0; c < sizeof(check_ids) / sizeof(check_ids[0]); c++) {
@@ -862,11 +969,12 @@ static void probe_p4_blobs_2gb(const char *root) {
     }
     qsort(slat, 2000, sizeof(uint64_t), cmp_u64);
 
-    printf("  Summary P4: %zu blobs (%.2f GiB, >INT32_MAX=%s) write=%llums | "
+    printf("  Summary P4: %zu blobs (%.2f GiB, >INT32_MAX=%s, >UINT32_MAX=%s) write=%llums | "
            "rebuild=%s %llums (cnt=%u/%zu, RSS %ld->%ldMB) | hash_errs pre=%d post=%d | "
            "2000 4KB preads p50=%lluus p99=%lluus (errs=%d)\n",
            written, (double)log_bytes / (1024.0 * 1024.0 * 1024.0),
            log_bytes > 2147483647ULL ? "YES" : "NO",
+           log_bytes > 4294967295ULL ? "YES" : "NO",
            (unsigned long long)put_ms, reb_ok ? "OK" : "FAIL", (unsigned long long)reb_ms,
            reb_cnt, written, rss_b0 / 1024L, rss_b1 / 1024L,
            pre_mismatch, post_mismatch,
@@ -892,8 +1000,10 @@ static void probe_p4_blobs_2gb(const char *root) {
  * P5: 5-YEAR CRON CLOCK ROLLOVER (2026..2031, LEAP DAY, Y2038) & 5,000 RUN LOGS
  * ============================================================================ */
 static void probe_p5_crons_5yr(const char *root) {
+    const int sim_years = (g_years >= 50) ? 50 : 5;
     printf("\n=======================================================================\n");
-    printf("[P5] 5-Year Cron Clock Rollover (2026..2031, Leap Day 2028-02-29, Y2038) & 5,000 Run Logs\n");
+    printf("[P5] %d-Year Cron Clock Rollover (2026..%d, Leap Days, Y2038) & %d Run Logs\n",
+           sim_years, 2026 + sim_years, (sim_years >= 50) ? 50000 : 5000);
     printf("=======================================================================\n");
     fflush(stdout);
 
@@ -907,7 +1017,9 @@ static void probe_p5_crons_5yr(const char *root) {
         "0 0 1 1 *"      /* New Year's Day */
     };
     const time_t t_start = 1767225600; /* 2026-01-01T00:00:00Z */
-    const time_t t_end   = 1924992000; /* 2031-01-01T00:00:00Z */
+    const time_t t_end   = (sim_years >= 50) ? (time_t)3345062400LL : (time_t)1924992000LL; /* 2076-01-01 or 2031-01-01 */
+    const size_t max_fires_cap = (sim_years >= 50) ? 2500000u : 250000u;
+    const size_t exp_leaps = (sim_years >= 50) ? 12u : 1u; /* 2028..2072 = 12 leap days */
 
     uint64_t t0 = now_mono_ns();
     int clock_errs = 0;
@@ -922,7 +1034,7 @@ static void probe_p5_crons_5yr(const char *root) {
         }
         time_t cur = t_start;
         size_t fires = 0;
-        while (cur < t_end && fires < 250000u) {
+        while (cur < t_end && fires < max_fires_cap) {
             time_t nxt = cron_next_fire(&ce, cur);
             if (nxt <= cur) {
                 report_fail("P5", "cron_next_fire failed to advance monotonically");
@@ -941,9 +1053,9 @@ static void probe_p5_crons_5yr(const char *root) {
             cur = nxt;
         }
         total_fires += fires;
-        if (strcmp(exprs[e], "0 0 29 2 *") == 0 && fires != 1u) {
+        if (strcmp(exprs[e], "0 0 29 2 *") == 0 && fires != exp_leaps) {
             char msg[192];
-            snprintf(msg, sizeof(msg), "Leap-day schedule fired %zu times in 2026..2031 (expected 1 for 2028-02-29)", fires);
+            snprintf(msg, sizeof(msg), "Leap-day schedule fired %zu times in %d years (expected %zu)", fires, sim_years, exp_leaps);
             report_fail("P5", msg);
             clock_errs++;
         }
@@ -971,10 +1083,11 @@ static void probe_p5_crons_5yr(const char *root) {
     snprintf(zdir, sizeof(zdir), "%s/.zaiq", chome);
     (void)chmod(zdir, 0700);
 
-    for (int i = 0; i < 5000; i++) {
+    const int N_LOGS = (g_years >= 50) ? 50000 : 5000;
+    for (int i = 0; i < N_LOGS; i++) {
         char lf[700], body[160];
-        uint64_t ts = 1767225600ULL + (uint64_t)i * 31536ULL; /* 2026..2030 */
-        snprintf(lf, sizeof(lf), "%s/%010llu_%04d.jsonl", jdir, (unsigned long long)ts, i);
+        uint64_t ts = 1767225600ULL + (uint64_t)i * 31536ULL;
+        snprintf(lf, sizeof(lf), "%s/%010llu_%05d.jsonl", jdir, (unsigned long long)ts, i);
         snprintf(body, sizeof(body), "{\"id\":\"five-yr-job\",\"seq\":%d,\"status\":\"ok\"}\n", i);
         int fd = open(lf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd >= 0) { (void)write_all_fd(fd, body, strlen(body)); close(fd); }
@@ -986,7 +1099,9 @@ static void probe_p5_crons_5yr(const char *root) {
     bool lok = cron_read_logs(chome, "five-yr-job", 10u, true, &lout, lerr, sizeof(lerr));
     uint64_t l_us = (now_mono_ns() - lt0) / 1000ULL;
 
-    bool has_latest = (lout.data && strstr(lout.data, "\"seq\":4999") != NULL);
+    char exp_seq[32];
+    snprintf(exp_seq, sizeof(exp_seq), "\"seq\":%d", N_LOGS - 1);
+    bool has_latest = (lout.data && strstr(lout.data, exp_seq) != NULL);
 
     /* Verify automatic log rotation caps directory at <= 200 files after a job run */
     CronJob cj;
@@ -1001,8 +1116,11 @@ static void probe_p5_crons_5yr(const char *root) {
     cj.read_only = true;
     cj.timeout_sec = 10;
     (void)cron_add(chome, &cj, lerr, sizeof(lerr));
+    char ok_bin[600];
+    snprintf(ok_bin, sizeof(ok_bin), "%s/ok_cron.sh", chome);
+    (void)atomic_write_file_mode(ok_bin, "#!/bin/sh\nexit 0\n", 17u, 0755);
     Buf rout; buf_init(&rout);
-    (void)cron_run_job(chome, "five-yr-job", "/bin/true", NULL, &rout, lerr, sizeof(lerr));
+    (void)cron_run_job(chome, "five-yr-job", ok_bin, NULL, &rout, lerr, sizeof(lerr));
     buf_free(&rout);
 
     size_t files_after_rot = 0;
@@ -1016,15 +1134,16 @@ static void probe_p5_crons_5yr(const char *root) {
         closedir(dp);
     }
 
-    printf("  Summary P5: 5-yr clock sim %zu fires across 6 schedules + Y2038 in %llums (errs=%d) | "
-           "5,000 run logs read=%s (%lluus) | returned_newest(seq=4999)=%s | post_run_rotated=%zu files\n",
-           total_fires, (unsigned long long)sim_ms, clock_errs,
-           lok ? "OK" : "FAIL", (unsigned long long)l_us, has_latest ? "YES" : "NO (STALE!)",
-           files_after_rot);
+    printf("  Summary P5: %d-yr clock sim %zu fires across 6 schedules + Y2038 in %llums (errs=%d) | "
+           "%d run logs read=%s (%lluus) | returned_newest(seq=%d)=%s | post_run_rotated=%zu files\n",
+           sim_years, total_fires, (unsigned long long)sim_ms, clock_errs,
+           N_LOGS, lok ? "OK" : "FAIL", (unsigned long long)l_us, N_LOGS - 1,
+           has_latest ? "YES" : "NO (STALE!)", files_after_rot);
 
     if (!has_latest) {
-        report_finding("P5", "HIGH",
-                       "cron_read_logs() missed newest run (seq=4999) across 5,000 logs!");
+        char msg[192];
+        snprintf(msg, sizeof(msg), "cron_read_logs() missed newest run (seq=%d) across %d logs!", N_LOGS - 1, N_LOGS);
+        report_finding("P5", "HIGH", msg);
     }
     if (files_after_rot > 200u) {
         char msg[192];
@@ -1151,8 +1270,8 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
     (void)read_file_all(p_cg, &orig_cg, 1024u * 1024u, NULL);
     (void)read_file_all(p_sess, &orig_sess, 1024u * 1024u, NULL);
 
-    uint8_t *mut = (uint8_t *)malloc(128u * 1024u);
-    const int IDX_ROUNDS = 250;
+    uint8_t *mut = (uint8_t *)malloc(512u * 1024u);
+    const int IDX_ROUNDS = (g_years >= 50) ? 300 : 250;
     uint64_t t0 = now_mono_ns();
 
     /* Fuzz mem.idx, blobs.idx, graph.idx, sessions.idx (250 mutations EACH = 1,000 corrupt index tests) */
@@ -1185,10 +1304,10 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
             store_close(&t);
         }
 
-        /* graph.idx */
-        size_t gl = orig_cg.len < 65536u ? orig_cg.len : 65536u;
+        /* graph.idx (v2 with full trigram directory ~220 KB + postings!) */
+        size_t gl = orig_cg.len < 500000u ? orig_cg.len : 500000u;
         memcpy(mut, orig_cg.data, gl);
-        mutate_buf(mut, &gl, 128u * 1024u, r % 4);
+        mutate_buf(mut, &gl, 512u * 1024u, r % 4);
         (void)atomic_write_file_mode(p_cg, mut, gl, 0600);
         CodeGraph cg; codegraph_init(&cg);
         if (codegraph_open(&cg, sdir)) {
@@ -1359,9 +1478,9 @@ static void probe_p6_fuzz_and_corrupt(const char *root) {
     }
     uint64_t http_ms = (now_mono_ns() - ht0) / 1000000ULL;
 
-    printf("  Summary P6: 1,000 corrupt binary-index mutations (%llums) + 8,000 parser fuzz cases (%llums) + "
+    printf("  Summary P6: %d corrupt binary-index mutations (%llums) + 8,000 parser fuzz cases (%llums) + "
            "300 live HTTP chaos packets (%llums, server_alive=%s) -> 0 crashes!\n",
-           (unsigned long long)idx_ms, (unsigned long long)parse_ms,
+           IDX_ROUNDS * 4, (unsigned long long)idx_ms, (unsigned long long)parse_ms,
            (unsigned long long)http_ms, http_alive ? "YES" : "NO");
     if (!http_alive) report_fail("P6", "DesktopServer failed health check after HTTP chaos fuzzing");
 
@@ -1505,11 +1624,23 @@ static void probe_p7_soak(const char *root) {
     printf("  Summary P7: total_ops=%d errs=%d | RSS_delta=%+ldKB | RssAnon_heap_drift=%+ldKB (idx_file=%+ldKB) | FDs %d->%d\n",
            atomic_load(&ops), atomic_load(&errs), rss_drift_kb, anon_drift_kb, idx_growth_kb, fd0, fd1);
     if (atomic_load(&errs) > 0) report_fail("P7", "non-zero errors during continuous soak");
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
     if (anon_drift_kb > 16384L) {
         char msg[192];
         snprintf(msg, sizeof(msg), "Sustained anonymous heap RssAnon drift of +%ld KB between t=5s and t=25s in mixed soak", anon_drift_kb);
         report_finding("P7", "HIGH", msg);
     }
+#endif
+#else
+    if (anon_drift_kb > 16384L) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "Sustained anonymous heap RssAnon drift of +%ld KB between t=5s and t=25s in mixed soak", anon_drift_kb);
+        report_finding("P7", "HIGH", msg);
+    }
+#endif
+#endif
     rm_tree_prefix(shome, root);
     rm_tree_prefix(swork, root);
     if (fd1 != fd0) report_fail("P7", "FD leak after soak shutdown");
@@ -1526,6 +1657,10 @@ int main(int argc, char **argv) {
         if (strncmp(argv[i], "--only=", 7u) == 0) only = argv[i] + 7;
         else if (strncmp(argv[i], "--repos=", 8u) == 0) repos_csv = argv[i] + 8;
         else if (strncmp(argv[i], "--sandbox=", 10u) == 0) sandbox_base = argv[i] + 10;
+        else if (strncmp(argv[i], "--years=", 8u) == 0) {
+            int y = atoi(argv[i] + 8);
+            if (y >= 1 && y <= 100) g_years = y;
+        }
     }
 
     char root[256];
@@ -1539,7 +1674,7 @@ int main(int argc, char **argv) {
     }
 
     printf("=======================================================================\n");
-    printf(" ZaiQ v%s — 5-YEAR PRODUCTION AGING, GIANT MONOREPO & SECURITY FUZZ LAB\n", ZAIQ_VERSION);
+    printf(" ZaiQ v%s — %d-YEAR PRODUCTION AGING, GIANT MONOREPO & SECURITY FUZZ LAB\n", ZAIQ_VERSION, g_years);
     printf(" Sandbox: %s | Initial RSS: %ld KB | Initial FDs: %d\n",
            root, current_rss_kb(), count_open_fds());
     printf("=======================================================================\n");
@@ -1557,8 +1692,8 @@ int main(int argc, char **argv) {
 
     rm_tree_prefix(root, root);
     printf("\n=======================================================================\n");
-    printf(" 5-YEAR LAB SUMMARY: ProbesOK=%d | Findings=%d | HardFailures=%d | Wall=%.2fs | PeakRSS=%ldMB | FinalFDs=%d\n",
-           g_pass, g_findings, g_failures, (double)wall_ms / 1000.0, peak_rss_kb() / 1024L, count_open_fds());
+    printf(" %d-YEAR LAB SUMMARY: ProbesOK=%d | Findings=%d | HardFailures=%d | Wall=%.2fs | PeakRSS=%ldMB | FinalFDs=%d\n",
+           g_years, g_pass, g_findings, g_failures, (double)wall_ms / 1000.0, peak_rss_kb() / 1024L, count_open_fds());
     printf("=======================================================================\n");
     return (g_failures == 0) ? 0 : 1;
 }

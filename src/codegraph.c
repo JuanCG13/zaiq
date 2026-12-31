@@ -240,11 +240,13 @@ static bool is_safe_utf8_single_line(const char *s, size_t max_bytes) {
 
 static bool cg_validate_image(const uint8_t *base, size_t total_bytes,
                               const CgHeader **hdr_out, const CgFileRec **files_out,
-                              const CgSymRec **syms_out, const CgEdgeRec **edges_out) {
+                              const CgSymRec **syms_out, const CgEdgeRec **edges_out,
+                              const uint32_t **tri_off_out, const uint32_t **tri_post_out) {
     if (!base || total_bytes < sizeof(CgHeader)) return false;
     const CgHeader *h = (const CgHeader *)base;
     if (h->magic != CG_IDX_MAGIC || h->version != CG_IDX_VERSION) return false;
-    if (h->file_count > CG_MAX_FILES || h->sym_count > CG_MAX_SYMS || h->edge_count > CG_MAX_EDGES) {
+    if (h->file_count > CG_MAX_FILES || h->sym_count > CG_MAX_SYMS || h->edge_count > CG_MAX_EDGES ||
+        h->tri_post_count > CG_MAX_TRI_POSTINGS) {
         return false;
     }
     if ((h->files_off & 7ULL) || (h->syms_off & 7ULL) || (h->edges_off & 7ULL)) return false;
@@ -260,6 +262,35 @@ static bool cg_validate_image(const uint8_t *base, size_t total_bytes,
     const CgFileRec *files = (const CgFileRec *)(base + h->files_off);
     const CgSymRec  *syms  = (const CgSymRec  *)(base + h->syms_off);
     const CgEdgeRec *edges = (const CgEdgeRec *)(base + h->edges_off);
+    const uint32_t  *tri_off  = NULL;
+    const uint32_t  *tri_post = NULL;
+
+    /* Validate optional v2 inverted trigram index (bounds + monotonic offsets + strictly ascending valid sym indices). */
+    if (h->tri_post_count > 0) {
+        if (h->sym_count == 0) return false;
+        uint64_t eend = h->edges_off + ebytes;
+        if (eend > UINT64_MAX - 7ULL) return false;
+        uint64_t tri_dir_off = (eend + 7ULL) & ~7ULL;
+        uint64_t dir_bytes   = (uint64_t)(CG_TRI_BUCKETS + 1u) * sizeof(uint32_t);
+        uint64_t post_bytes  = (uint64_t)h->tri_post_count * sizeof(uint32_t);
+        if (tri_dir_off > total_bytes || dir_bytes > total_bytes - tri_dir_off) return false;
+        uint64_t tri_post_off = tri_dir_off + dir_bytes;
+        if (post_bytes > total_bytes - tri_post_off) return false;
+
+        tri_off  = (const uint32_t *)(base + tri_dir_off);
+        tri_post = (const uint32_t *)(base + tri_post_off);
+        if (tri_off[0] != 0u || tri_off[CG_TRI_BUCKETS] != h->tri_post_count) return false;
+        for (uint32_t b = 0; b < CG_TRI_BUCKETS; b++) {
+            uint32_t s = tri_off[b];
+            uint32_t e = tri_off[b + 1u];
+            if (e < s || e > h->tri_post_count) return false;
+            for (uint32_t p = s; p < e; p++) {
+                uint32_t sid = tri_post[p];
+                if (sid >= h->sym_count) return false;
+                if (p > s && sid <= tri_post[p - 1u]) return false;
+            }
+        }
+    }
 
     /* Enforce strictly monotonic, disjoint CSR file->symbol ownership (no overlap/amplification DoS). */
     uint32_t expected_sym = 0;
@@ -305,10 +336,12 @@ static bool cg_validate_image(const uint8_t *base, size_t total_bytes,
         if (edges[i].to_sym != UINT32_MAX && edges[i].to_sym >= h->sym_count) return false;
     }
 
-    *hdr_out   = h;
-    *files_out = files;
-    *syms_out  = syms;
-    *edges_out = edges;
+    *hdr_out      = h;
+    *files_out    = files;
+    *syms_out     = syms;
+    *edges_out    = edges;
+    *tri_off_out  = tri_off;
+    *tri_post_out = tri_post;
     return true;
 }
 
@@ -404,7 +437,7 @@ bool codegraph_open(CodeGraph *cg, const char *store_dir) {
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(CgHeader) ||
-        (uint64_t)st.st_size > 1024ULL * 1024ULL * 1024ULL) {
+        (uint64_t)st.st_size > 1536ULL * 1024ULL * 1024ULL) {
         close(fd);
         return false;
     }
@@ -418,7 +451,9 @@ bool codegraph_open(CodeGraph *cg, const char *store_dir) {
     const CgFileRec *fr = NULL;
     const CgSymRec *sr = NULL;
     const CgEdgeRec *er = NULL;
-    if (!cg_validate_image((const uint8_t *)mp, sz, &h, &fr, &sr, &er)) {
+    const uint32_t *to = NULL;
+    const uint32_t *tp = NULL;
+    if (!cg_validate_image((const uint8_t *)mp, sz, &h, &fr, &sr, &er, &to, &tp)) {
         munmap(mp, sz);
         close(fd);
         return false;
@@ -430,6 +465,8 @@ bool codegraph_open(CodeGraph *cg, const char *store_dir) {
     cg->files = fr;
     cg->syms = sr;
     cg->edges = er;
+    cg->tri_off = to;
+    cg->tri_post = tp;
     return true;
 }
 
@@ -1307,6 +1344,103 @@ static void cgb_resolve_edges(CgBuilder *b) {
     free(ht);
 }
 
+/* ---- v2 Compact Inverted Trigram Index (38^3 = 54,872 direct O(1) buckets) ---- */
+
+static inline uint32_t cg_tri_code(unsigned char c) {
+    if (c >= 'a' && c <= 'z') return (uint32_t)(c - 'a' + 1u);
+    if (c >= 'A' && c <= 'Z') return (uint32_t)(c - 'A' + 1u);
+    if (c >= '0' && c <= '9') return (uint32_t)(c - '0' + 27u);
+    if (c == '_') return 37u;
+    return 0u;
+}
+
+_Static_assert(sizeof(((CgSymRec *)0)->name) <= 64u, "CgSymRec.name exceeds cg_extract_trigrams cap");
+
+static inline unsigned char cg_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline unsigned char cg_ascii_upper(unsigned char c) {
+    return (c >= 'a' && c <= 'z') ? (unsigned char)(c - ('a' - 'A')) : c;
+}
+
+static int cg_ascii_strcasecmp(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = cg_ascii_lower((unsigned char)*a++);
+        unsigned char cb = cg_ascii_lower((unsigned char)*b++);
+        if (ca != cb || ca == 0u) return (int)ca - (int)cb;
+    }
+}
+
+static size_t cg_extract_trigrams(const char *s, size_t len, uint16_t out[64]) {
+    if (!s || len < 3u) return 0u;
+    if (len > 64u) len = 64u;
+    size_t n = 0;
+    for (size_t i = 0; i + 2u < len; i++) {
+        uint32_t c0 = cg_tri_code((unsigned char)s[i]);
+        uint32_t c1 = cg_tri_code((unsigned char)s[i + 1u]);
+        uint32_t c2 = cg_tri_code((unsigned char)s[i + 2u]);
+        uint16_t tid = (uint16_t)((c0 * CG_TRI_ALPHA + c1) * CG_TRI_ALPHA + c2);
+        bool dup = false;
+        for (size_t k = 0; k < n; k++) {
+            if (out[k] == tid) { dup = true; break; }
+        }
+        if (!dup && n < 64u) out[n++] = tid;
+    }
+    return n;
+}
+
+/* Two-pass O(postings) counting-sort trigram builder: produces strictly ascending postings per bucket.
+ * Falls back gracefully to tri_cnt=0 if empty, OOM, or exceeding CG_MAX_TRI_POSTINGS. */
+static void cgb_build_trigrams(const CgSymRec *syms, size_t n_syms,
+                               uint32_t **tri_off_out, uint32_t **tri_post_out,
+                               uint32_t *tri_cnt_out) {
+    *tri_off_out = NULL;
+    *tri_post_out = NULL;
+    *tri_cnt_out = 0;
+    if (!syms || n_syms == 0) return;
+
+    uint32_t *tri_off = (uint32_t *)calloc(CG_TRI_BUCKETS + 1u, sizeof(uint32_t));
+    if (!tri_off) return;
+
+    uint64_t total_p = 0;
+    uint16_t tris[64];
+    for (size_t i = 0; i < n_syms; i++) {
+        size_t nt = cg_extract_trigrams(syms[i].name, strlen(syms[i].name), tris);
+        total_p += nt;
+        if (total_p > CG_MAX_TRI_POSTINGS) {
+            free(tri_off);
+            return;
+        }
+        for (size_t t = 0; t < nt; t++) tri_off[(uint32_t)tris[t] + 1u]++;
+    }
+    if (total_p == 0) {
+        free(tri_off);
+        return;
+    }
+    for (uint32_t b = 1u; b <= CG_TRI_BUCKETS; b++) tri_off[b] += tri_off[b - 1u];
+
+    uint32_t *tri_post = (uint32_t *)malloc((size_t)total_p * sizeof(uint32_t));
+    uint32_t *wpos = (uint32_t *)malloc(CG_TRI_BUCKETS * sizeof(uint32_t));
+    if (!tri_post || !wpos) {
+        free(tri_post);
+        free(wpos);
+        free(tri_off);
+        return;
+    }
+    memcpy(wpos, tri_off, CG_TRI_BUCKETS * sizeof(uint32_t));
+    for (size_t i = 0; i < n_syms; i++) {
+        size_t nt = cg_extract_trigrams(syms[i].name, strlen(syms[i].name), tris);
+        for (size_t t = 0; t < nt; t++) {
+            tri_post[wpos[tris[t]]++] = (uint32_t)i;
+        }
+    }
+    free(wpos);
+    *tri_off_out = tri_off;
+    *tri_post_out = tri_post;
+    *tri_cnt_out = (uint32_t)total_p;
+}
+
 static bool write_all_stream(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
@@ -1321,11 +1455,14 @@ static bool write_all_stream(int fd, const void *buf, size_t len) {
     return true;
 }
 
-/* Stream header + files + syms + edges directly to atomic temp file without allocating a duplicate contiguous buffer (-50% Peak RAM). */
+/* Stream header + files + syms + edges + optional v2 trigram index directly to atomic temp file (-50% Peak RAM). */
 static bool write_graph_sections_atomic(const char *store_dir, const CgHeader *h,
                                         const CgFileRec *files, size_t n_files,
                                         const CgSymRec *syms, size_t n_syms,
-                                        const CgEdgeRec *edges, size_t n_edges) {
+                                        const CgEdgeRec *edges, size_t n_edges,
+                                        size_t tri_pad_bytes,
+                                        const uint32_t *tri_off, const uint32_t *tri_post,
+                                        uint32_t tri_cnt) {
     int sfd = open_store_dir_nofollow(store_dir, true);
     if (sfd < 0) return false;
     struct stat st;
@@ -1340,10 +1477,16 @@ static bool write_graph_sections_atomic(const char *store_dir, const CgHeader *h
     int fd = openat(sfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { close(sfd); return false; }
     (void)fchmod(fd, 0600);
+    static const uint8_t zeros[8] = {0};
     bool ok = write_all_stream(fd, h, sizeof(*h)) &&
               (n_files == 0 || write_all_stream(fd, files, n_files * sizeof(CgFileRec))) &&
               (n_syms  == 0 || write_all_stream(fd, syms,  n_syms  * sizeof(CgSymRec))) &&
               (n_edges == 0 || write_all_stream(fd, edges, n_edges * sizeof(CgEdgeRec))) &&
+              (tri_cnt == 0 || (
+                  (tri_pad_bytes == 0 || write_all_stream(fd, zeros, tri_pad_bytes)) &&
+                  write_all_stream(fd, tri_off, (CG_TRI_BUCKETS + 1u) * sizeof(uint32_t)) &&
+                  write_all_stream(fd, tri_post, (size_t)tri_cnt * sizeof(uint32_t))
+              )) &&
               (fsync(fd) == 0);
     close(fd);
     if (!ok || renameat(sfd, tmp, sfd, "graph.idx") != 0) {
@@ -1389,23 +1532,34 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
 
     cgb_resolve_edges(&b);
 
-    uint64_t foff = sizeof(CgHeader);
-    uint64_t soff = foff + (uint64_t)b.file_len * (uint64_t)sizeof(CgFileRec);
-    uint64_t eoff = soff + (uint64_t)b.sym_len  * (uint64_t)sizeof(CgSymRec);
-    uint64_t tot  = eoff + (uint64_t)b.edge_len * (uint64_t)sizeof(CgEdgeRec);
+    uint32_t *tri_off = NULL, *tri_post = NULL;
+    uint32_t  tri_cnt = 0;
+    cgb_build_trigrams(b.syms, b.sym_len, &tri_off, &tri_post, &tri_cnt);
+
+    uint64_t foff   = sizeof(CgHeader);
+    uint64_t soff   = foff + (uint64_t)b.file_len * (uint64_t)sizeof(CgFileRec);
+    uint64_t eoff   = soff + (uint64_t)b.sym_len  * (uint64_t)sizeof(CgSymRec);
+    uint64_t ebytes = (uint64_t)b.edge_len * (uint64_t)sizeof(CgEdgeRec);
+    uint64_t eend   = eoff + ebytes;
+    uint64_t tri_dir_off = (eend + 7ULL) & ~7ULL;
+    size_t   tri_pad = (size_t)(tri_dir_off - eend);
+    uint64_t tot = tri_cnt > 0
+        ? (tri_dir_off + (uint64_t)(CG_TRI_BUCKETS + 1u) * sizeof(uint32_t) + (uint64_t)tri_cnt * sizeof(uint32_t))
+        : eend;
 
     CgHeader h;
     memset(&h, 0, sizeof(h));
-    h.magic      = CG_IDX_MAGIC;
-    h.version    = CG_IDX_VERSION;
-    h.file_count = (uint32_t)b.file_len;
-    h.sym_count  = (uint32_t)b.sym_len;
-    h.edge_count = (uint32_t)b.edge_len;
-    h.flags      = b.stats.truncated ? CG_HDR_FLAG_TRUNCATED : 0u;
-    h.files_off  = foff;
-    h.syms_off   = soff;
-    h.edges_off  = eoff;
-    h.built_ts   = now_unix_sec();
+    h.magic          = CG_IDX_MAGIC;
+    h.version        = CG_IDX_VERSION;
+    h.file_count     = (uint32_t)b.file_len;
+    h.sym_count      = (uint32_t)b.sym_len;
+    h.edge_count     = (uint32_t)b.edge_len;
+    h.flags          = b.stats.truncated ? CG_HDR_FLAG_TRUNCATED : 0u;
+    h.tri_post_count = tri_cnt;
+    h.files_off      = foff;
+    h.syms_off       = soff;
+    h.edges_off      = eoff;
+    h.built_ts       = now_unix_sec();
 
     b.stats.sym_count = h.sym_count;
     b.stats.edge_count = h.edge_count;
@@ -1415,9 +1569,12 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
         bool wrote = write_graph_sections_atomic(store_dir, &h,
                                                  b.files, b.file_len,
                                                  b.syms,  b.sym_len,
-                                                 b.edges, b.edge_len);
+                                                 b.edges, b.edge_len,
+                                                 tri_pad, tri_off, tri_post, tri_cnt);
         b.stats.dt_ms = (now_mono_ns() - t0) / 1000000ULL;
         if (stats_out) *stats_out = b.stats;
+        free(tri_off);
+        free(tri_post);
         cgb_free(&b);
         if (!wrote) {
             if (err_out && err_cap) snprintf(err_out, err_cap, "failed writing %s/graph.idx safely", store_dir);
@@ -1432,6 +1589,8 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
 
     uint8_t *img = (uint8_t *)calloc(1u, (size_t)tot);
     if (!img) {
+        free(tri_off);
+        free(tri_post);
         cgb_free(&b);
         if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory serializing codegraph");
         return false;
@@ -1440,6 +1599,13 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     if (b.file_len) memcpy(img + foff, b.files, b.file_len * sizeof(CgFileRec));
     if (b.sym_len)  memcpy(img + soff, b.syms,  b.sym_len  * sizeof(CgSymRec));
     if (b.edge_len) memcpy(img + eoff, b.edges, b.edge_len * sizeof(CgEdgeRec));
+    if (tri_cnt > 0) {
+        uint64_t tri_post_off = tri_dir_off + (uint64_t)(CG_TRI_BUCKETS + 1u) * sizeof(uint32_t);
+        memcpy(img + tri_dir_off, tri_off, (CG_TRI_BUCKETS + 1u) * sizeof(uint32_t));
+        memcpy(img + tri_post_off, tri_post, (size_t)tri_cnt * sizeof(uint32_t));
+    }
+    free(tri_off);
+    free(tri_post);
     b.stats.dt_ms = (now_mono_ns() - t0) / 1000000ULL;
     if (stats_out) *stats_out = b.stats;
     cgb_free(&b);
@@ -1449,7 +1615,9 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     const CgFileRec *vf = NULL;
     const CgSymRec *vs = NULL;
     const CgEdgeRec *ve = NULL;
-    if (!cg_validate_image(img, (size_t)tot, &vh, &vf, &vs, &ve)) {
+    const uint32_t *vto = NULL;
+    const uint32_t *vtp = NULL;
+    if (!cg_validate_image(img, (size_t)tot, &vh, &vf, &vs, &ve, &vto, &vtp)) {
         free(img);
         return false;
     }
@@ -1459,6 +1627,8 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     cg->files = vf;
     cg->syms = vs;
     cg->edges = ve;
+    cg->tri_off = vto;
+    cg->tri_post = vtp;
     return true;
 }
 
@@ -1511,6 +1681,132 @@ static int cmp_ranked_desc(const void *a, const void *b) {
     return (ra->idx < rb->idx) ? -1 : (ra->idx > rb->idx ? 1 : 0);
 }
 
+typedef struct {
+    uint32_t start;
+    uint32_t len;
+} TriSpan;
+
+static bool sorted_u32_contains(const uint32_t *arr, size_t n, uint32_t val) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1u);
+        uint32_t v = arr[mid];
+        if (v < val) lo = mid + 1u;
+        else if (v > val) hi = mid;
+        else return true;
+    }
+    return false;
+}
+
+static size_t intersect_sorted_u32(const uint32_t *a, size_t na,
+                                   const uint32_t *b, size_t nb,
+                                   uint32_t *out) {
+    size_t n = 0;
+    if (nb >= na * 8u) {
+        for (size_t i = 0; i < na; i++) {
+            if (sorted_u32_contains(b, nb, a[i])) out[n++] = a[i];
+        }
+        return n;
+    }
+    size_t ia = 0, ib = 0;
+    while (ia < na && ib < nb) {
+        uint32_t va = a[ia], vb = b[ib];
+        if (va == vb) { out[n++] = va; ia++; ib++; }
+        else if (va < vb) ia++;
+        else ib++;
+    }
+    return n;
+}
+
+/* Intersect rarest trigram posting lists to obtain an exact ascending superset of matching symbol indices.
+ * Returns true when trigram lookup succeeded (direct_out or alloc_out holds count_out sorted sym indices);
+ * returns false when caller should fall back to linear scan (qll < 3, no trigram index, or OOM). */
+static bool cg_tri_candidates(const CodeGraph *cg, const char *qlow, size_t qll,
+                              const uint32_t **direct_out, uint32_t **alloc_out,
+                              size_t *count_out) {
+    *direct_out = NULL;
+    *alloc_out = NULL;
+    *count_out = 0;
+    if (!cg || !cg->tri_off || !cg->tri_post || qll < 3u) return false;
+
+    uint16_t qtris[64];
+    size_t nq = cg_extract_trigrams(qlow, qll, qtris);
+    if (nq == 0) return false;
+
+    TriSpan spans[64];
+    for (size_t i = 0; i < nq; i++) {
+        uint32_t s = cg->tri_off[qtris[i]];
+        uint32_t e = cg->tri_off[(uint32_t)qtris[i] + 1u];
+        uint32_t len = e - s;
+        if (len == 0) return true; /* 0 hits guaranteed in O(1)! */
+        spans[i] = (TriSpan){ .start = s, .len = len };
+    }
+    /* Insertion-sort spans by posting list length ascending (intersect rarest trigrams first). */
+    for (size_t i = 1u; i < nq; i++) {
+        TriSpan cur = spans[i];
+        size_t j = i;
+        while (j > 0 && spans[j - 1u].len > cur.len) {
+            spans[j] = spans[j - 1u];
+            j--;
+        }
+        spans[j] = cur;
+    }
+
+    if (nq == 1u) {
+        *direct_out = cg->tri_post + spans[0].start;
+        *count_out = spans[0].len;
+        return true;
+    }
+
+    uint32_t *cand = (uint32_t *)malloc((size_t)spans[0].len * sizeof(uint32_t));
+    if (!cand) return false;
+    size_t clen = intersect_sorted_u32(cg->tri_post + spans[0].start, spans[0].len,
+                                       cg->tri_post + spans[1].start, spans[1].len,
+                                       cand);
+    for (size_t t = 2u; t < nq && clen > 16u; t++) {
+        clen = intersect_sorted_u32(cand, clen,
+                                    cg->tri_post + spans[t].start, spans[t].len,
+                                    cand);
+    }
+    *alloc_out = cand;
+    *count_out = clen;
+    return true;
+}
+
+static inline void cg_find_consider(const CodeGraph *cg, uint32_t i,
+                                    uint8_t kf, size_t qlen, uint64_t qh,
+                                    const char *qlow, size_t qll,
+                                    unsigned char c0l, unsigned char c0u,
+                                    RankedSym *top, size_t *ntop_io, size_t limit) {
+    const CgSymRec *s = &cg->syms[i];
+    if (kf && s->kind != kf) return;
+    if (!kf && s->kind == CG_SYM_IMPORT && qlen) return;
+    int64_t sc = 0;
+    if (!qlen) {
+        sc = 10LL + (int64_t)s->fan_in;
+    } else if (s->name_hash == qh && fast_ci_prefix(s->name, qlow, qll) && s->name[qll] == '\0') {
+        sc = 10000LL + (int64_t)s->fan_in * 10LL;
+    } else if (((unsigned char)s->name[0] == c0l || (unsigned char)s->name[0] == c0u) &&
+               fast_ci_prefix(s->name, qlow, qll)) {
+        sc = 5000LL + (int64_t)s->fan_in * 5LL;
+    } else if (fast_ci_substr(s->name, qlow, qll, c0l, c0u)) {
+        sc = 1000LL + (int64_t)s->fan_in * 2LL;
+    } else {
+        return;
+    }
+    size_t ntop = *ntop_io;
+    if (ntop < limit) {
+        top[ntop++] = (RankedSym){ .idx = i, .score = sc };
+        *ntop_io = ntop;
+    } else {
+        size_t min_i = 0;
+        for (size_t k = 1u; k < ntop; k++) {
+            if (top[k].score < top[min_i].score) min_i = k;
+        }
+        if (sc > top[min_i].score) top[min_i] = (RankedSym){ .idx = i, .score = sc };
+    }
+}
+
 bool codegraph_find(const CodeGraph *cg, const char *symbol, const char *kind_filter,
                     size_t limit, bool as_json, Buf *out) {
     if (!cg || !cg->hdr || !out) return false;
@@ -1524,39 +1820,28 @@ bool codegraph_find(const CodeGraph *cg, const char *symbol, const char *kind_fi
     uint64_t qh = qlen ? fnv1a64_lower(symbol, qlen) : 0;
     char qlow[128];
     size_t qll = qlen < sizeof(qlow) - 1u ? qlen : sizeof(qlow) - 1u;
-    for (size_t i = 0; i < qll; i++) qlow[i] = (char)tolower((unsigned char)symbol[i]);
+    for (size_t i = 0; i < qll; i++) qlow[i] = (char)cg_ascii_lower((unsigned char)symbol[i]);
     qlow[qll] = '\0';
     unsigned char c0l = qll ? (unsigned char)qlow[0] : 0u;
-    unsigned char c0u = qll ? (unsigned char)toupper(c0l) : 0u;
+    unsigned char c0u = qll ? cg_ascii_upper(c0l) : 0u;
     bool impossible = (qlen >= sizeof(cg->syms[0].name));
 
     RankedSym top[100];
     size_t ntop = 0;
-    for (uint32_t i = 0; !impossible && i < cg->hdr->sym_count; i++) {
-        const CgSymRec *s = &cg->syms[i];
-        if (kf && s->kind != kf) continue;
-        if (!kf && s->kind == CG_SYM_IMPORT && qlen) continue;
-        int64_t sc = 0;
-        if (!qlen) {
-            sc = 10LL + (int64_t)s->fan_in;
-        } else if (s->name_hash == qh && fast_ci_prefix(s->name, qlow, qll) && s->name[qll] == '\0') {
-            sc = 10000LL + (int64_t)s->fan_in * 10LL;
-        } else if (((unsigned char)s->name[0] == c0l || (unsigned char)s->name[0] == c0u) &&
-                   fast_ci_prefix(s->name, qlow, qll)) {
-            sc = 5000LL + (int64_t)s->fan_in * 5LL;
-        } else if (fast_ci_substr(s->name, qlow, qll, c0l, c0u)) {
-            sc = 1000LL + (int64_t)s->fan_in * 2LL;
-        } else {
-            continue;
-        }
-        if (ntop < limit) {
-            top[ntop++] = (RankedSym){ .idx = i, .score = sc };
-        } else {
-            size_t min_i = 0;
-            for (size_t k = 1u; k < ntop; k++) {
-                if (top[k].score < top[min_i].score) min_i = k;
+    if (!impossible) {
+        const uint32_t *direct_cands = NULL;
+        uint32_t *alloc_cands = NULL;
+        size_t ncands = 0;
+        if (qll >= 3u && cg_tri_candidates(cg, qlow, qll, &direct_cands, &alloc_cands, &ncands)) {
+            const uint32_t *cands = direct_cands ? direct_cands : alloc_cands;
+            for (size_t c = 0; c < ncands; c++) {
+                cg_find_consider(cg, cands[c], kf, qlen, qh, qlow, qll, c0l, c0u, top, &ntop, limit);
             }
-            if (sc > top[min_i].score) top[min_i] = (RankedSym){ .idx = i, .score = sc };
+            free(alloc_cands);
+        } else {
+            for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
+                cg_find_consider(cg, i, kf, qlen, qh, qlow, qll, c0l, c0u, top, &ntop, limit);
+            }
         }
     }
     if (ntop > 1u) qsort(top, ntop, sizeof(RankedSym), cmp_ranked_desc);
@@ -1601,27 +1886,50 @@ bool codegraph_refs(const CodeGraph *cg, const char *symbol, int depth,
     if (depth < 1) depth = 1;
     if (depth > 2) depth = 2;
 
-    uint64_t qh = fnv1a64_lower(symbol, strlen(symbol));
+    size_t slen = strlen(symbol);
+    uint64_t qh = fnv1a64_lower(symbol, slen);
     uint32_t target = UINT32_MAX;
-    for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
-        if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
-        if (cg->syms[i].name_hash == qh && strcasecmp(cg->syms[i].name, symbol) == 0) {
-            target = i;
-            break;
-        }
-    }
-    if (target == UINT32_MAX) {
-        /* Substring fallback */
-        size_t slen = strlen(symbol);
-        if (slen < sizeof(cg->syms[0].name)) {
-            char qlow[128];
-            for (size_t k = 0; k < slen; k++) qlow[k] = (char)tolower((unsigned char)symbol[k]);
-            qlow[slen] = '\0';
-            unsigned char c0l = (unsigned char)qlow[0];
-            unsigned char c0u = (unsigned char)toupper(c0l);
+    if (slen < sizeof(cg->syms[0].name)) {
+        char qlow[128];
+        for (size_t k = 0; k < slen; k++) qlow[k] = (char)cg_ascii_lower((unsigned char)symbol[k]);
+        qlow[slen] = '\0';
+        unsigned char c0l = (unsigned char)qlow[0];
+        unsigned char c0u = cg_ascii_upper(c0l);
+
+        const uint32_t *direct_cands = NULL;
+        uint32_t *alloc_cands = NULL;
+        size_t ncands = 0;
+        if (slen >= 3u && cg_tri_candidates(cg, qlow, slen, &direct_cands, &alloc_cands, &ncands)) {
+            const uint32_t *cands = direct_cands ? direct_cands : alloc_cands;
+            for (size_t c = 0; c < ncands; c++) {
+                uint32_t i = cands[c];
+                if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
+                if (cg->syms[i].name_hash == qh && cg_ascii_strcasecmp(cg->syms[i].name, symbol) == 0) {
+                    target = i;
+                    break;
+                }
+            }
+            if (target == UINT32_MAX) {
+                for (size_t c = 0; c < ncands; c++) {
+                    uint32_t i = cands[c];
+                    if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
+                    if (fast_ci_substr(cg->syms[i].name, qlow, slen, c0l, c0u)) { target = i; break; }
+                }
+            }
+            free(alloc_cands);
+        } else {
             for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
                 if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
-                if (fast_ci_substr(cg->syms[i].name, qlow, slen, c0l, c0u)) { target = i; break; }
+                if (cg->syms[i].name_hash == qh && cg_ascii_strcasecmp(cg->syms[i].name, symbol) == 0) {
+                    target = i;
+                    break;
+                }
+            }
+            if (target == UINT32_MAX) {
+                for (uint32_t i = 0; i < cg->hdr->sym_count; i++) {
+                    if (cg->syms[i].kind == CG_SYM_IMPORT) continue;
+                    if (fast_ci_substr(cg->syms[i].name, qlow, slen, c0l, c0u)) { target = i; break; }
+                }
             }
         }
     }

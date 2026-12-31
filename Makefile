@@ -31,7 +31,7 @@ S5Y_SRC := tests/stress_5year.c
 
 LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h src/odd.h src/cron.h src/codegraph.h src/docs.h src/desktop.h src/desktop_assets.h
 
-.PHONY: all install uninstall test asan stress stress-asan stress-tsan stress-5yr bench clean
+.PHONY: all install uninstall test asan stress stress-asan stress-tsan stress-5yr stress-50yr bench clean
 
 all: $(BUILD)/zaiq
 
@@ -79,6 +79,9 @@ stress-tsan: $(BUILD)/stress_enterprise_tsan
 
 stress-5yr: $(BUILD)/stress_5year
 	./$(BUILD)/stress_5year
+
+stress-50yr: $(BUILD)/stress_5year
+	./$(BUILD)/stress_5year --years=50
 
 bench: $(BUILD)/zaiq
 	./$(BUILD)/zaiq bench --n 10000

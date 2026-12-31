@@ -8,12 +8,15 @@
 #include <signal.h>
 
 #define CG_IDX_MAGIC        0x3158444947435A51ULL /* "QZCGIDX1" LE */
-#define CG_IDX_VERSION      1u
+#define CG_IDX_VERSION      2u
 #define CG_MAX_FILES        131072u
 #define CG_MAX_SYMS         4194304u
 #define CG_MAX_EDGES        8388608u
 #define CG_MAX_FILE_BYTES   (1024u * 1024u) /* Skip files > 1 MB */
 #define CG_HDR_FLAG_TRUNCATED (1u << 0)
+#define CG_TRI_ALPHA        38u
+#define CG_TRI_BUCKETS      (CG_TRI_ALPHA * CG_TRI_ALPHA * CG_TRI_ALPHA) /* 54,872 direct buckets (~220 KB) */
+#define CG_MAX_TRI_POSTINGS 67108864u /* 64M postings max (256 MiB) */
 
 enum {
     CG_LANG_UNKNOWN = 0,
@@ -48,7 +51,7 @@ typedef struct {
     uint32_t sym_count;
     uint32_t edge_count;
     uint32_t flags;
-    uint32_t reserved0;
+    uint32_t tri_post_count; /* v2: count of uint32_t postings in inverted trigram index (0 = none) */
     uint64_t files_off;
     uint64_t syms_off;
     uint64_t edges_off;
@@ -107,6 +110,8 @@ typedef struct {
     const CgFileRec *files;
     const CgSymRec  *syms;
     const CgEdgeRec *edges;
+    const uint32_t  *tri_off;  /* CG_TRI_BUCKETS + 1 offsets, or NULL */
+    const uint32_t  *tri_post; /* hdr->tri_post_count sorted sym indices, or NULL */
 } CodeGraph;
 
 typedef struct {

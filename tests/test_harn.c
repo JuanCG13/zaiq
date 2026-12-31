@@ -5186,8 +5186,8 @@ static void test_multichat_and_desktop(void) {
     snprintf(req, sizeof(req),
              "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
              (unsigned)port, tok);
-    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"1.9.0\"") != NULL,
-          "authenticated GET /api/state returns v1.9.0 JSON");
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"" ZAIQ_VERSION "\"") != NULL,
+          "authenticated GET /api/state returns current ZAIQ_VERSION JSON");
 
     snprintf(req, sizeof(req),
              "GET /api/memory?q=Desktop&scope=project HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
@@ -5726,6 +5726,11 @@ static void test_s41_5yr_hardening(void) {
               "S41: cron_read_logs returns newest seq=319 across 321 files and beats naive strcmp on 9-digit ts");
         buf_free(&lout);
 
+        /* Portable no-op executable (avoids /bin/true vs /usr/bin/true divergence on macOS/Linux) */
+        char ok_bin[256];
+        snprintf(ok_bin, sizeof(ok_bin), "%s/ok_cron.sh", tmp);
+        CHECK(atomic_write_file_mode(ok_bin, "#!/bin/sh\nexit 0\n", 17u, 0755), "S41: write portable ok_cron.sh");
+
         /* Trigger a real run -> write_cron_run_log must automatically prune to <= 200 regular files! */
         CronJob cj;
         memset(&cj, 0, sizeof(cj));
@@ -5737,7 +5742,7 @@ static void test_s41_5yr_hardening(void) {
         cj.enabled = true; cj.read_only = true; cj.timeout_sec = 10;
         CHECK(cron_add(chome, &cj, cerr, sizeof(cerr)), "S41: add rot-job");
         Buf rout; buf_init(&rout);
-        CHECK(cron_run_job(chome, "rot-job", "/bin/true", NULL, &rout, cerr, sizeof(cerr)), "S41: run rot-job");
+        CHECK(cron_run_job(chome, "rot-job", ok_bin, NULL, &rout, cerr, sizeof(cerr)), "S41: run rot-job");
         buf_free(&rout);
 
         size_t rem_files = 0;
@@ -5772,7 +5777,7 @@ static void test_s41_5yr_hardening(void) {
             snprintf(sj.id, sizeof(sj.id), "sym-job");
             CHECK(cron_add(chome, &sj, cerr, sizeof(cerr)), "S41: add sym-job");
             Buf sout; buf_init(&sout);
-            CHECK(cron_run_job(chome, "sym-job", "/bin/true", NULL, &sout, cerr, sizeof(cerr)), "S41: run sym-job");
+            CHECK(cron_run_job(chome, "sym-job", ok_bin, NULL, &sout, cerr, sizeof(cerr)), "S41: run sym-job");
             buf_free(&sout);
             size_t reg_left = 0;
             DIR *dp2 = opendir(j2dir);
@@ -5796,6 +5801,210 @@ static void test_s41_5yr_hardening(void) {
     g_pass++;
 }
 
+static void test_s42_trigram_index(void) {
+    char tmp[] = "/tmp/zaiq_s42_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp s42");
+    char repo[200], sdir[200], f1[260], f2[260];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(sdir, sizeof(sdir), "%s/store", tmp);
+    mkdir_p(repo); mkdir_p(sdir);
+    snprintf(f1, sizeof(f1), "%s/engine.c", repo);
+    snprintf(f2, sizeof(f2), "%s/worker.c", repo);
+    const char *s1 =
+        "struct HyperRingBuffer { int cap; };\n"
+        "int ZaiqSchedulerDispatch(int x) { return zaiq_ring_push_v2(x) + xy(x); }\n"
+        "int zaiq_ring_push_v2(int v) { return v * 2; }\n"
+        "int xy(int z) { return z + 1; }\n";
+    const char *s2 =
+        "int dispatch_batch_runner(int n) { return ZaiqSchedulerDispatch(n); }\n"
+        "int aaaaaa_repeat_tri(void) { return 0; }\n";
+    CHECK(atomic_write_file(f1, s1, strlen(s1)) && atomic_write_file(f2, s2, strlen(s2)),
+          "S42: write sample C files");
+
+    CodeGraph cg; codegraph_init(&cg);
+    CgBuildStats bs;
+    CHECK(codegraph_build(&cg, repo, sdir, false, NULL, &bs, NULL, 0), "S42: build v2 codegraph");
+    CHECK(cg.hdr && cg.hdr->version == CG_IDX_VERSION && cg.hdr->tri_post_count > 0 &&
+          cg.tri_off != NULL && cg.tri_post != NULL,
+          "S42: graph.idx v2 built with populated trigram index");
+
+    /* Parity check: trigram index vs brute-force linear scan across exact, prefix, substr, short, repeat, miss, kind */
+    CodeGraph lin = cg;
+    lin.tri_off = NULL;
+    lin.tri_post = NULL;
+    static const struct { const char *q; const char *kind; } QS[] = {
+        { "ZaiqSchedulerDispatch", NULL },
+        { "zaiqscheduler", NULL },
+        { "Ring_Push", NULL },
+        { "dispatch", "fn" },
+        { "HyperRing", "struct" },
+        { "aaaa", NULL },
+        { "xy", NULL },
+        { "z", NULL },
+        { "", NULL },
+        { "totally_absent_trigram_xyz", NULL },
+        { NULL, NULL }
+    };
+    Buf bt, bl; buf_init(&bt); buf_init(&bl);
+    bool all_parity = true;
+    for (int i = 0; QS[i].q != NULL; i++) {
+        buf_clear(&bt); buf_clear(&bl);
+        bool ok1 = codegraph_find(&cg, QS[i].q, QS[i].kind, 20u, true, &bt);
+        bool ok2 = codegraph_find(&lin, QS[i].q, QS[i].kind, 20u, true, &bl);
+        if (!ok1 || !ok2 || bt.len != bl.len || (bt.len > 0 && memcmp(bt.data, bl.data, bt.len) != 0)) {
+            fprintf(stderr, "S42 parity mismatch on q='%s'\n  tri=%s\n  lin=%s\n",
+                    QS[i].q, bt.data ? bt.data : "", bl.data ? bl.data : "");
+            all_parity = false;
+        }
+    }
+    CHECK(all_parity, "S42: 100% bit-for-bit parity between v2 trigram index and linear scan");
+
+    /* codegraph_refs trigram acceleration (exact + substring fallback) */
+    buf_clear(&bt);
+    CHECK(codegraph_refs(&cg, "ZaiqSchedulerDispatch", 1, true, &bt) &&
+          strstr(bt.data, "dispatch_batch_runner") != NULL,
+          "S42: codegraph_refs exact via trigram finds caller");
+    buf_clear(&bt);
+    CHECK(codegraph_refs(&cg, "ring_push", 1, true, &bt) &&
+          strstr(bt.data, "ZaiqSchedulerDispatch") != NULL,
+          "S42: codegraph_refs substring via trigram finds caller");
+
+    /* Read-only in-memory build ALSO populates & validates trigram index without touching disk */
+    {
+        char ro_store[220], ro_idx[260];
+        snprintf(ro_store, sizeof(ro_store), "%s/ro_store", tmp);
+        snprintf(ro_idx, sizeof(ro_idx), "%s/graph.idx", ro_store);
+        CodeGraph rcg; codegraph_init(&rcg);
+        CHECK(codegraph_build(&rcg, repo, ro_store, true, NULL, NULL, NULL, 0) &&
+              rcg.tri_off != NULL && rcg.tri_post != NULL && access(ro_idx, F_OK) != 0,
+              "S42: --ro in-memory build populates trigram index with zero disk writes");
+        buf_clear(&bt);
+        CHECK(codegraph_find(&rcg, "HyperRingBuffer", NULL, 5u, true, &bt) &&
+              strstr(bt.data, "HyperRingBuffer") != NULL,
+              "S42: --ro in-memory trigram query succeeds");
+        codegraph_close(&rcg);
+    }
+
+    /* Corrupt v2 trigram index rejections (fail-closed) & v1 -> v2 transparent auto-rebuild via codegraph_ensure! */
+    char gpath[260];
+    snprintf(gpath, sizeof(gpath), "%s/graph.idx", sdir);
+    codegraph_close(&cg);
+    Buf orig; buf_init(&orig);
+    CHECK(read_file_all(gpath, &orig, 2u * 1024u * 1024u, NULL) && orig.len > sizeof(CgHeader),
+          "S42: read valid v2 graph.idx");
+
+    /* (a) Truncated inside trigram postings */
+    CHECK(atomic_write_file_mode(gpath, orig.data, orig.len - 4u, 0600) && !codegraph_open(&cg, sdir),
+          "S42: rejects truncated v2 trigram postings");
+
+    /* (b) Corrupted OOB symbol ID inside trigram postings */
+    {
+        uint8_t *bad = (uint8_t *)malloc(orig.len);
+        CHECK(bad != NULL, "S42: alloc bad copy");
+        memcpy(bad, orig.data, orig.len);
+        uint32_t oob = 999999u;
+        memcpy(bad + orig.len - sizeof(uint32_t), &oob, sizeof(uint32_t));
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: rejects OOB sym_idx in trigram postings");
+
+        /* (c1) Oversized tri_post_count */
+        memcpy(bad, orig.data, orig.len);
+        CgHeader *bh = (CgHeader *)bad;
+        uint64_t tri_dir_off = (sizeof(CgHeader) +
+                                (uint64_t)bh->file_count * sizeof(CgFileRec) +
+                                (uint64_t)bh->sym_count * sizeof(CgSymRec) +
+                                (uint64_t)bh->edge_count * sizeof(CgEdgeRec) + 7ULL) & ~7ULL;
+        uint64_t tri_post_off = tri_dir_off + (uint64_t)(CG_TRI_BUCKETS + 1u) * sizeof(uint32_t);
+        bh->tri_post_count = CG_MAX_TRI_POSTINGS + 1u;
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: rejects oversized tri_post_count");
+
+        /* (c2) Non-zero tri_off[0] */
+        memcpy(bad, orig.data, orig.len);
+        uint32_t nz = 1u;
+        memcpy(bad + tri_dir_off, &nz, sizeof(uint32_t));
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: rejects non-zero tri_off[0]");
+
+        /* (c3) tri_off[CG_TRI_BUCKETS] != tri_post_count mismatch */
+        memcpy(bad, orig.data, orig.len);
+        bh = (CgHeader *)bad;
+        uint32_t bad_end = bh->tri_post_count > 0 ? bh->tri_post_count - 1u : 1u;
+        memcpy(bad + tri_dir_off + (size_t)CG_TRI_BUCKETS * sizeof(uint32_t), &bad_end, sizeof(uint32_t));
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: rejects tri_off[CG_TRI_BUCKETS] != tri_post_count");
+
+        /* (c4) Non-monotonic tri_off */
+        memcpy(bad, orig.data, orig.len);
+        uint32_t nonmono[2] = { 1u, 0u };
+        memcpy(bad + tri_dir_off + sizeof(uint32_t), nonmono, sizeof(nonmono));
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: rejects non-monotonic tri_off");
+
+        /* (c5) Duplicate / non-strictly-ascending postings inside a populated bucket */
+        memcpy(bad, orig.data, orig.len);
+        {
+            uint32_t *toff = (uint32_t *)(bad + tri_dir_off);
+            uint32_t *tpost = (uint32_t *)(bad + tri_post_off);
+            bool mutated_dup = false;
+            for (uint32_t b = 0; b < CG_TRI_BUCKETS; b++) {
+                if (toff[b + 1u] - toff[b] >= 2u) {
+                    tpost[toff[b] + 1u] = tpost[toff[b]];
+                    mutated_dup = true;
+                    break;
+                }
+            }
+            CHECK(mutated_dup && atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+                  "S42: rejects duplicate / non-strictly-ascending postings in bucket");
+        }
+
+        /* (c6) sym_count == 0 with tri_post_count > 0 */
+        {
+            CgHeader zhdr;
+            memset(&zhdr, 0, sizeof(zhdr));
+            zhdr.magic = CG_IDX_MAGIC;
+            zhdr.version = CG_IDX_VERSION;
+            zhdr.tri_post_count = 1u;
+            CHECK(atomic_write_file_mode(gpath, &zhdr, sizeof(zhdr), 0600) && !codegraph_open(&cg, sdir),
+                  "S42: rejects sym_count==0 with tri_post_count>0");
+        }
+
+        /* (c7) Valid v2 image with tri_post_count == 0 (graceful OOM/overflow fallback) opens & queries via linear scan */
+        {
+            memcpy(bad, orig.data, orig.len);
+            bh = (CgHeader *)bad;
+            bh->tri_post_count = 0u;
+            size_t no_tri_len = (size_t)tri_dir_off;
+            CHECK(atomic_write_file_mode(gpath, bad, no_tri_len, 0600) && codegraph_open(&cg, sdir) &&
+                  cg.tri_off == NULL && cg.tri_post == NULL,
+                  "S42: valid v2 image with tri_post_count==0 opens cleanly");
+            buf_clear(&bt);
+            CHECK(codegraph_find(&cg, "ZaiqSchedulerDispatch", NULL, 5u, true, &bt) &&
+                  strstr(bt.data, "ZaiqSchedulerDispatch") != NULL,
+                  "S42: valid v2 tri_post_count==0 falls back cleanly to linear scan");
+            codegraph_close(&cg);
+        }
+
+        /* (d) Stale v1 header -> codegraph_open rejects, codegraph_ensure auto-rebuilds to v2! */
+        memcpy(bad, orig.data, orig.len);
+        bh = (CgHeader *)bad;
+        bh->version = 1u;
+        CHECK(atomic_write_file_mode(gpath, bad, orig.len, 0600) && !codegraph_open(&cg, sdir),
+              "S42: codegraph_open rejects legacy v1 graph.idx");
+        CHECK(codegraph_ensure(&cg, repo, sdir, false, NULL, NULL, 0) &&
+              cg.hdr && cg.hdr->version == CG_IDX_VERSION && cg.hdr->tri_post_count > 0,
+              "S42: codegraph_ensure transparently rebuilds v1 -> v2 with trigram index");
+        codegraph_close(&cg);
+        free(bad);
+    }
+
+    buf_free(&orig);
+    buf_free(&bt);
+    buf_free(&bl);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -5813,6 +6022,7 @@ int main(void) {
     test_codegraph_and_docs();
     test_multichat_and_desktop();
     test_s41_5yr_hardening();
+    test_s42_trigram_index();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

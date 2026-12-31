@@ -1,7 +1,7 @@
 #ifndef HARN_CORE_H
 #define HARN_CORE_H
 
-#define ZAIQ_VERSION "1.9.0"
+#define ZAIQ_VERSION "1.10.0"
 
 #include <pthread.h>
 #include <signal.h>
