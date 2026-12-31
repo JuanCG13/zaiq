@@ -29,9 +29,10 @@
 static const UiCmd ZAIQ_CMDS[] = {
     { "/goal",     "/goal <objective>", "Run autonomous loop with <=5K rolls",        true  },
     { "/agents",   "/agents <t1>|<t2>", "Run parallel isolated subagents (@m, --ro)", true  },
-    { "/search",   "/search <query>",   "Search public web (SearXNG/Brave/Tavily/DDG)", true },
-    { "/scrape",   "/scrape <url> [sel]","Fetch & extract clean Markdown + [S#]/B#",  true  },
+    { "/search",   "/search <query>",   "Zero-key federated C11 search + llms.txt",   true  },
+    { "/scrape",   "/scrape <url> [sel]","Fetch Markdown (auto JS SPA escalation)",    true  },
     { "/research", "/research <query>", "Parallel multi-source web research + [S#]",  true  },
+    { "/browser",  "/browser [cmd]",    "Native CDP micro-browser (status|install|open)", false },
     { "/sources",  "/sources [cmd]",    "Show or render grounded web citation ledger",false },
     { "/continue", "/continue",         "Continue from last step limit (/c)",         false },
     { "/compact",  "/compact",          "Roll history to fresh <=5K working memory",  false },
@@ -1583,8 +1584,15 @@ void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
         snprintf(raw, sizeof(raw), "%s::%s", sv, tl);
     } else if (strcmp(tool_name, "web_search") == 0 || strcmp(tool_name, "web_research") == 0) {
         snprintf(raw, sizeof(raw), "\"%s\"", json_get_str(v, "query", ""));
-    } else if (strcmp(tool_name, "web_scrape") == 0) {
+    } else if (strcmp(tool_name, "web_scrape") == 0 || strcmp(tool_name, "web_open") == 0) {
         snprintf(raw, sizeof(raw), "%s", json_get_str(v, "url", ""));
+    } else if (strcmp(tool_name, "web_act") == 0) {
+        const char *ac = json_get_str(v, "action", "");
+        const char *rf = json_get_str(v, "ref", "");
+        const char *tx = json_get_str(v, "text", "");
+        if (rf[0] && tx[0]) snprintf(raw, sizeof(raw), "%s %s \"%s\"", ac, rf, tx);
+        else if (rf[0]) snprintf(raw, sizeof(raw), "%s %s", ac, rf);
+        else snprintf(raw, sizeof(raw), "%s", ac);
     }
 
     size_t n = copy_single_line_utf8(dst, dst_cap, raw, strlen(raw));

@@ -17,9 +17,14 @@
 typedef struct {
     const char *store_dir;         /* e.g. ".zaiq" (for web_cache/ and web_sources.jsonl) */
     const char *searxng_url;       /* optional override; else SEARXNG_URL / ZAIQ_SEARXNG_URL */
+    const char *brave_key;         /* optional saved key; BRAVE_API_KEY env takes precedence */
+    const char *tavily_key;        /* optional saved key; TAVILY_API_KEY env takes precedence */
+    const char *browser_prefer;    /* optional: "auto"|"lightpanda"|"chrome"|"none" */
     int         timeout_sec;       /* default 15s (capped <= 45s) */
     uint32_t    search_ttl_sec;    /* default 900s */
     uint32_t    scrape_ttl_sec;    /* default 3600s */
+    bool        allow_browser;     /* default true: auto-escalate JS-only SPA shells to Tier-1 CDP */
+    bool        force_render;      /* default false: render directly in Tier-1 CDP micro-browser */
     bool        allow_private_net; /* false in production; true only in local loopback unit tests */
 } WebCfg;
 
@@ -109,7 +114,7 @@ bool web_detect_soft_block(int status, const char *title,
                            const char *extracted_md, size_t md_len,
                            char *reason_out, size_t reason_cap);
 
-/* Multi-backend search: engine = "auto"|"searxng"|"brave"|"tavily"|"ddg". */
+/* Multi-backend search: engine = "auto"|"native"|"searxng"|"brave"|"tavily"|"ddg"|"github"|"wiki"|"hn"|"so"|"news"|"arxiv". */
 bool web_search(const WebCfg *cfg, const char *query, const char *engine,
                 size_t limit, bool no_cache,
                 volatile sig_atomic_t *cancel_flag, WebSearchResult *res_out);

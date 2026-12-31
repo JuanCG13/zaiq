@@ -102,6 +102,8 @@ typedef struct {
     char custom_url[512];
     char custom_model[256];
     char custom_key_env[128];
+    char searxng_url[512];
+    char browser_prefer[32];
     char effort[16];
 } ExtUserPrefs;
 

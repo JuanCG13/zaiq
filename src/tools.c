@@ -20,7 +20,8 @@ bool tools_is_mutating(const char *name) {
     if (!name) return false;
     return strcmp(name, "write_atomic") == 0 ||
            strcmp(name, "shell_exec") == 0 ||
-           strcmp(name, "odd_log") == 0;
+           strcmp(name, "odd_log") == 0 ||
+           strcmp(name, "web_act") == 0;
 }
 
 void tools_schema_json_ext(Buf *out, bool include_goal_tools,
@@ -85,23 +86,25 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"offset\":{\"type\":\"integer\"},"
         "\"max_bytes\":{\"type\":\"integer\"}"
         "},\"required\":[\"id\"]}}},"
-
+    );
+    buf_append_str(out,
         "{\"type\":\"function\",\"function\":{\"name\":\"web_search\","
-        "\"description\":\"Search the public web (auto: SearXNG, Brave, Tavily, or built-in DuckDuckGo) with canonical URL dedup and TTL cache.\","
+        "\"description\":\"Search the web (auto: SearXNG/Brave/Tavily or zero-key native federated RRF+BM25+llms.txt over GitHub, StackOverflow, HN, Wikipedia, News, arXiv).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"query\":{\"type\":\"string\"},"
-        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"searxng\",\"brave\",\"tavily\",\"ddg\"]},"
+        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"native\",\"searxng\",\"brave\",\"tavily\",\"ddg\",\"github\",\"so\",\"hn\",\"wiki\",\"news\",\"arxiv\"]},"
         "\"limit\":{\"type\":\"integer\"},"
         "\"no_cache\":{\"type\":\"boolean\"}"
         "},\"required\":[\"query\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"web_scrape\","
-        "\"description\":\"Fetch a public web page (SSRF-hardened), extract clean Markdown + metadata + provenance [S#], auto-externalizing >2KB to B#.\","
+        "\"description\":\"Fetch a public web page (SSRF-hardened), auto-escalating JS SPAs to the CDP micro-browser, returning Markdown + [S#]/B#.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"url\":{\"type\":\"string\"},"
         "\"selector\":{\"type\":\"string\"},"
         "\"include_links\":{\"type\":\"boolean\"},"
         "\"allow_archive\":{\"type\":\"boolean\"},"
+        "\"render\":{\"type\":\"boolean\"},"
         "\"no_cache\":{\"type\":\"boolean\"}"
         "},\"required\":[\"url\"]}}},"
 
@@ -110,11 +113,31 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"query\":{\"type\":\"string\"},"
         "\"max_sources\":{\"type\":\"integer\"},"
-        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"searxng\",\"brave\",\"tavily\",\"ddg\"]},"
+        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"native\",\"searxng\",\"brave\",\"tavily\",\"ddg\",\"github\",\"so\",\"hn\",\"wiki\",\"news\",\"arxiv\"]},"
         "\"allow_archive\":{\"type\":\"boolean\"},"
         "\"no_cache\":{\"type\":\"boolean\"}"
-        "},\"required\":[\"query\"]}}}"
+        "},\"required\":[\"query\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"web_open\","
+        "\"description\":\"Open a public URL in the native C11 CDP micro-browser (Lightpanda or headless Chrome), returning compact @e# interactive elements + rendered Markdown + [S#].\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"url\":{\"type\":\"string\"},"
+        "\"wait_ms\":{\"type\":\"integer\"}"
+        "},\"required\":[\"url\"]}}}"
     );
+    if (!read_only) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"web_act\","
+            "\"description\":\"Interact with the active CDP micro-browser page (click/type/press using @e# refs, scroll, back, snapshot, close).\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"scroll\",\"back\",\"goto\",\"snapshot\",\"close\"]},"
+            "\"ref\":{\"type\":\"string\"},"
+            "\"text\":{\"type\":\"string\"},"
+            "\"url\":{\"type\":\"string\"},"
+            "\"wait_ms\":{\"type\":\"integer\"}"
+            "},\"required\":[\"action\"]}}}"
+        );
+    }
     if (!read_only) {
         buf_append_str(out,
             ",{\"type\":\"function\",\"function\":{\"name\":\"odd_log\","

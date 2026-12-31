@@ -1,4 +1,5 @@
 #include "web.h"
+#include "browser.h"
 #include "http.h"
 #include "json.h"
 
@@ -18,6 +19,14 @@
 #define WEB_DEFAULT_TAVILY_URL  "https://api.tavily.com/search"
 #define WEB_DEFAULT_WAYBACK_URL "https://archive.org/wayback/available"
 #define WEB_DEFAULT_JINA_URL    "https://r.jina.ai/"
+#define WEB_DEFAULT_GH_URL      "https://api.github.com/search/repositories"
+#define WEB_DEFAULT_SO_URL      "https://api.stackexchange.com/2.3/search/advanced"
+#define WEB_DEFAULT_HN_URL      "https://hn.algolia.com/api/v1/search"
+#define WEB_DEFAULT_WIKI_EN_URL "https://en.wikipedia.org/w/api.php"
+#define WEB_DEFAULT_WIKI_ES_URL "https://es.wikipedia.org/w/api.php"
+#define WEB_DEFAULT_GNEWS_URL   "https://news.google.com/rss/search"
+#define WEB_DEFAULT_ARXIV_URL   "https://export.arxiv.org/api/query"
+#define WEB_CB_COOLDOWN_SEC     600u
 #define WEB_HTML_MAX_DEPTH      256
 
 void web_cfg_init(WebCfg *cfg, const char *store_dir) {
@@ -27,6 +36,8 @@ void web_cfg_init(WebCfg *cfg, const char *store_dir) {
     cfg->timeout_sec = 15;
     cfg->search_ttl_sec = WEB_DEFAULT_SEARCH_TTL;
     cfg->scrape_ttl_sec = WEB_DEFAULT_SCRAPE_TTL;
+    cfg->allow_browser = true;
+    cfg->force_render = false;
     cfg->allow_private_net = false;
 }
 
@@ -1045,6 +1056,7 @@ bool web_detect_soft_block(int status, const char *title,
         (str_contains_ci(raw_html, "enable javascript") ||
          str_contains_ci(raw_html, "javascript is required") ||
          str_contains_ci(raw_html, "id=\"root\"") ||
+         str_contains_ci(raw_html, "id=\"app\"") ||
          str_contains_ci(raw_html, "id=\"__next\""))) {
         if (reason_out && reason_cap) {
             snprintf(reason_out, reason_cap, "JavaScript-only SPA shell (static HTML empty)");
@@ -1645,6 +1657,1009 @@ static bool search_ddg_html(const WebCfg *cfg, const char *query, size_t limit,
     return true;
 }
 
+/* ---- Native C11 Zero-Key Federated Metasearch (Official Open APIs + RRF + BM25-lite + CB + llms.txt) ---- */
+
+#define WEB_CB_MAX_ENGINES 12
+
+typedef struct {
+    char     name[24];
+    uint64_t until_unix;
+} WebCbEntry;
+
+typedef struct {
+    WebCbEntry entries[WEB_CB_MAX_ENGINES];
+    size_t     count;
+} WebCbTable;
+
+static bool web_cb_path(const char *store_dir, char *out, size_t cap) {
+    if (!store_dir || !store_dir[0]) return false;
+    char dir[4096];
+    if (!path_join(dir, sizeof(dir), store_dir, "web_cache")) return false;
+    struct stat st;
+    if (lstat(dir, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) return false;
+    } else {
+        if (!mkdir_p(dir)) return false;
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    }
+    return path_join(out, cap, dir, "cb.json");
+}
+
+static void web_cb_load(const char *store_dir, WebCbTable *tb) {
+    memset(tb, 0, sizeof(*tb));
+    char p[4096];
+    if (!web_cb_path(store_dir, p, sizeof(p))) return;
+    Buf raw;
+    buf_init(&raw);
+    bool trunc = false;
+    if (!read_regular_nofollow(p, &raw, 32768u, &trunc) || trunc || raw.len == 0) {
+        buf_free(&raw);
+        return;
+    }
+    uint64_t now = now_unix_sec();
+    Arena a;
+    arena_init(&a, 4096u);
+    const JsonVal *root = json_parse(raw.data, raw.len, &a, NULL);
+    const JsonVal *arr = root ? json_get(root, "open") : NULL;
+    size_t n = json_arr_len(arr);
+    for (size_t i = 0; i < n && tb->count < WEB_CB_MAX_ENGINES; i++) {
+        const JsonVal *it = json_arr_get(arr, i);
+        const char *nm = json_get_str(it, "engine", "");
+        int64_t until = json_get_i64(it, "until", 0);
+        if (nm[0] && until > 0 && (uint64_t)until > now && (uint64_t)until <= now + 86400u) {
+            snprintf(tb->entries[tb->count].name, sizeof(tb->entries[0].name), "%s", nm);
+            tb->entries[tb->count].until_unix = (uint64_t)until;
+            tb->count++;
+        }
+    }
+    arena_free(&a);
+    buf_free(&raw);
+}
+
+static void web_cb_save(const char *store_dir, const WebCbTable *tb) {
+    char p[4096];
+    if (!web_cb_path(store_dir, p, sizeof(p))) return;
+    uint64_t now = now_unix_sec();
+    Buf out;
+    buf_init(&out);
+    buf_append_str(&out, "{\"open\":[");
+    bool first = true;
+    for (size_t i = 0; i < tb->count; i++) {
+        if (tb->entries[i].until_unix <= now) continue;
+        if (!first) buf_append_ch(&out, ',');
+        first = false;
+        buf_append_str(&out, "{\"engine\":");
+        buf_append_json_str(&out, tb->entries[i].name, strlen(tb->entries[i].name));
+        buf_append_f(&out, ",\"until\":%llu}", (unsigned long long)tb->entries[i].until_unix);
+    }
+    buf_append_str(&out, "]}\n");
+    (void)atomic_write_file_mode(p, out.data, out.len, 0600);
+    buf_free(&out);
+}
+
+static bool web_cb_is_open(const WebCbTable *tb, const char *engine) {
+    uint64_t now = now_unix_sec();
+    for (size_t i = 0; i < tb->count; i++) {
+        if (strcmp(tb->entries[i].name, engine) == 0 && tb->entries[i].until_unix > now) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void web_cb_trip(WebCbTable *tb, const char *engine) {
+    uint64_t until = now_unix_sec() + WEB_CB_COOLDOWN_SEC;
+    for (size_t i = 0; i < tb->count; i++) {
+        if (strcmp(tb->entries[i].name, engine) == 0) {
+            tb->entries[i].until_unix = until;
+            return;
+        }
+    }
+    if (tb->count < WEB_CB_MAX_ENGINES) {
+        snprintf(tb->entries[tb->count].name, sizeof(tb->entries[0].name), "%s", engine);
+        tb->entries[tb->count].until_unix = until;
+        tb->count++;
+    }
+}
+
+/* Tokenize query into lowercase keywords for BM25-lite lexical reranking. */
+#define WEB_MAX_QTERMS 12
+typedef struct {
+    char   terms[WEB_MAX_QTERMS][48];
+    size_t count;
+} QueryTerms;
+
+static bool is_stop_word(const char *w, size_t l) {
+    static const char *const STOP[] = {
+        "the", "and", "for", "with", "from", "that", "this", "what", "how",
+        "news", "today", "latest", "noticias", "hoy", "paper", "papers",
+        "de", "la", "el", "en", "los", "las", "del", "que", "por", "para", "con", "una", NULL
+    };
+    for (int i = 0; STOP[i]; i++) {
+        if (strlen(STOP[i]) == l && strcmp(STOP[i], w) == 0) return true;
+    }
+    return false;
+}
+
+static void tokenize_query_terms(const char *q, QueryTerms *qt) {
+    memset(qt, 0, sizeof(*qt));
+    if (!q) return;
+    const char *p = q;
+    while (*p && qt->count < WEB_MAX_QTERMS) {
+        while (*p && !(isalnum((unsigned char)*p) || *p == '_' || *p == '-' || *p == '.')) p++;
+        const char *s = p;
+        while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '-' || *p == '.')) p++;
+        size_t l = (size_t)(p - s);
+        if (l < 2u || l >= 48u) continue;
+        char w[48];
+        for (size_t i = 0; i < l; i++) w[i] = (char)tolower((unsigned char)s[i]);
+        w[l] = '\0';
+        if (is_stop_word(w, l)) continue;
+        bool dup = false;
+        for (size_t k = 0; k < qt->count; k++) {
+            if (strcmp(qt->terms[k], w) == 0) { dup = true; break; }
+        }
+        if (!dup) strcpy(qt->terms[qt->count++], w);
+    }
+}
+
+static int bm25_lite_score(const QueryTerms *qt, const char *title, const char *snippet, const char *url) {
+    if (!qt || qt->count == 0) return 0;
+    int score = 0;
+    size_t matched = 0;
+    for (size_t i = 0; i < qt->count; i++) {
+        const char *t = qt->terms[i];
+        bool in_t = title && title[0] && str_contains_ci(title, t);
+        bool in_s = snippet && snippet[0] && str_contains_ci(snippet, t);
+        bool in_u = url && url[0] && str_contains_ci(url, t);
+        if (in_t) score += 38;
+        if (in_s) score += 16;
+        if (in_u) score += 12;
+        if (in_t || in_s || in_u) matched++;
+    }
+    /* Full query coverage bonus (strongly rewards hits answering all query terms). */
+    if (matched == qt->count && qt->count >= 2u) score += 45;
+    return score;
+}
+
+static bool query_looks_spanish(const char *q) {
+    static const char *const ES[] = {
+        "como ", "que ", "cual ", "para ", "noticias ", "hoy", "precio ", "guia ", "tutorial ", "sobre ", NULL
+    };
+    for (int i = 0; ES[i]; i++) {
+        if (str_contains_ci(q, ES[i])) return true;
+    }
+    return false;
+}
+
+/* Official Zero-Key Adapter 1: GitHub Repositories Search API */
+static bool search_github(const WebCfg *cfg, const char *base_override, const char *gh_tok,
+                          const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                          WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0]) ? base_override : WEB_DEFAULT_GH_URL;
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&q=" : "?q=");
+    http_url_encode(query, strlen(query), &url);
+    buf_append_f(&url, "&per_page=%zu", limit > 10u ? 10u : limit);
+
+    char auth[512];
+    HttpHeader hdrs[2];
+    size_t nh = 0;
+    hdrs[nh].name = "Accept";
+    hdrs[nh].value = "application/vnd.github+json";
+    nh++;
+    if (gh_tok && gh_tok[0] && strlen(gh_tok) < 400u) {
+        snprintf(auth, sizeof(auth), "Bearer %s", gh_tok);
+        hdrs[nh].name = "Authorization";
+        hdrs[nh].value = auth;
+        nh++;
+    }
+
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.headers = hdrs;
+    gopts.n_headers = nh;
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 8 ? cfg->timeout_sec : 6;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    volatile unsigned char *ap = (volatile unsigned char *)auth;
+    for (size_t i = 0; i < sizeof(auth); i++) ap[i] = 0;
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "github failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 403 || gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "github HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "github HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    Arena a;
+    arena_init(&a, 32768u);
+    const JsonVal *root = json_parse(gresp.body.data, gresp.body.len, &a, NULL);
+    const JsonVal *items = root ? json_get(root, "items") : NULL;
+    size_t n = json_arr_len(items);
+    for (size_t i = 0; i < n && res->hit_count < limit; i++) {
+        const JsonVal *it = json_arr_get(items, i);
+        const char *fn = json_get_str(it, "full_name", "");
+        const char *hu = json_get_str(it, "html_url", "");
+        const char *ds = json_get_str(it, "description", "");
+        const char *lg = json_get_str(it, "language", "");
+        int64_t stars = json_get_i64(it, "stargazers_count", 0);
+        char snip[512];
+        snprintf(snip, sizeof(snip), "%s%s%s (%lld stars)",
+                 ds[0] ? ds : "GitHub repository",
+                 lg[0] ? " · " : "", lg[0] ? lg : "",
+                 (long long)stars);
+        add_search_hit(res, limit, fn, hu, snip, "github");
+    }
+    strcpy(res->engine_used, "github");
+    arena_free(&a);
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Official Zero-Key Adapter 2: StackExchange (StackOverflow) Search API */
+static bool search_stackexchange(const WebCfg *cfg, const char *base_override,
+                                 const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                                 WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0]) ? base_override : WEB_DEFAULT_SO_URL;
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&q=" : "?q=");
+    http_url_encode(query, strlen(query), &url);
+    buf_append_f(&url, "&site=stackoverflow&sort=relevance&pagesize=%zu", limit > 10u ? 10u : limit);
+
+    HttpHeader hdrs[1] = { { "Accept", "application/json" } };
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.headers = hdrs;
+    gopts.n_headers = 1;
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 8 ? cfg->timeout_sec : 6;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "stackexchange failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "stackexchange HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "stackexchange HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    Arena a;
+    arena_init(&a, 24576u);
+    const JsonVal *root = json_parse(gresp.body.data, gresp.body.len, &a, NULL);
+    const JsonVal *items = root ? json_get(root, "items") : NULL;
+    size_t n = json_arr_len(items);
+    for (size_t i = 0; i < n && res->hit_count < limit; i++) {
+        const JsonVal *it = json_arr_get(items, i);
+        const char *rt = json_get_str(it, "title", "");
+        const char *lk = json_get_str(it, "link", "");
+        int64_t sc = json_get_i64(it, "score", 0);
+        int64_t ac = json_get_i64(it, "answer_count", 0);
+        bool ans = json_get_bool(it, "is_answered", false);
+        Buf dec;
+        buf_init(&dec);
+        web_html_decode_entities(rt, strlen(rt), &dec);
+        char snip[256];
+        snprintf(snip, sizeof(snip), "StackOverflow · score %lld · %lld answers%s",
+                 (long long)sc, (long long)ac, ans ? " · answered" : "");
+        add_search_hit(res, limit, dec.data ? dec.data : rt, lk, snip, "stackoverflow");
+        buf_free(&dec);
+    }
+    strcpy(res->engine_used, "stackoverflow");
+    arena_free(&a);
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Official Zero-Key Adapter 3: Hacker News Algolia Search API */
+static bool search_hn_algolia(const WebCfg *cfg, const char *base_override,
+                              const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                              WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0]) ? base_override : WEB_DEFAULT_HN_URL;
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&query=" : "?query=");
+    http_url_encode(query, strlen(query), &url);
+    buf_append_f(&url, "&tags=story&hitsPerPage=%zu", limit > 10u ? 10u : limit);
+
+    HttpHeader hdrs[1] = { { "Accept", "application/json" } };
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.headers = hdrs;
+    gopts.n_headers = 1;
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 8 ? cfg->timeout_sec : 6;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "hn failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "hn HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "hn HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    Arena a;
+    arena_init(&a, 24576u);
+    const JsonVal *root = json_parse(gresp.body.data, gresp.body.len, &a, NULL);
+    const JsonVal *hits = root ? json_get(root, "hits") : NULL;
+    size_t n = json_arr_len(hits);
+    for (size_t i = 0; i < n && res->hit_count < limit; i++) {
+        const JsonVal *it = json_arr_get(hits, i);
+        const char *ti = json_get_str(it, "title", "");
+        const char *u = json_get_str(it, "url", "");
+        const char *oid = json_get_str(it, "objectID", "");
+        int64_t pts = json_get_i64(it, "points", 0);
+        int64_t cm = json_get_i64(it, "num_comments", 0);
+        char fallback_u[128];
+        if (!u[0] && oid[0]) {
+            snprintf(fallback_u, sizeof(fallback_u), "https://news.ycombinator.com/item?id=%s", oid);
+            u = fallback_u;
+        }
+        char snip[256];
+        snprintf(snip, sizeof(snip), "Hacker News · %lld points · %lld comments",
+                 (long long)pts, (long long)cm);
+        add_search_hit(res, limit, ti, u, snip, "hn");
+    }
+    strcpy(res->engine_used, "hn");
+    arena_free(&a);
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Official Zero-Key Adapter 4: Wikipedia OpenSearch API (EN/ES auto) */
+static bool search_wikipedia(const WebCfg *cfg, const char *base_override,
+                             const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                             WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0])
+        ? base_override
+        : (query_looks_spanish(query) ? WEB_DEFAULT_WIKI_ES_URL : WEB_DEFAULT_WIKI_EN_URL);
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&action=opensearch&format=json&search=" : "?action=opensearch&format=json&search=");
+    http_url_encode(query, strlen(query), &url);
+    buf_append_f(&url, "&limit=%zu", limit > 8u ? 8u : limit);
+
+    HttpHeader hdrs[1] = { { "Accept", "application/json" } };
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.headers = hdrs;
+    gopts.n_headers = 1;
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 8 ? cfg->timeout_sec : 6;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "wikipedia failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "wikipedia HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "wikipedia HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    /* OpenSearch JSON returns [query, [titles], [descriptions], [urls]]. */
+    Arena a;
+    arena_init(&a, 16384u);
+    const JsonVal *root = json_parse(gresp.body.data, gresp.body.len, &a, NULL);
+    if (root && root->type == JSON_ARR && json_arr_len(root) >= 4u) {
+        const JsonVal *titles = json_arr_get(root, 1);
+        const JsonVal *descs = json_arr_get(root, 2);
+        const JsonVal *urls = json_arr_get(root, 3);
+        size_t n = json_arr_len(urls);
+        for (size_t i = 0; i < n && res->hit_count < limit; i++) {
+            const JsonVal *tv = json_arr_get(titles, i);
+            const JsonVal *dv = json_arr_get(descs, i);
+            const JsonVal *uv = json_arr_get(urls, i);
+            const char *t = (tv && tv->type == JSON_STR) ? tv->u.str.ptr : "";
+            const char *d = (dv && dv->type == JSON_STR && dv->u.str.len > 0) ? dv->u.str.ptr : "Wikipedia reference article";
+            const char *u = (uv && uv->type == JSON_STR) ? uv->u.str.ptr : "";
+            add_search_hit(res, limit, t, u, d, "wikipedia");
+        }
+    }
+    strcpy(res->engine_used, "wikipedia");
+    arena_free(&a);
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Official Zero-Key Adapter 5: Google News RSS Search */
+static bool search_gnews_rss(const WebCfg *cfg, const char *base_override,
+                             const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                             WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0]) ? base_override : WEB_DEFAULT_GNEWS_URL;
+    bool es = query_looks_spanish(query);
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&q=" : "?q=");
+    http_url_encode(query, strlen(query), &url);
+    if (!base_override || !base_override[0]) {
+        buf_append_str(&url, es ? "&hl=es-419&gl=AR&ceid=AR:es-419" : "&hl=en-US&gl=US&ceid=US:en");
+    }
+
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 8 ? cfg->timeout_sec : 6;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "news failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "news HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "news HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    const char *p = gresp.body.data;
+    const char *end = gresp.body.data + gresp.body.len;
+    while (p < end && res->hit_count < limit) {
+        const char *it = (const char *)memmem(p, (size_t)(end - p), "<item>", 6u);
+        if (!it) break;
+        const char *ce = (const char *)memmem(it, (size_t)(end - it), "</item>", 7u);
+        if (!ce) break;
+        size_t slen = (size_t)(ce - it);
+        char t[256], l[1024], pd[64], src[128];
+        extract_xml_tag(it, slen, "title", t, sizeof(t));
+        extract_xml_tag(it, slen, "link", l, sizeof(l));
+        extract_xml_tag(it, slen, "pubDate", pd, sizeof(pd));
+        extract_xml_tag(it, slen, "source", src, sizeof(src));
+        char snip[320];
+        snprintf(snip, sizeof(snip), "%s%s%s",
+                 src[0] ? src : "News",
+                 pd[0] ? " · " : "", pd[0] ? pd : "");
+        add_search_hit(res, limit, t, l, snip, "news");
+        p = ce + 7;
+    }
+    strcpy(res->engine_used, "news");
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Official Zero-Key Adapter 6: arXiv Atom Search API */
+static bool search_arxiv(const WebCfg *cfg, const char *base_override,
+                         const char *query, size_t limit, volatile sig_atomic_t *cancel_flag,
+                         WebSearchResult *res, bool *trip_cb) {
+    const char *base = (base_override && base_override[0]) ? base_override : WEB_DEFAULT_ARXIV_URL;
+    Buf url;
+    buf_init(&url);
+    buf_append_str(&url, base);
+    buf_append_str(&url, strchr(base, '?') ? "&search_query=all:" : "?search_query=all:");
+    http_url_encode(query, strlen(query), &url);
+    buf_append_f(&url, "&max_results=%zu", limit > 8u ? 8u : limit);
+
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 9 ? cfg->timeout_sec : 7;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 2;
+
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    bool ok = http_get_ex(url.data, &gopts, cancel_flag, &gresp);
+    buf_free(&url);
+
+    if (!ok) {
+        snprintf(res->err, sizeof(res->err), "arxiv failed: %.160s", gresp.err);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status == 429 || gresp.status >= 500) {
+        if (trip_cb) *trip_cb = true;
+        snprintf(res->err, sizeof(res->err), "arxiv HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+    if (gresp.status < 200 || gresp.status >= 300 || !gresp.body.data) {
+        snprintf(res->err, sizeof(res->err), "arxiv HTTP %d", gresp.status);
+        http_get_resp_free(&gresp);
+        return false;
+    }
+
+    const char *p = gresp.body.data;
+    const char *end = gresp.body.data + gresp.body.len;
+    while (p < end && res->hit_count < limit) {
+        const char *en = (const char *)memmem(p, (size_t)(end - p), "<entry>", 7u);
+        if (!en) break;
+        const char *ce = (const char *)memmem(en, (size_t)(end - en), "</entry>", 8u);
+        if (!ce) break;
+        size_t slen = (size_t)(ce - en);
+        char t[256], idu[512], sum[400];
+        extract_xml_tag(en, slen, "title", t, sizeof(t));
+        extract_xml_tag(en, slen, "id", idu, sizeof(idu));
+        extract_xml_tag(en, slen, "summary", sum, sizeof(sum));
+        add_search_hit(res, limit, t, idu, sum, "arxiv");
+        p = ce + 8;
+    }
+    strcpy(res->engine_used, "arxiv");
+    http_get_resp_free(&gresp);
+    return true;
+}
+
+/* Site-Scoped Discovery: site:<domain> <query> via /llms.txt -> /sitemap.xml + BM25-lite */
+static bool parse_site_directive(const char *query, char *domain_out, size_t dcap,
+                                 char *rest_out, size_t rcap) {
+    if (!query) return false;
+    const char *st = strstr(query, "site:");
+    if (!st) return false;
+    if (st > query && !isspace((unsigned char)st[-1])) return false;
+    const char *ds = st + 5;
+    if (strncasecmp(ds, "https://", 8u) == 0) ds += 8;
+    else if (strncasecmp(ds, "http://", 7u) == 0) ds += 7;
+    const char *de = ds;
+    while (*de && !isspace((unsigned char)*de) && *de != '/') de++;
+    size_t dl = (size_t)(de - ds);
+    if (dl == 0 || dl >= dcap) return false;
+    for (size_t i = 0; i < dl; i++) {
+        unsigned char c = (unsigned char)ds[i];
+        if (!(isalnum(c) || c == '.' || c == '-' || c == ':')) return false;
+        domain_out[i] = (char)tolower(c);
+    }
+    domain_out[dl] = '\0';
+    if (domain_out[0] == '-' || domain_out[0] == '.') return false;
+
+    Buf rest;
+    buf_init(&rest);
+    if (st > query) buf_append(&rest, query, (size_t)(st - query));
+    const char *after = de;
+    while (*after && !isspace((unsigned char)*after)) after++;
+    while (*after && isspace((unsigned char)*after)) after++;
+    if (*after) {
+        if (rest.len > 0 && rest.data[rest.len - 1u] != ' ') buf_append_ch(&rest, ' ');
+        buf_append_str(&rest, after);
+    }
+    web_sanitize_line(rest.data ? rest.data : "", rest.len, rest_out, rcap);
+    buf_free(&rest);
+    return true;
+}
+
+typedef struct {
+    char title[256];
+    char url[1024];
+    char desc[384];
+    int  score;
+} SiteCand;
+
+static bool search_site_llms_or_sitemap(const WebCfg *cfg, const char *domain, const char *subquery,
+                                        size_t limit, volatile sig_atomic_t *cancel_flag,
+                                        WebSearchResult *res) {
+    const char *test_base = cfg->allow_private_net ? getenv("ZAIQ_SITE_BASE_URL") : NULL;
+    char base[512];
+    if (test_base && test_base[0]) {
+        snprintf(base, sizeof(base), "%s", test_base);
+    } else {
+        snprintf(base, sizeof(base), "https://%s", domain);
+    }
+
+    QueryTerms qt;
+    tokenize_query_terms(subquery, &qt);
+
+    HttpGetOpts gopts;
+    http_get_opts_init(&gopts);
+    gopts.timeout_sec = cfg->timeout_sec > 0 && cfg->timeout_sec < 5 ? cfg->timeout_sec : 4;
+    gopts.allow_private_net = cfg->allow_private_net;
+    gopts.max_redirects = 3;
+
+    SiteCand *cands = (SiteCand *)calloc(256u, sizeof(*cands));
+    if (!cands) return false;
+    size_t ncand = 0;
+    const char *src_tag = "llms.txt";
+
+    /* 1. Try /llms.txt first (standard AI-native documentation index). */
+    char u1[600];
+    snprintf(u1, sizeof(u1), "%s/llms.txt", base);
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    if (http_get_ex(u1, &gopts, cancel_flag, &gresp) &&
+        gresp.status >= 200 && gresp.status < 300 && gresp.body.data && gresp.body.len > 10u) {
+        const char *p = gresp.body.data;
+        const char *end = gresp.body.data + gresp.body.len;
+        while (p < end && ncand < 256u) {
+            const char *eol = (const char *)memchr(p, '\n', (size_t)(end - p));
+            size_t ll = eol ? (size_t)(eol - p) : (size_t)(end - p);
+            /* Match Markdown link: [Title](https://...): optional desc */
+            const char *lb = (const char *)memchr(p, '[', ll);
+            const char *rb = lb ? (const char *)memmem(lb, (size_t)((p + ll) - lb), "](", 2u) : NULL;
+            const char *rp = rb ? (const char *)memchr(rb + 2, ')', (size_t)((p + ll) - (rb + 2))) : NULL;
+            if (lb && rb && rp) {
+                char raw_u[1024], abs_u[1024];
+                size_t ul = (size_t)(rp - (rb + 2));
+                if (ul > 0 && ul < sizeof(raw_u)) {
+                    memcpy(raw_u, rb + 2, ul);
+                    raw_u[ul] = '\0';
+                    const char *rel_base = gresp.final_url[0] ? gresp.final_url : u1;
+                    if (http_resolve_relative_url(rel_base, raw_u, abs_u, sizeof(abs_u))) {
+                        SiteCand *c = &cands[ncand++];
+                        web_sanitize_line(lb + 1, (size_t)(rb - (lb + 1)), c->title, sizeof(c->title));
+                        web_sanitize_line(abs_u, strlen(abs_u), c->url, sizeof(c->url));
+                        const char *ds = rp + 1;
+                        while (ds < p + ll && (*ds == ':' || *ds == '-' || isspace((unsigned char)*ds))) ds++;
+                        if (ds < p + ll) web_sanitize_line(ds, (size_t)((p + ll) - ds), c->desc, sizeof(c->desc));
+                        c->score = 50 + bm25_lite_score(&qt, c->title, c->desc, c->url);
+                    }
+                }
+            }
+            p = eol ? (eol + 1) : end;
+        }
+    }
+    http_get_resp_free(&gresp);
+
+    /* 2. Fallback to /sitemap.xml if /llms.txt yielded no entries. */
+    if (ncand == 0) {
+        src_tag = "sitemap";
+        snprintf(u1, sizeof(u1), "%s/sitemap.xml", base);
+        http_get_resp_init(&gresp);
+        if (http_get_ex(u1, &gopts, cancel_flag, &gresp) &&
+            gresp.status >= 200 && gresp.status < 300 && gresp.body.data && gresp.body.len > 20u) {
+            const char *p = gresp.body.data;
+            const char *end = gresp.body.data + gresp.body.len;
+            while (p < end && ncand < 256u) {
+                const char *ls = (const char *)memmem(p, (size_t)(end - p), "<loc>", 5u);
+                if (!ls) break;
+                const char *le = (const char *)memmem(ls + 5, (size_t)(end - (ls + 5)), "</loc>", 6u);
+                if (!le) break;
+                Buf dec_u;
+                buf_init(&dec_u);
+                web_html_decode_entities(ls + 5, (size_t)(le - (ls + 5)), &dec_u);
+                char raw_u[1024];
+                web_sanitize_line(dec_u.data ? dec_u.data : "", dec_u.len, raw_u, sizeof(raw_u));
+                buf_free(&dec_u);
+                if (is_http_scheme(raw_u)) {
+                    SiteCand *c = &cands[ncand++];
+                    snprintf(c->url, sizeof(c->url), "%s", raw_u);
+                    const char *slug = strrchr(raw_u, '/');
+                    const char *stitle = (slug && slug[1]) ? (slug + 1) : raw_u;
+                    copy_single_line_utf8(c->title, sizeof(c->title), stitle, strlen(stitle));
+                    snprintf(c->desc, sizeof(c->desc), "Sitemap entry on %s", domain);
+                    c->score = 30 + bm25_lite_score(&qt, c->title, c->desc, c->url);
+                }
+                p = le + 6;
+            }
+        }
+        http_get_resp_free(&gresp);
+    }
+
+    if (ncand == 0) {
+        free(cands);
+        return false;
+    }
+
+    /* Simple insertion sort descending by BM25-lite score (N <= 256). */
+    for (size_t i = 1; i < ncand; i++) {
+        SiteCand key = cands[i];
+        size_t j = i;
+        while (j > 0 && cands[j - 1u].score < key.score) {
+            cands[j] = cands[j - 1u];
+            j--;
+        }
+        cands[j] = key;
+    }
+
+    for (size_t i = 0; i < ncand && res->hit_count < limit; i++) {
+        size_t before = res->hit_count;
+        add_search_hit(res, limit, cands[i].title, cands[i].url, cands[i].desc, src_tag);
+        if (res->hit_count > before) res->hits[res->hit_count - 1u].rank_score = cands[i].score;
+    }
+    snprintf(res->engine_used, sizeof(res->engine_used), "%s", src_tag);
+    free(cands);
+    return res->hit_count > 0;
+}
+
+typedef enum {
+    FED_GITHUB = 0,
+    FED_SO,
+    FED_HN,
+    FED_WIKI,
+    FED_NEWS,
+    FED_ARXIV
+} FedKind;
+
+typedef struct {
+    const WebCfg           *cfg;
+    FedKind                 kind;
+    const char             *name;
+    const char             *base_override;
+    const char             *gh_tok;
+    const char             *query;
+    size_t                  limit;
+    volatile sig_atomic_t  *cancel_flag;
+    WebSearchResult         out;
+    bool                    ok;
+    bool                    trip_cb;
+} FedJob;
+
+static void *fed_search_worker(void *arg) {
+    FedJob *j = (FedJob *)arg;
+    memset(&j->out, 0, sizeof(j->out));
+    j->ok = false;
+    j->trip_cb = false;
+    switch (j->kind) {
+        case FED_GITHUB: j->ok = search_github(j->cfg, j->base_override, j->gh_tok, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+        case FED_SO:     j->ok = search_stackexchange(j->cfg, j->base_override, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+        case FED_HN:     j->ok = search_hn_algolia(j->cfg, j->base_override, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+        case FED_WIKI:   j->ok = search_wikipedia(j->cfg, j->base_override, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+        case FED_NEWS:   j->ok = search_gnews_rss(j->cfg, j->base_override, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+        case FED_ARXIV:  j->ok = search_arxiv(j->cfg, j->base_override, j->query, j->limit, j->cancel_flag, &j->out, &j->trip_cb); break;
+    }
+    return NULL;
+}
+
+/* Deterministic intent classifier choosing the best <=4 zero-key official APIs for the query. */
+static size_t pick_federated_engines(const char *query, FedKind out_kinds[4]) {
+    if (str_contains_ci(query, "paper") || str_contains_ci(query, "arxiv") ||
+        str_contains_ci(query, "benchmark") || str_contains_ci(query, "theorem") ||
+        str_contains_ci(query, "quantization") || str_contains_ci(query, "transformer")) {
+        out_kinds[0] = FED_ARXIV;
+        out_kinds[1] = FED_GITHUB;
+        out_kinds[2] = FED_WIKI;
+        out_kinds[3] = FED_HN;
+        return 4u;
+    }
+    if (str_contains_ci(query, "news") || str_contains_ci(query, "noticias") ||
+        str_contains_ci(query, "today") || str_contains_ci(query, "hoy") ||
+        str_contains_ci(query, "latest") || str_contains_ci(query, "announced") ||
+        str_contains_ci(query, "precio") || str_contains_ci(query, "price")) {
+        out_kinds[0] = FED_NEWS;
+        out_kinds[1] = FED_HN;
+        out_kinds[2] = FED_WIKI;
+        out_kinds[3] = FED_GITHUB;
+        return 4u;
+    }
+    /* Default engineering/research mix: GitHub + StackOverflow + HN Algolia + Wikipedia. */
+    out_kinds[0] = FED_GITHUB;
+    out_kinds[1] = FED_SO;
+    out_kinds[2] = FED_HN;
+    out_kinds[3] = FED_WIKI;
+    return 4u;
+}
+
+static const char *fed_kind_name(FedKind k) {
+    switch (k) {
+        case FED_GITHUB: return "github";
+        case FED_SO:     return "stackoverflow";
+        case FED_HN:     return "hn";
+        case FED_WIKI:   return "wikipedia";
+        case FED_NEWS:   return "news";
+        case FED_ARXIV:  return "arxiv";
+    }
+    return "native";
+}
+
+static const char *fed_test_override(const WebCfg *cfg, FedKind k) {
+    if (!cfg->allow_private_net) return NULL;
+    switch (k) {
+        case FED_GITHUB: return getenv("ZAIQ_GH_URL");
+        case FED_SO:     return getenv("ZAIQ_SO_URL");
+        case FED_HN:     return getenv("ZAIQ_HN_URL");
+        case FED_WIKI:   return getenv("ZAIQ_WIKI_URL");
+        case FED_NEWS:   return getenv("ZAIQ_GNEWS_URL");
+        case FED_ARXIV:  return getenv("ZAIQ_ARXIV_URL");
+    }
+    return NULL;
+}
+
+static bool search_native_federated(const WebCfg *cfg, const char *query, size_t limit,
+                                    volatile sig_atomic_t *cancel_flag, WebSearchResult *res) {
+    /* 1. Handle site:<domain> <query> via zero-key /llms.txt -> /sitemap.xml first. */
+    char sdom[256], srest[512];
+    if (parse_site_directive(query, sdom, sizeof(sdom), srest, sizeof(srest))) {
+        if (search_site_llms_or_sitemap(cfg, sdom, srest, limit, cancel_flag, res)) {
+            return true;
+        }
+        snprintf(res->err, sizeof(res->err),
+                 "no /llms.txt or /sitemap.xml found on '%.80s' (configure SEARXNG_URL, BRAVE_API_KEY, or TAVILY_API_KEY for full site: search)",
+                 sdom);
+        return false;
+    }
+
+    WebCbTable cb;
+    web_cb_load(cfg->store_dir, &cb);
+
+    FedKind kinds[4];
+    size_t nk = pick_federated_engines(query, kinds);
+
+    /* Read env vars on parent thread before spawning workers (POSIX thread-safe). */
+    const char *gh_tok = getenv("GITHUB_TOKEN");
+
+    FedJob jobs[4];
+    size_t nj = 0;
+    for (size_t i = 0; i < nk; i++) {
+        const char *nm = fed_kind_name(kinds[i]);
+        if (web_cb_is_open(&cb, nm)) continue;
+        memset(&jobs[nj], 0, sizeof(jobs[nj]));
+        jobs[nj].cfg = cfg;
+        jobs[nj].kind = kinds[i];
+        jobs[nj].name = nm;
+        jobs[nj].base_override = fed_test_override(cfg, kinds[i]);
+        jobs[nj].gh_tok = (kinds[i] == FED_GITHUB) ? gh_tok : NULL;
+        jobs[nj].query = query;
+        jobs[nj].limit = limit > 6u ? limit : 6u;
+        jobs[nj].cancel_flag = cancel_flag;
+        nj++;
+    }
+    /* If all circuit breakers were open, retry the primary two so the engine can recover. */
+    if (nj == 0) {
+        for (size_t i = 0; i < nk && nj < 2u; i++) {
+            memset(&jobs[nj], 0, sizeof(jobs[nj]));
+            jobs[nj].cfg = cfg;
+            jobs[nj].kind = kinds[i];
+            jobs[nj].name = fed_kind_name(kinds[i]);
+            jobs[nj].base_override = fed_test_override(cfg, kinds[i]);
+            jobs[nj].gh_tok = (kinds[i] == FED_GITHUB) ? gh_tok : NULL;
+            jobs[nj].query = query;
+            jobs[nj].limit = limit > 6u ? limit : 6u;
+            jobs[nj].cancel_flag = cancel_flag;
+            nj++;
+        }
+    }
+
+    pthread_t thrs[4];
+    bool started[4] = { false, false, false, false };
+    for (size_t i = 0; i < nj; i++) {
+        if (pthread_create(&thrs[i], NULL, fed_search_worker, &jobs[i]) == 0) {
+            started[i] = true;
+        } else {
+            fed_search_worker(&jobs[i]);
+        }
+    }
+    for (size_t i = 0; i < nj; i++) {
+        if (started[i]) pthread_join(thrs[i], NULL);
+    }
+
+    bool cb_dirty = false;
+    size_t ok_adapters = 0;
+    for (size_t i = 0; i < nj; i++) {
+        if (jobs[i].trip_cb) { web_cb_trip(&cb, jobs[i].name); cb_dirty = true; }
+        if (jobs[i].ok) ok_adapters++;
+    }
+    if (cb_dirty) web_cb_save(cfg->store_dir, &cb);
+
+    /* Reciprocal Rank Fusion (RRF, k=60) + BM25-lite lexical reranking across all adapters. */
+    WebSearchHit pool[WEB_MAX_SEARCH_HITS * 4u];
+    size_t npool = 0;
+    QueryTerms qt;
+    tokenize_query_terms(query, &qt);
+
+    for (size_t j = 0; j < nj; j++) {
+        if (!jobs[j].ok) continue;
+        for (size_t r = 0; r < jobs[j].out.hit_count; r++) {
+            const WebSearchHit *h = &jobs[j].out.hits[r];
+            int rrf_pts = (int)(6000u / (60u + (r + 1u))); /* fixed-point RRF * 6000 */
+            int existing = -1;
+            for (size_t p = 0; p < npool; p++) {
+                if (strcmp(pool[p].canonical_url, h->canonical_url) == 0) {
+                    existing = (int)p;
+                    break;
+                }
+            }
+            if (existing >= 0) {
+                /* Multi-engine consensus boost! */
+                pool[existing].rank_score += rrf_pts + 30;
+                if (strlen(pool[existing].engine) + strlen(h->engine) + 2u < sizeof(pool[existing].engine) &&
+                    !str_contains_ci(pool[existing].engine, h->engine)) {
+                    strcat(pool[existing].engine, "+");
+                    strcat(pool[existing].engine, h->engine);
+                }
+            } else if (npool < WEB_MAX_SEARCH_HITS * 4u) {
+                pool[npool] = *h;
+                int bm = bm25_lite_score(&qt, h->title, h->snippet, h->url);
+                int dom = score_source_domain(h->domain, h->canonical_url);
+                int intent_boost = 0;
+                if (kinds[0] == FED_NEWS && jobs[j].kind == FED_NEWS) intent_boost = 110;
+                else if (kinds[0] == FED_ARXIV && jobs[j].kind == FED_ARXIV) intent_boost = 75;
+                pool[npool].rank_score = rrf_pts + bm + (dom / 2) + intent_boost;
+                npool++;
+            }
+        }
+    }
+
+    if (npool == 0) {
+        if (ok_adapters == 0) {
+            snprintf(res->err, sizeof(res->err),
+                     "native federated search failed across %zu sources (check network or configure SEARXNG_URL / BRAVE_API_KEY / TAVILY_API_KEY)",
+                     nj);
+            return false;
+        }
+        strcpy(res->engine_used, "native");
+        return true;
+    }
+
+    /* Sort fused pool descending by RRF + BM25-lite score. */
+    for (size_t i = 1; i < npool; i++) {
+        WebSearchHit key = pool[i];
+        size_t j = i;
+        while (j > 0 && pool[j - 1u].rank_score < key.rank_score) {
+            pool[j] = pool[j - 1u];
+            j--;
+        }
+        pool[j] = key;
+    }
+
+    size_t take = npool > limit ? limit : npool;
+    if (take > WEB_MAX_SEARCH_HITS) take = WEB_MAX_SEARCH_HITS;
+    for (size_t i = 0; i < take; i++) res->hits[i] = pool[i];
+    res->hit_count = take;
+    strcpy(res->engine_used, "native");
+    return true;
+}
+
 bool web_search(const WebCfg *cfg_in, const char *query, const char *engine,
                 size_t limit, bool no_cache,
                 volatile sig_atomic_t *cancel_flag, WebSearchResult *res_out) {
@@ -1664,21 +2679,28 @@ bool web_search(const WebCfg *cfg_in, const char *query, const char *engine,
     web_sanitize_line(query, strlen(query), res_out->query, sizeof(res_out->query));
     const char *eng = (engine && engine[0]) ? engine : "auto";
 
-    const char *sx_url = (cfg.searxng_url && cfg.searxng_url[0]) ? cfg.searxng_url : getenv("SEARXNG_URL");
+    const char *sx_url = getenv("SEARXNG_URL");
     if (!sx_url || !sx_url[0]) sx_url = getenv("ZAIQ_SEARXNG_URL");
+    if (!sx_url || !sx_url[0]) sx_url = cfg.searxng_url;
     const char *brave_key = getenv("BRAVE_API_KEY");
+    if (!brave_key || !brave_key[0]) brave_key = cfg.brave_key;
     const char *tavily_key = getenv("TAVILY_API_KEY");
+    if (!tavily_key || !tavily_key[0]) tavily_key = cfg.tavily_key;
+
+    char sdom_chk[256], srest_chk[512];
+    bool has_site = parse_site_directive(res_out->query, sdom_chk, sizeof(sdom_chk), srest_chk, sizeof(srest_chk));
 
     const char *chosen = eng;
     if (strcasecmp(eng, "auto") == 0) {
-        if (sx_url && sx_url[0]) chosen = "searxng";
+        if (has_site) chosen = "native";
+        else if (sx_url && sx_url[0]) chosen = "searxng";
         else if (brave_key && brave_key[0]) chosen = "brave";
         else if (tavily_key && tavily_key[0]) chosen = "tavily";
-        else chosen = "ddg";
+        else chosen = "native";
     }
 
     char ckey[640];
-    snprintf(ckey, sizeof(ckey), "v1|%s|%zu|%s", chosen, limit, res_out->query);
+    snprintf(ckey, sizeof(ckey), "v2|%s|%zu|%s", chosen, limit, res_out->query);
     uint64_t kh = fnv1a64(ckey, strlen(ckey));
 
     uint64_t t0 = now_mono_ns();
@@ -1688,18 +2710,27 @@ bool web_search(const WebCfg *cfg_in, const char *query, const char *engine,
     }
 
     bool ok = false;
-    if (strcasecmp(chosen, "searxng") == 0) {
+    bool dummy_cb = false;
+    if (strcasecmp(chosen, "native") == 0) {
+        ok = search_native_federated(&cfg, res_out->query, limit, cancel_flag, res_out);
+        if (!ok && has_site && strcasecmp(eng, "auto") == 0) {
+            /* If site: /llms.txt failed, fall back to configured full-web engine if present. */
+            if (sx_url && sx_url[0]) { res_out->err[0] = '\0'; ok = search_searxng(&cfg, sx_url, res_out->query, limit, cancel_flag, res_out); }
+            else if (brave_key && brave_key[0]) { res_out->err[0] = '\0'; ok = search_brave(&cfg, brave_key, res_out->query, limit, cancel_flag, res_out); }
+            else if (tavily_key && tavily_key[0]) { res_out->err[0] = '\0'; ok = search_tavily(&cfg, tavily_key, res_out->query, limit, cancel_flag, res_out); }
+        }
+    } else if (strcasecmp(chosen, "searxng") == 0) {
         if (!sx_url || !sx_url[0]) {
             snprintf(res_out->err, sizeof(res_out->err), "SEARXNG_URL not configured");
             return false;
         }
         ok = search_searxng(&cfg, sx_url, res_out->query, limit, cancel_flag, res_out);
         if (!ok && strcasecmp(eng, "auto") == 0) {
-            /* Auto-cascade to next configured backend if local SearXNG is offline. */
+            /* Auto-cascade cleanly to next backend -> native zero-key engine. */
             res_out->err[0] = '\0';
             if (brave_key && brave_key[0]) ok = search_brave(&cfg, brave_key, res_out->query, limit, cancel_flag, res_out);
             else if (tavily_key && tavily_key[0]) ok = search_tavily(&cfg, tavily_key, res_out->query, limit, cancel_flag, res_out);
-            else ok = search_ddg_html(&cfg, res_out->query, limit, cancel_flag, res_out);
+            else ok = search_native_federated(&cfg, res_out->query, limit, cancel_flag, res_out);
         }
     } else if (strcasecmp(chosen, "brave") == 0) {
         if (!brave_key || !brave_key[0]) {
@@ -1715,9 +2746,27 @@ bool web_search(const WebCfg *cfg_in, const char *query, const char *engine,
         ok = search_tavily(&cfg, tavily_key, res_out->query, limit, cancel_flag, res_out);
     } else if (strcasecmp(chosen, "ddg") == 0 || strcasecmp(chosen, "duckduckgo") == 0) {
         ok = search_ddg_html(&cfg, res_out->query, limit, cancel_flag, res_out);
+    } else if (strcasecmp(chosen, "github") == 0 || strcasecmp(chosen, "gh") == 0) {
+        ok = search_github(&cfg, fed_test_override(&cfg, FED_GITHUB), getenv("GITHUB_TOKEN"),
+                           res_out->query, limit, cancel_flag, res_out, &dummy_cb);
+    } else if (strcasecmp(chosen, "so") == 0 || strcasecmp(chosen, "stackoverflow") == 0) {
+        ok = search_stackexchange(&cfg, fed_test_override(&cfg, FED_SO),
+                                  res_out->query, limit, cancel_flag, res_out, &dummy_cb);
+    } else if (strcasecmp(chosen, "hn") == 0) {
+        ok = search_hn_algolia(&cfg, fed_test_override(&cfg, FED_HN),
+                               res_out->query, limit, cancel_flag, res_out, &dummy_cb);
+    } else if (strcasecmp(chosen, "wiki") == 0 || strcasecmp(chosen, "wikipedia") == 0) {
+        ok = search_wikipedia(&cfg, fed_test_override(&cfg, FED_WIKI),
+                              res_out->query, limit, cancel_flag, res_out, &dummy_cb);
+    } else if (strcasecmp(chosen, "news") == 0) {
+        ok = search_gnews_rss(&cfg, fed_test_override(&cfg, FED_NEWS),
+                              res_out->query, limit, cancel_flag, res_out, &dummy_cb);
+    } else if (strcasecmp(chosen, "arxiv") == 0) {
+        ok = search_arxiv(&cfg, fed_test_override(&cfg, FED_ARXIV),
+                          res_out->query, limit, cancel_flag, res_out, &dummy_cb);
     } else {
         snprintf(res_out->err, sizeof(res_out->err),
-                 "unknown search engine '%s' (use auto|searxng|brave|tavily|ddg)", eng);
+                 "unknown search engine '%s' (use auto|native|searxng|brave|tavily|ddg|github|so|hn|wiki|news|arxiv)", eng);
         return false;
     }
 
@@ -1939,13 +2988,56 @@ bool web_scrape(const WebCfg *cfg_in, const char *url, const char *selector,
     }
 
     char ckey[1280];
-    snprintf(ckey, sizeof(ckey), "v1|%s|%s|%d",
-             res_out->canonical_url, selector ? selector : "", include_links ? 1 : 0);
+    snprintf(ckey, sizeof(ckey), cfg.force_render ? "v1|%s|%s|%d|r" : "v1|%s|%s|%d",
+             res_out->canonical_url, selector ? selector : "",
+             include_links ? 1 : 0);
     uint64_t kh = fnv1a64(ckey, strlen(ckey));
 
     uint64_t t0 = now_mono_ns();
     if (!no_cache && scrape_cache_load(&cfg, kh, res_out)) {
         res_out->dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+        return true;
+    }
+
+    /* Explicit --render / force_render mode: render directly via Tier-1 CDP micro-browser. */
+    if (cfg.force_render) {
+        if (!cfg.allow_browser) {
+            snprintf(res_out->err, sizeof(res_out->err), "browser rendering disabled (--no-browser)");
+            return false;
+        }
+        BrowserSnapshot snap;
+        browser_snapshot_init(&snap);
+        if (!browser_fetch_rendered(url, cfg.browser_prefer, cfg.allow_private_net, 650, cancel_flag, &snap)) {
+            snprintf(res_out->err, sizeof(res_out->err), "%s", snap.err[0] ? snap.err : "micro-browser render failed");
+            browser_snapshot_free(&snap);
+            return false;
+        }
+        res_out->status = 200;
+        res_out->raw_bytes = snap.markdown.len;
+        web_sanitize_line(snap.url[0] ? snap.url : url, strlen(snap.url[0] ? snap.url : url),
+                          res_out->final_url, sizeof(res_out->final_url));
+        (void)web_canonicalize_url(res_out->final_url, res_out->canonical_url, sizeof(res_out->canonical_url));
+        web_sanitize_line(snap.title, strlen(snap.title), res_out->title, sizeof(res_out->title));
+        web_sanitize_line(snap.description, strlen(snap.description), res_out->description, sizeof(res_out->description));
+        snprintf(res_out->provenance, sizeof(res_out->provenance), "live (browser:%s)",
+                 snap.backend_name[0] ? snap.backend_name : "cdp");
+        if (snap.markdown.data && snap.markdown.len > 0) {
+            buf_append(&res_out->markdown, snap.markdown.data, snap.markdown.len);
+        }
+        res_out->content_hash = fnv1a64(res_out->markdown.data ? res_out->markdown.data : "", res_out->markdown.len);
+        res_out->blocked = snap.blocked;
+        snprintf(res_out->block_reason, sizeof(res_out->block_reason), "%s", snap.block_reason);
+        if (include_links) {
+            for (size_t i = 0; i < snap.elem_count && res_out->link_count < WEB_MAX_LINKS; i++) {
+                if (snap.elems[i].href[0]) {
+                    record_unique_link(res_out->links, WEB_MAX_LINKS, &res_out->link_count,
+                                       snap.elems[i].href, snap.elems[i].name);
+                }
+            }
+        }
+        res_out->dt_ms = (now_mono_ns() - t0) / 1000000ULL;
+        browser_snapshot_free(&snap);
+        if (!res_out->blocked && res_out->markdown.len > 0) scrape_cache_save(&cfg, kh, res_out);
         return true;
     }
 
@@ -2016,6 +3108,41 @@ bool web_scrape(const WebCfg *cfg_in, const char *url, const char *selector,
                                           res_out->markdown.data ? res_out->markdown.data : "",
                                           res_out->markdown.len,
                                           res_out->block_reason, sizeof(res_out->block_reason));
+    /* Tier-0 -> Tier-1 automatic SPA escalation: ONLY for empty JS-only SPA shells (never CAPTCHA/WAF blocks). */
+    bool is_spa_shell = soft_blk && res_out->status >= 200 && res_out->status < 300 &&
+                        strstr(res_out->block_reason, "JavaScript-only SPA") != NULL;
+    if (is_spa_shell && cfg.allow_browser) {
+        BrowserSnapshot snap;
+        browser_snapshot_init(&snap);
+        if (browser_fetch_rendered(res_out->final_url, cfg.browser_prefer, cfg.allow_private_net,
+                                   650, cancel_flag, &snap) &&
+            !snap.blocked && snap.markdown.len >= 40u) {
+            soft_blk = false;
+            res_out->blocked = false;
+            res_out->block_reason[0] = '\0';
+            if (snap.url[0]) {
+                web_sanitize_line(snap.url, strlen(snap.url), res_out->final_url, sizeof(res_out->final_url));
+                (void)web_canonicalize_url(res_out->final_url, res_out->canonical_url, sizeof(res_out->canonical_url));
+            }
+            if (snap.title[0]) web_sanitize_line(snap.title, strlen(snap.title), res_out->title, sizeof(res_out->title));
+            if (snap.description[0]) web_sanitize_line(snap.description, strlen(snap.description), res_out->description, sizeof(res_out->description));
+            snprintf(res_out->provenance, sizeof(res_out->provenance), "live (browser:%s)",
+                     snap.backend_name[0] ? snap.backend_name : "cdp");
+            buf_clear(&res_out->markdown);
+            buf_append(&res_out->markdown, snap.markdown.data, snap.markdown.len);
+            res_out->content_hash = fnv1a64(res_out->markdown.data, res_out->markdown.len);
+            if (include_links) {
+                for (size_t i = 0; i < snap.elem_count && res_out->link_count < WEB_MAX_LINKS; i++) {
+                    if (snap.elems[i].href[0]) {
+                        record_unique_link(res_out->links, WEB_MAX_LINKS, &res_out->link_count,
+                                           snap.elems[i].href, snap.elems[i].name);
+                    }
+                }
+            }
+        }
+        browser_snapshot_free(&snap);
+    }
+
     if (soft_blk || res_out->status >= 400) {
         res_out->blocked = soft_blk;
         if (!res_out->block_reason[0] && res_out->status >= 400) {

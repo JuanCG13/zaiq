@@ -1,4 +1,5 @@
 #include "agy.h"
+#include "browser.h"
 #include "codex.h"
 #include "compact.h"
 #include "core.h"
@@ -446,9 +447,36 @@ typedef struct {
     bool         dirty_session;
     bool         recovered_interrupted;
     HarnImageList images;
-    ExtRegistry  ext;
-    McpPool      mcp;
+    ExtRegistry    ext;
+    McpPool        mcp;
+    BrowserSession browser;
 } RuntimeState;
+
+typedef struct {
+    ExtUserPrefs prefs;
+    char         brave_key[1024];
+    char         tavily_key[1024];
+} WebRuntimeSecrets;
+
+static void web_cfg_populate(const char *home_dir, const char *store_dir,
+                             WebRuntimeSecrets *sec, WebCfg *wcfg) {
+    memset(sec, 0, sizeof(*sec));
+    web_cfg_init(wcfg, store_dir);
+    (void)ext_prefs_load(home_dir, &sec->prefs);
+    if (sec->prefs.searxng_url[0]) wcfg->searxng_url = sec->prefs.searxng_url;
+    if (sec->prefs.browser_prefer[0]) wcfg->browser_prefer = sec->prefs.browser_prefer;
+    if (ext_secret_get(home_dir, "brave", sec->brave_key, sizeof(sec->brave_key))) {
+        wcfg->brave_key = sec->brave_key;
+    }
+    if (ext_secret_get(home_dir, "tavily", sec->tavily_key, sizeof(sec->tavily_key))) {
+        wcfg->tavily_key = sec->tavily_key;
+    }
+}
+
+static void web_secrets_wipe(WebRuntimeSecrets *sec) {
+    zero_secret_buf(sec->brave_key, sizeof(sec->brave_key));
+    zero_secret_buf(sec->tavily_key, sizeof(sec->tavily_key));
+}
 
 typedef enum {
     PROMPT_OK = 0,
@@ -692,10 +720,11 @@ static void print_usage(void) {
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
-        "  zaiq auth [status|set|clear|openai-device]     Configure API keys, custom URLs, or OpenAI login\n"
-        "  zaiq search <query> [--engine E] [--limit N]   Native C11 web search (SearXNG/Brave/Tavily/DDG)\n"
-        "  zaiq scrape <url> [--selector S] [--archive]   SSRF-safe HTML-to-Markdown scrape + [S#]/B#\n"
+        "  zaiq auth [status|set|search|clear|openai-device] Configure API keys, search keys, or OpenAI login\n"
+        "  zaiq search <query> [--engine E] [--limit N]   Native zero-key federated C11 search + llms.txt\n"
+        "  zaiq scrape <url> [--selector S] [--render]    SSRF-safe Markdown scrape (auto JS SPA escalation)\n"
         "  zaiq research <query> [--sources N] [--archive] Parallel multi-source grounded web research\n"
+        "  zaiq browser [status|install|open URL|close]   Native C11 CDP micro-browser (Lightpanda/Chrome)\n"
         "  zaiq sources [list|render|reset] [--dir D]     Inspect or render grounded [S#] citation ledger\n"
         "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
@@ -750,6 +779,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     turns_init(&rt->turns);
     agy_init(&rt->agy);
     codex_init(&rt->codex);
+    browser_session_init(&rt->browser);
     rt->provider = opts->provider;
     if (opts->url && opts->url[0]) {
         copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), opts->url, strlen(opts->url));
@@ -828,6 +858,7 @@ static void rt_close(RuntimeState *rt) {
     }
     agy_close(&rt->agy);
     codex_reset(&rt->codex);
+    browser_session_close(&rt->browser);
     mcp_free(&rt->mcp);
     ext_free(&rt->ext);
     image_list_clear(&rt->images);
@@ -1458,10 +1489,10 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                          "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
                          "For parallel isolated fan-out workers (<=6), you may run:\n"
                          "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
-                         "For fast native web search/scraping with grounded [S#] citations & B# blobs:\n"
-                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s\n"
+                         "For fast native zero-key web search, scraping, or JS micro-browser with grounded [S#] citations:\n"
+                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s  |  zaiq browser open \"<url>\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
             if (opts->read_only) {
                 buf_append_str(&wire,
                                "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
@@ -1903,10 +1934,10 @@ static PromptOutcome run_codex_prompt(RuntimeState *rt, const CliOpts *opts,
                          "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
                          "For parallel isolated fan-out workers (<=6), you may run:\n"
                          "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
-                         "For fast native web search/scraping with grounded [S#] citations & B# blobs:\n"
-                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s\n"
+                         "For fast native zero-key web search, scraping, or JS micro-browser with grounded [S#] citations:\n"
+                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s  |  zaiq browser open \"<url>\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
             if (opts->read_only) {
                 buf_append_str(&wire,
                                "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
@@ -2605,35 +2636,61 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                 ui_spinner_stop(&tool_sp);
             } else if (strcmp(tname, "web_search") == 0 ||
                        strcmp(tname, "web_scrape") == 0 ||
-                       strcmp(tname, "web_research") == 0) {
+                       strcmp(tname, "web_research") == 0 ||
+                       strcmp(tname, "web_open") == 0 ||
+                       strcmp(tname, "web_act") == 0) {
                 Arena wa;
                 arena_init(&wa, 4096u);
                 const JsonVal *av = json_parse(args ? args : "{}", alen, &wa, NULL);
-                WebCfg wcfg;
-                web_cfg_init(&wcfg, opts->dir);
-                if (strcmp(tname, "web_search") == 0) {
-                    const char *q = av ? json_get_str(av, "query", "") : "";
-                    const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
-                    int lim = av ? (int)json_get_i64(av, "limit", 8) : 8;
-                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
-                    web_tool_search(&wcfg, q, eng, lim > 0 ? (size_t)lim : 8u, nc, false,
-                                    &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
-                } else if (strcmp(tname, "web_scrape") == 0) {
+                if (strcmp(tname, "web_open") == 0) {
                     const char *u = av ? json_get_str(av, "url", "") : "";
-                    const char *sel = av ? json_get_str(av, "selector", NULL) : NULL;
-                    bool lnk = av ? json_get_bool(av, "include_links", false) : false;
-                    bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
-                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
-                    web_tool_scrape(&wcfg, u, sel, lnk, arc, nc, false,
-                                    &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
-                } else {
-                    const char *q = av ? json_get_str(av, "query", "") : "";
-                    const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
-                    int ms = av ? (int)json_get_i64(av, "max_sources", 4) : 4;
-                    bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
-                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
-                    web_tool_research(&wcfg, q, eng, ms > 0 ? (size_t)ms : 4u, arc, nc,
+                    int wms = av ? (int)json_get_i64(av, "wait_ms", 500) : 500;
+                    browser_tool_open(&rt->browser, opts->dir, u, wms, false,
                                       &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                } else if (strcmp(tname, "web_act") == 0) {
+                    if (opts->read_only) {
+                        buf_append_str(&tout, "error: web_act is disabled in read-only mode (--ro)");
+                        is_err = true;
+                    } else {
+                        const char *ac = av ? json_get_str(av, "action", "") : "";
+                        const char *rf = av ? json_get_str(av, "ref", NULL) : NULL;
+                        const char *tx = av ? json_get_str(av, "text", NULL) : NULL;
+                        const char *u  = av ? json_get_str(av, "url", NULL) : NULL;
+                        int wms = av ? (int)json_get_i64(av, "wait_ms", 350) : 350;
+                        browser_tool_act(&rt->browser, opts->dir, ac, rf, tx, u, wms, false,
+                                         &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                    }
+                } else {
+                    WebRuntimeSecrets wsec;
+                    WebCfg wcfg;
+                    web_cfg_populate(rt->ext.home_dir, opts->dir, &wsec, &wcfg);
+                    if (strcmp(tname, "web_search") == 0) {
+                        const char *q = av ? json_get_str(av, "query", "") : "";
+                        const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
+                        int lim = av ? (int)json_get_i64(av, "limit", 8) : 8;
+                        bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                        web_tool_search(&wcfg, q, eng, lim > 0 ? (size_t)lim : 8u, nc, false,
+                                        &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                    } else if (strcmp(tname, "web_scrape") == 0) {
+                        const char *u = av ? json_get_str(av, "url", "") : "";
+                        const char *sel = av ? json_get_str(av, "selector", NULL) : NULL;
+                        bool lnk = av ? json_get_bool(av, "include_links", false) : false;
+                        bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
+                        bool rnd = av ? json_get_bool(av, "render", false) : false;
+                        bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                        wcfg.force_render = rnd;
+                        web_tool_scrape(&wcfg, u, sel, lnk, arc, nc, false,
+                                        &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                    } else {
+                        const char *q = av ? json_get_str(av, "query", "") : "";
+                        const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
+                        int ms = av ? (int)json_get_i64(av, "max_sources", 4) : 4;
+                        bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
+                        bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                        web_tool_research(&wcfg, q, eng, ms > 0 ? (size_t)ms : 4u, arc, nc,
+                                          &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                    }
+                    web_secrets_wipe(&wsec);
                 }
                 arena_free(&wa);
                 ui_spinner_stop(&tool_sp);
@@ -3010,6 +3067,7 @@ static void apply_provider_switch_ex(RuntimeState *rt, const CliOpts *opts,
                                      bool had_prior) {
     agy_close(&rt->agy);
     codex_reset(&rt->codex);
+    browser_session_close(&rt->browser);
     rt->last_stats.total_tokens = 0;
     rt->provider = np;
     rt->key_env_explicit = false;
@@ -3144,7 +3202,42 @@ static void print_auth_status(const char *home_dir, ProviderKind active_prov,
     printf("  %-11s %-12s %s\n", "agy",
            bin_in_path(abin) ? "installed" : "not found",
            "Local CLI adapter");
+    /* Advisory 5: Display optional search API keys & SearXNG URL (masked). */
+    {
+        char skey[1024], smask[32];
+        const char *ebr = getenv("BRAVE_API_KEY");
+        bool has_br = (ebr && ebr[0]);
+        if (has_br) ext_secret_mask(ebr, smask, sizeof(smask));
+        else if (ext_secret_get(home_dir, "brave", skey, sizeof(skey))) {
+            has_br = true;
+            ext_secret_mask(skey, smask, sizeof(smask));
+            zero_secret_buf(skey, sizeof(skey));
+        } else strcpy(smask, "(not set)");
+        printf("  %-11s %-12s %-22s %s\n", "brave", smask,
+               (ebr && ebr[0]) ? "env:BRAVE_API_KEY" : (has_br ? "~/.zaiq/secrets.json" : "optional search"),
+               "zaiq auth search brave");
+
+        const char *etv = getenv("TAVILY_API_KEY");
+        bool has_tv = (etv && etv[0]);
+        if (has_tv) ext_secret_mask(etv, smask, sizeof(smask));
+        else if (ext_secret_get(home_dir, "tavily", skey, sizeof(skey))) {
+            has_tv = true;
+            ext_secret_mask(skey, smask, sizeof(smask));
+            zero_secret_buf(skey, sizeof(skey));
+        } else strcpy(smask, "(not set)");
+        printf("  %-11s %-12s %-22s %s\n", "tavily", smask,
+               (etv && etv[0]) ? "env:TAVILY_API_KEY" : (has_tv ? "~/.zaiq/secrets.json" : "optional search"),
+               "zaiq auth search tavily");
+
+        const char *esx = getenv("SEARXNG_URL");
+        const char *sx_val = (esx && esx[0]) ? esx : prefs.searxng_url;
+        printf("  %-11s %-12s %-22s %s\n", "searxng",
+               (sx_val && sx_val[0]) ? "configured" : "(not set)",
+               (esx && esx[0]) ? "env:SEARXNG_URL" : (prefs.searxng_url[0] ? "~/.zaiq/config.json" : "optional search"),
+               (sx_val && sx_val[0]) ? sx_val : "zaiq auth search searxng <url>");
+    }
     printf("Presets: groq, deepseek, together, fireworks, xai, mistral, ollama\n");
+    printf("Search:  zero-key native federation enabled by default (/auth search <brave|tavily|searxng>)\n");
 }
 
 static int cmd_chat(int argc, char **argv) {
@@ -3565,12 +3658,74 @@ static int cmd_chat(int argc, char **argv) {
                                  provider_name(rt.provider), rt.url_buf, rt.model_buf);
                         ui_info(&rt.ui, msg);
                     }
+                } else if (strncmp(arg, "search ", 7) == 0) {
+                    const char *sarg = arg + 7;
+                    while (*sarg == ' ' || *sarg == '\t') sarg++;
+                    char stype[32], sval[512];
+                    stype[0] = '\0'; sval[0] = '\0';
+                    size_t sl = 0;
+                    while (sarg[sl] && sarg[sl] != ' ' && sarg[sl] != '\t') sl++;
+                    if (sl > 0 && sl < sizeof(stype)) { memcpy(stype, sarg, sl); stype[sl] = '\0'; }
+                    const char *sp = sarg + sl;
+                    while (*sp == ' ' || *sp == '\t') sp++;
+                    if (*sp) copy_single_line_utf8(sval, sizeof(sval), sp, strlen(sp));
+                    if (strcasecmp(stype, "searxng") == 0) {
+                        ExtUserPrefs pr;
+                        (void)ext_prefs_load(rt.ext.home_dir, &pr);
+                        if (!sval[0] || strcasecmp(sval, "clear") == 0) {
+                            pr.searxng_url[0] = '\0';
+                            (void)ext_prefs_save(rt.ext.home_dir, &pr, NULL, 0);
+                            ui_info(&rt.ui, "cleared saved searxng_url (back to zero-key native search)");
+                        } else if (!http_is_valid_web_url(sval)) {
+                            ui_err(&rt.ui, "invalid searxng URL (expected valid http(s)://host[:port][/path] without userinfo)");
+                        } else {
+                            copy_single_line_utf8(pr.searxng_url, sizeof(pr.searxng_url), sval, strlen(sval));
+                            char perr[256];
+                            if (ext_prefs_save(rt.ext.home_dir, &pr, perr, sizeof(perr))) {
+                                char msg[640];
+                                snprintf(msg, sizeof(msg), "saved searxng_url = %s in ~/.zaiq/config.json", pr.searxng_url);
+                                ui_info(&rt.ui, msg);
+                            } else {
+                                ui_err(&rt.ui, perr[0] ? perr : "failed saving searxng_url");
+                            }
+                        }
+                    } else if (strcasecmp(stype, "brave") == 0 || strcasecmp(stype, "tavily") == 0) {
+                        const char *sk = (strcasecmp(stype, "brave") == 0) ? "brave" : "tavily";
+                        char secret[1024], prompt[96], serr[256];
+                        secret[0] = '\0'; serr[0] = '\0';
+                        snprintf(prompt, sizeof(prompt), "%s search API key", sk);
+                        if (ui_read_secret(&rt.ui, prompt, secret, sizeof(secret), &g_cancel)) {
+                            if (ext_secret_set(rt.ext.home_dir, sk, secret, serr, sizeof(serr))) {
+                                char mask[32], msg[160];
+                                ext_secret_mask(secret, mask, sizeof(mask));
+                                snprintf(msg, sizeof(msg), "saved %s search key (%s) in ~/.zaiq/secrets.json (0600)", sk, mask);
+                                ui_info(&rt.ui, msg);
+                            } else {
+                                ui_err(&rt.ui, serr[0] ? serr : "failed saving search key");
+                            }
+                        } else {
+                            ui_info(&rt.ui, "cancelled");
+                        }
+                        zero_secret_buf(secret, sizeof(secret));
+                    } else {
+                        ui_info(&rt.ui, "usage: /auth search <brave | tavily | searxng <url|clear>>");
+                    }
                 } else if (strncmp(arg, "clear ", 6) == 0) {
                     const char *t = arg + 6;
                     while (*t == ' ' || *t == '\t') t++;
                     ProviderKind tp;
-                    if (!parse_provider(t, &tp) || !provider_is_http(tp)) {
-                        ui_err(&rt.ui, "usage: /auth clear <openai|openrouter|custom>");
+                    if (strcasecmp(t, "brave") == 0 || strcasecmp(t, "tavily") == 0) {
+                        const char *sk = (strcasecmp(t, "brave") == 0) ? "brave" : "tavily";
+                        char serr[256];
+                        if (ext_secret_clear(rt.ext.home_dir, sk, serr, sizeof(serr))) {
+                            char msg[128];
+                            snprintf(msg, sizeof(msg), "cleared saved search API key for %s", sk);
+                            ui_info(&rt.ui, msg);
+                        } else {
+                            ui_err(&rt.ui, serr[0] ? serr : "failed clearing secret");
+                        }
+                    } else if (!parse_provider(t, &tp) || !provider_is_http(tp)) {
+                        ui_err(&rt.ui, "usage: /auth clear <openai|openrouter|custom|brave|tavily>");
                     } else {
                         char serr[256];
                         if (ext_secret_clear(rt.ext.home_dir, provider_name(tp), serr, sizeof(serr))) {
@@ -3669,11 +3824,70 @@ static int cmd_chat(int argc, char **argv) {
                 }
                 continue;
             }
+            if (strcmp(line, "/browser") == 0 || strncmp(line, "/browser ", 9) == 0) {
+                const char *arg = (line[8] == ' ') ? (line + 9) : "status";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "status") == 0) {
+                    BrowserInfo bi;
+                    (void)browser_detect(&bi, NULL);
+                    char msg[1200];
+                    if (bi.backend != BROWSER_BACKEND_NONE) {
+                        snprintf(msg, sizeof(msg), "micro-browser: %s (%.256s) · session: %s%s%.256s",
+                                 bi.backend_name, bi.binary_path,
+                                 rt.browser.active ? "active" : "idle",
+                                 rt.browser.active && rt.browser.current_url[0] ? " · " : "",
+                                 rt.browser.active && rt.browser.current_url[0] ? rt.browser.current_url : "");
+                    } else {
+                        snprintf(msg, sizeof(msg), "micro-browser: none installed (run /browser install for Lightpanda)");
+                    }
+                    ui_info(&rt.ui, msg);
+                } else if (strcmp(arg, "install") == 0) {
+                    char path[1024], berr[256];
+                    UiSpinner wsp;
+                    ui_spinner_start(&wsp, &rt.ui, NULL, true, "browser_install", "Lightpanda", 0, 0, NULL);
+                    bool ok = browser_install_lightpanda(NULL, &g_cancel, path, sizeof(path), berr, sizeof(berr));
+                    ui_spinner_stop(&wsp);
+                    if (ok) {
+                        char msg[1152];
+                        snprintf(msg, sizeof(msg), "installed Lightpanda micro-browser -> %s", path);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, berr[0] ? berr : "Lightpanda install failed");
+                    }
+                } else if (strcmp(arg, "close") == 0) {
+                    browser_session_close(&rt.browser);
+                    ui_info(&rt.ui, "micro-browser session closed");
+                } else if (strncmp(arg, "open ", 5) == 0) {
+                    const char *u = arg + 5;
+                    while (*u == ' ' || *u == '\t') u++;
+                    Buf bout;
+                    buf_init(&bout);
+                    uint64_t bid = 0;
+                    bool berr = false;
+                    UiSpinner wsp;
+                    ui_spinner_start(&wsp, &rt.ui, NULL, true, "web_open", u, 0, 0, NULL);
+                    browser_tool_open(&rt.browser, opts.dir, u, 500, false,
+                                      &rt.store, &rt.cfg, &g_cancel, &bout, &bid, &berr);
+                    ui_spinner_stop(&wsp);
+                    if (berr) ui_err(&rt.ui, bout.data ? bout.data : "browser open failed");
+                    else {
+                        ui_print_assistant(&rt.ui, bout.data ? bout.data : "");
+                        char hsum[180];
+                        snprintf(hsum, sizeof(hsum), "[T%u] /browser open %.110s", rt.turns.next_id, u);
+                        rt_push_turn(&rt, TURN_USER, bout.data ? bout.data : "", hsum, false, bid, NULL, NULL, NULL);
+                    }
+                    buf_free(&bout);
+                } else {
+                    ui_info(&rt.ui, "usage: /browser [status | install | open <url> | close]");
+                }
+                continue;
+            }
             if (strncmp(line, "/search ", 8) == 0) {
                 const char *q = line + 8;
                 while (*q == ' ' || *q == '\t') q++;
+                WebRuntimeSecrets wsec;
                 WebCfg wcfg;
-                web_cfg_init(&wcfg, opts.dir);
+                web_cfg_populate(rt.ext.home_dir, opts.dir, &wsec, &wcfg);
                 Buf wout;
                 buf_init(&wout);
                 uint64_t bid = 0;
@@ -3683,6 +3897,7 @@ static int cmd_chat(int argc, char **argv) {
                 web_tool_search(&wcfg, q, "auto", 8u, false, false, &rt.store, &rt.cfg,
                                 &g_cancel, &wout, &bid, &werr);
                 ui_spinner_stop(&wsp);
+                web_secrets_wipe(&wsec);
                 if (werr) ui_err(&rt.ui, wout.data ? wout.data : "search failed");
                 else printf("%s\n", wout.data ? wout.data : "");
                 buf_free(&wout);
@@ -3699,8 +3914,9 @@ static int cmd_chat(int argc, char **argv) {
                 const char *sp = arg + ul;
                 while (*sp == ' ' || *sp == '\t') sp++;
                 if (*sp) copy_single_line_utf8(sel, sizeof(sel), sp, strlen(sp));
+                WebRuntimeSecrets wsec;
                 WebCfg wcfg;
-                web_cfg_init(&wcfg, opts.dir);
+                web_cfg_populate(rt.ext.home_dir, opts.dir, &wsec, &wcfg);
                 Buf wout;
                 buf_init(&wout);
                 uint64_t bid = 0;
@@ -3710,6 +3926,7 @@ static int cmd_chat(int argc, char **argv) {
                 web_tool_scrape(&wcfg, u, sel[0] ? sel : NULL, false, true, false, false,
                                 &rt.store, &rt.cfg, &g_cancel, &wout, &bid, &werr);
                 ui_spinner_stop(&wsp);
+                web_secrets_wipe(&wsec);
                 if (werr) ui_err(&rt.ui, wout.data ? wout.data : "scrape failed");
                 else {
                     ui_print_assistant(&rt.ui, wout.data ? wout.data : "");
@@ -3724,8 +3941,9 @@ static int cmd_chat(int argc, char **argv) {
             if (strncmp(line, "/research ", 10) == 0) {
                 const char *q = line + 10;
                 while (*q == ' ' || *q == '\t') q++;
+                WebRuntimeSecrets wsec;
                 WebCfg wcfg;
-                web_cfg_init(&wcfg, opts.dir);
+                web_cfg_populate(rt.ext.home_dir, opts.dir, &wsec, &wcfg);
                 Buf wout;
                 buf_init(&wout);
                 uint64_t bid = 0;
@@ -3735,6 +3953,7 @@ static int cmd_chat(int argc, char **argv) {
                 web_tool_research(&wcfg, q, "auto", 4u, true, false, &rt.store, &rt.cfg,
                                   &g_cancel, &wout, &bid, &werr);
                 ui_spinner_stop(&wsp);
+                web_secrets_wipe(&wsec);
                 if (werr) ui_err(&rt.ui, wout.data ? wout.data : "research failed");
                 else {
                     ui_print_assistant(&rt.ui, wout.data ? wout.data : "");
@@ -4831,14 +5050,81 @@ static int cmd_auth(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(sub, "search") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: zaiq auth search <brave|tavily|searxng> [url|clear|--api-key-stdin]\n");
+            return 2;
+        }
+        const char *st = argv[1];
+        if (strcasecmp(st, "searxng") == 0) {
+            ExtUserPrefs prefs;
+            (void)ext_prefs_load(home, &prefs);
+            if (argc < 3 || strcasecmp(argv[2], "clear") == 0) {
+                prefs.searxng_url[0] = '\0';
+                (void)ext_prefs_save(home, &prefs, NULL, 0);
+                puts("cleared saved searxng_url");
+                return 0;
+            }
+            if (!http_is_valid_web_url(argv[2])) {
+                fprintf(stderr, "error: invalid searxng URL (expected valid http(s)://host[:port][/path] without userinfo)\n");
+                return 2;
+            }
+            copy_single_line_utf8(prefs.searxng_url, sizeof(prefs.searxng_url), argv[2], strlen(argv[2]));
+            char perr[256];
+            if (!ext_prefs_save(home, &prefs, perr, sizeof(perr))) {
+                fprintf(stderr, "error: %s\n", perr[0] ? perr : "failed saving config.json");
+                return 1;
+            }
+            printf("saved searxng_url = %s\n", prefs.searxng_url);
+            return 0;
+        }
+        if (strcasecmp(st, "brave") != 0 && strcasecmp(st, "tavily") != 0) {
+            fprintf(stderr, "error: search target must be brave, tavily, or searxng\n");
+            return 2;
+        }
+        const char *sk = (strcasecmp(st, "brave") == 0) ? "brave" : "tavily";
+        bool read_stdin = (argc >= 3 && strcmp(argv[2], "--api-key-stdin") == 0);
+        UiState ui;
+        ui_init(&ui);
+        if (read_stdin) ui.tty_in = false;
+        char secret[1024], prompt[96], serr[256];
+        secret[0] = '\0'; serr[0] = '\0';
+        snprintf(prompt, sizeof(prompt), "%s search API key", sk);
+        if (!ui_read_secret(&ui, prompt, secret, sizeof(secret), &g_cancel)) {
+            zero_secret_buf(secret, sizeof(secret));
+            fprintf(stderr, "error: empty or cancelled API key\n");
+            return 1;
+        }
+        if (!ext_secret_set(home, sk, secret, serr, sizeof(serr))) {
+            zero_secret_buf(secret, sizeof(secret));
+            fprintf(stderr, "error: %s\n", serr[0] ? serr : "failed saving key");
+            return 1;
+        }
+        char mask[32];
+        ext_secret_mask(secret, mask, sizeof(mask));
+        zero_secret_buf(secret, sizeof(secret));
+        printf("saved %s search key (%s) in ~/.zaiq/secrets.json (0600)\n", sk, mask);
+        return 0;
+    }
+
     if (strcmp(sub, "clear") == 0) {
         if (argc < 2) {
-            fprintf(stderr, "usage: zaiq auth clear <openai|openrouter|custom>\n");
+            fprintf(stderr, "usage: zaiq auth clear <openai|openrouter|custom|brave|tavily>\n");
             return 2;
+        }
+        if (strcasecmp(argv[1], "brave") == 0 || strcasecmp(argv[1], "tavily") == 0) {
+            const char *sk = (strcasecmp(argv[1], "brave") == 0) ? "brave" : "tavily";
+            char err[256];
+            if (!ext_secret_clear(home, sk, err, sizeof(err))) {
+                fprintf(stderr, "error: %s\n", err[0] ? err : "failed clearing secret");
+                return 1;
+            }
+            printf("cleared saved search API key for %s\n", sk);
+            return 0;
         }
         ProviderKind pk;
         if (!parse_provider(argv[1], &pk) || !provider_is_http(pk)) {
-            fprintf(stderr, "error: provider must be openai, openrouter, or custom\n");
+            fprintf(stderr, "error: provider must be openai, openrouter, custom, brave, or tavily\n");
             return 2;
         }
         char err[256];
@@ -5016,13 +5302,15 @@ static int cmd_search(int argc, char **argv) {
         buf_free(&qbuf);
         return 2;
     }
+    WebRuntimeSecrets wsec;
     WebCfg wcfg;
-    web_cfg_init(&wcfg, dir);
+    web_cfg_populate(NULL, dir, &wsec, &wcfg);
     Buf out;
     buf_init(&out);
     bool is_err = false;
     web_tool_search(&wcfg, qbuf.data, engine, limit, no_cache, as_json,
                     NULL, NULL, &g_cancel, &out, NULL, &is_err);
+    web_secrets_wipe(&wsec);
     if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "search failed");
     else printf("%s\n", out.data ? out.data : "");
     buf_free(&out);
@@ -5035,15 +5323,18 @@ static int cmd_scrape(int argc, char **argv) {
     const char *url = NULL;
     const char *selector = NULL;
     bool include_links = false, allow_archive = false, no_cache = false, as_json = false;
+    bool force_render = false, no_browser = false;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--no-cache] [--json] [--dir D]");
+            puts("usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--render] [--no-browser] [--no-cache] [--json] [--dir D]");
             return 0;
         }
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--selector") == 0 && i + 1 < argc) selector = argv[++i];
         else if (strcmp(argv[i], "--links") == 0) include_links = true;
         else if (strcmp(argv[i], "--archive") == 0) allow_archive = true;
+        else if (strcmp(argv[i], "--render") == 0) force_render = true;
+        else if (strcmp(argv[i], "--no-browser") == 0) no_browser = true;
         else if (strcmp(argv[i], "--no-cache") == 0) no_cache = true;
         else if (strcmp(argv[i], "--json") == 0) as_json = true;
         else if (!url && argv[i][0] != '-') url = argv[i];
@@ -5053,15 +5344,18 @@ static int cmd_scrape(int argc, char **argv) {
         }
     }
     if (!url || !url[0]) {
-        fprintf(stderr, "usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--no-cache] [--json] [--dir D]\n");
+        fprintf(stderr, "usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--render] [--no-browser] [--no-cache] [--json] [--dir D]\n");
         return 2;
     }
     Store st;
     CompactCfg ccfg;
     compact_cfg_init(&ccfg);
     bool has_st = !as_json && store_open(&st, dir);
+    WebRuntimeSecrets wsec;
     WebCfg wcfg;
-    web_cfg_init(&wcfg, dir);
+    web_cfg_populate(NULL, dir, &wsec, &wcfg);
+    wcfg.force_render = force_render;
+    if (no_browser) wcfg.allow_browser = false;
     Buf out;
     buf_init(&out);
     uint64_t bid = 0;
@@ -5069,6 +5363,7 @@ static int cmd_scrape(int argc, char **argv) {
     web_tool_scrape(&wcfg, url, selector, include_links, allow_archive, no_cache, as_json,
                     has_st ? &st : NULL, has_st ? &ccfg : NULL,
                     &g_cancel, &out, &bid, &is_err);
+    web_secrets_wipe(&wsec);
     if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "scrape failed");
     else printf("%s\n", out.data ? out.data : "");
     buf_free(&out);
@@ -5114,8 +5409,9 @@ static int cmd_research(int argc, char **argv) {
     CompactCfg ccfg;
     compact_cfg_init(&ccfg);
     bool has_st = store_open(&st, dir);
+    WebRuntimeSecrets wsec;
     WebCfg wcfg;
-    web_cfg_init(&wcfg, dir);
+    web_cfg_populate(NULL, dir, &wsec, &wcfg);
     Buf out;
     buf_init(&out);
     uint64_t bid = 0;
@@ -5123,12 +5419,110 @@ static int cmd_research(int argc, char **argv) {
     web_tool_research(&wcfg, qbuf.data, engine, max_sources, allow_archive, no_cache,
                       has_st ? &st : NULL, has_st ? &ccfg : NULL,
                       &g_cancel, &out, &bid, &is_err);
+    web_secrets_wipe(&wsec);
     if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "research failed");
     else printf("%s\n", out.data ? out.data : "");
     buf_free(&out);
     buf_free(&qbuf);
     if (has_st) store_close(&st);
     return is_err ? 1 : 0;
+}
+
+static int cmd_browser(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *sub = (argc > 0) ? argv[0] : "status";
+    if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0) {
+        puts("usage:\n"
+             "  zaiq browser status [--prefer auto|lightpanda|chrome]\n"
+             "  zaiq browser install [--dest DIR]\n"
+             "  zaiq browser open <url> [--wait MS] [--prefer auto|lightpanda|chrome] [--dir D]\n"
+             "  zaiq browser close");
+        return 0;
+    }
+    if (strcmp(sub, "close") == 0) {
+        puts("micro-browser sessions are ephemeral per CLI invocation (already closed)");
+        return 0;
+    }
+    if (strcmp(sub, "status") == 0) {
+        const char *prefer = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--prefer") == 0 && i + 1 < argc) prefer = argv[++i];
+        }
+        BrowserInfo bi;
+        if (browser_detect(&bi, prefer)) {
+            printf("backend=%s path=%s\n", bi.backend_name, bi.binary_path);
+            return 0;
+        }
+        puts("backend=none (run 'zaiq browser install' to install Lightpanda, or install Chrome/Chromium)");
+        return 1;
+    }
+    if (strcmp(sub, "install") == 0) {
+        const char *dest = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--dest") == 0 && i + 1 < argc) dest = argv[++i];
+        }
+        char installed[1024], err[256];
+        fprintf(stderr, "[zaiq] downloading official Lightpanda micro-browser binary...\n");
+        if (!browser_install_lightpanda(dest, &g_cancel, installed, sizeof(installed), err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "Lightpanda install failed");
+            return 1;
+        }
+        printf("installed Lightpanda -> %s\n", installed);
+        return 0;
+    }
+    if (strcmp(sub, "open") == 0) {
+        const char *url = NULL;
+        const char *prefer = NULL;
+        int wait_ms = 500;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
+            else if (strcmp(argv[i], "--prefer") == 0 && i + 1 < argc) prefer = argv[++i];
+            else if (strcmp(argv[i], "--wait") == 0 && i + 1 < argc) wait_ms = atoi(argv[++i]);
+            else if (!url && argv[i][0] != '-') url = argv[i];
+            else {
+                fprintf(stderr, "error: unknown browser open option '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        if (!url || !url[0]) {
+            fprintf(stderr, "usage: zaiq browser open <url> [--wait MS] [--prefer auto|lightpanda|chrome] [--dir D]\n");
+            return 2;
+        }
+        /* Advisory 6: Reject private/invalid URLs BEFORE spawning a headless browser process. */
+        bool ssrf = false;
+        char verr[256];
+        if (!http_validate_public_url(url, false, &ssrf, verr, sizeof(verr))) {
+            fprintf(stderr, "error: %s\n", verr[0] ? verr : "invalid/blocked URL");
+            return 1;
+        }
+        Store st;
+        CompactCfg ccfg;
+        compact_cfg_init(&ccfg);
+        bool has_st = store_open(&st, dir);
+        BrowserSession bs;
+        browser_session_init(&bs);
+        char err[256];
+        if (!browser_ensure_started(&bs, prefer, false, &g_cancel, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed starting micro-browser");
+            if (has_st) store_close(&st);
+            return 1;
+        }
+        Buf out;
+        buf_init(&out);
+        uint64_t bid = 0;
+        bool is_err = false;
+        browser_tool_open(&bs, dir, url, wait_ms, false,
+                          has_st ? &st : NULL, has_st ? &ccfg : NULL,
+                          &g_cancel, &out, &bid, &is_err);
+        browser_session_close(&bs);
+        if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "browser open failed");
+        else printf("%s\n", out.data ? out.data : "");
+        buf_free(&out);
+        if (has_st) store_close(&st);
+        return is_err ? 1 : 0;
+    }
+    fprintf(stderr, "usage: zaiq browser [status | install | open <url> | close]\n");
+    return 2;
 }
 
 static int cmd_sources(int argc, char **argv) {
@@ -5185,6 +5579,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "search") == 0)   return cmd_search(argc - 2, argv + 2);
     if (strcmp(cmd, "scrape") == 0)   return cmd_scrape(argc - 2, argv + 2);
     if (strcmp(cmd, "research") == 0) return cmd_research(argc - 2, argv + 2);
+    if (strcmp(cmd, "browser") == 0)  return cmd_browser(argc - 2, argv + 2);
     if (strcmp(cmd, "sources") == 0)  return cmd_sources(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);

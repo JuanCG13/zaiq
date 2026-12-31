@@ -824,6 +824,8 @@ static void prefs_load_file(ExtUserPrefs *prefs, const char *path) {
         const char *cu = json_get_str(def, "custom_url", NULL);
         const char *cmod = json_get_str(def, "custom_model", NULL);
         const char *cke = json_get_str(def, "custom_key_env", NULL);
+        const char *sxu = json_get_str(def, "searxng_url", NULL);
+        const char *brp = json_get_str(def, "browser_prefer", NULL);
         const char *ef = json_get_str(def, "effort", NULL);
         if (pv && pv[0]) copy_single_line_utf8(prefs->provider, sizeof(prefs->provider), pv, strlen(pv));
         if (am && am[0]) copy_single_line_utf8(prefs->agy_model, sizeof(prefs->agy_model), am, strlen(am));
@@ -833,6 +835,8 @@ static void prefs_load_file(ExtUserPrefs *prefs, const char *path) {
         if (cu && cu[0]) copy_single_line_utf8(prefs->custom_url, sizeof(prefs->custom_url), cu, strlen(cu));
         if (cmod && cmod[0]) copy_single_line_utf8(prefs->custom_model, sizeof(prefs->custom_model), cmod, strlen(cmod));
         if (cke && cke[0]) copy_single_line_utf8(prefs->custom_key_env, sizeof(prefs->custom_key_env), cke, strlen(cke));
+        if (sxu && sxu[0]) copy_single_line_utf8(prefs->searxng_url, sizeof(prefs->searxng_url), sxu, strlen(sxu));
+        if (brp && brp[0]) copy_single_line_utf8(prefs->browser_prefer, sizeof(prefs->browser_prefer), brp, strlen(brp));
         if (ef && ef[0]) copy_single_line_utf8(prefs->effort, sizeof(prefs->effort), ef, strlen(ef));
     }
     arena_free(&a);
@@ -874,7 +878,8 @@ static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
     if (ok && prefs && (prefs->provider[0] || prefs->agy_model[0] || prefs->codex_model[0] ||
                         prefs->openai_model[0] || prefs->openrouter_model[0] ||
                         prefs->custom_url[0] || prefs->custom_model[0] ||
-                        prefs->custom_key_env[0] || prefs->effort[0])) {
+                        prefs->custom_key_env[0] || prefs->searxng_url[0] ||
+                        prefs->browser_prefer[0] || prefs->effort[0])) {
         ok = buf_append_str(&out, ",\n  \"defaults\": {");
         bool first = true;
         ok = ok && append_json_kv_if(&out, &first, "provider", prefs->provider);
@@ -885,6 +890,8 @@ static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
         ok = ok && append_json_kv_if(&out, &first, "custom_url", prefs->custom_url);
         ok = ok && append_json_kv_if(&out, &first, "custom_model", prefs->custom_model);
         ok = ok && append_json_kv_if(&out, &first, "custom_key_env", prefs->custom_key_env);
+        ok = ok && append_json_kv_if(&out, &first, "searxng_url", prefs->searxng_url);
+        ok = ok && append_json_kv_if(&out, &first, "browser_prefer", prefs->browser_prefer);
         ok = ok && append_json_kv_if(&out, &first, "effort", prefs->effort);
         ok = ok && buf_append_str(&out, "\n  }");
     }
@@ -909,7 +916,9 @@ static void ext_wipe_buf_free(Buf *b) {
 
 static bool valid_secret_provider(const char *k) {
     if (!k || !k[0]) return false;
-    return strcmp(k, "openai") == 0 || strcmp(k, "openrouter") == 0 || strcmp(k, "custom") == 0;
+    return strcmp(k, "openai") == 0 || strcmp(k, "openrouter") == 0 ||
+           strcmp(k, "custom") == 0 || strcmp(k, "brave") == 0 ||
+           strcmp(k, "tavily") == 0;
 }
 
 static bool valid_api_key_str(const char *s) {
@@ -1017,7 +1026,7 @@ static bool secrets_mutate(const char *home_dir, const char *provider_key, const
                            char *err_out, size_t err_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
     if (!valid_secret_provider(provider_key)) {
-        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid provider key (use openai, openrouter, or custom)");
+        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid provider key (use openai, openrouter, custom, brave, or tavily)");
         return false;
     }
     if (new_val && !valid_api_key_str(new_val)) {
@@ -1053,10 +1062,10 @@ static bool secrets_mutate(const char *home_dir, const char *provider_key, const
         (void)chmod(zdir, 0700);
     }
 
-    static const char *const PKEYS[3] = { "openai", "openrouter", "custom" };
-    char vals[3][1024];
+    static const char *const PKEYS[5] = { "openai", "openrouter", "custom", "brave", "tavily" };
+    char vals[5][1024];
     memset(vals, 0, sizeof(vals));
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         (void)ext_secret_get(h, PKEYS[i], vals[i], sizeof(vals[i]));
         if (strcmp(PKEYS[i], provider_key) == 0) {
             ext_wipe_bytes(vals[i], sizeof(vals[i]));
@@ -1070,9 +1079,9 @@ static bool secrets_mutate(const char *home_dir, const char *provider_key, const
     /* Pre-reserve enough capacity so buf_append never reallocs/copies secret bytes in heap. */
     Buf out;
     buf_init(&out);
-    bool ok = buf_reserve(&out, 8192u) && buf_append_str(&out, "{\n  \"api_keys\": {");
+    bool ok = buf_reserve(&out, 12288u) && buf_append_str(&out, "{\n  \"api_keys\": {");
     bool first = true;
-    for (int i = 0; ok && i < 3; i++) {
+    for (int i = 0; ok && i < 5; i++) {
         if (vals[i][0]) ok = append_json_kv_if(&out, &first, PKEYS[i], vals[i]);
     }
     ok = ok && buf_append_str(&out, first ? "}\n}\n" : "\n  }\n}\n");

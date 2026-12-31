@@ -84,4 +84,11 @@ bool http_is_private_ip_literal(const char *ip);
 /* Fast zero-DNS check: returns true if URL parses as a blocked local/private host or IP literal. */
 bool http_url_is_blocked_local(const char *url);
 
+/* Pure syntax check: http/https scheme, valid non-empty host, valid port, no userinfo/CRLF/whitespace. */
+bool http_is_valid_web_url(const char *url);
+
+/* Full SSRF validation (http/https scheme, no userinfo, local hostnames, and DNS resolution). */
+bool http_validate_public_url(const char *url, bool allow_private_net,
+                              bool *blocked_ssrf_out, char *err_out, size_t err_cap);
+
 #endif

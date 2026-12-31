@@ -1091,6 +1091,42 @@ bool http_url_is_blocked_local(const char *url) {
 static bool resolve_and_validate_host(const WebParsedUrl *u, bool allow_private_net,
                                       struct sockaddr_storage *chosen_sa, socklen_t *chosen_len,
                                       char *ip_str_out, size_t ip_str_cap,
+                                      bool *blocked_ssrf_out, char *err_out, size_t err_cap);
+
+bool http_is_valid_web_url(const char *url) {
+    WebParsedUrl u;
+    return parse_web_url(url, &u);
+}
+
+bool http_validate_public_url(const char *url, bool allow_private_net,
+                              bool *blocked_ssrf_out, char *err_out, size_t err_cap) {
+    if (blocked_ssrf_out) *blocked_ssrf_out = false;
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    WebParsedUrl u;
+    if (!parse_web_url(url, &u)) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "invalid or unsupported url (http/https only): %.120s",
+                     url ? url : "");
+        }
+        return false;
+    }
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+    char ip_str[INET6_ADDRSTRLEN];
+    char lerr[256];
+    lerr[0] = '\0';
+    bool ok = resolve_and_validate_host(&u, allow_private_net, &sa, &sa_len,
+                                        ip_str, sizeof(ip_str),
+                                        blocked_ssrf_out, lerr, sizeof(lerr));
+    if (!ok && err_out && err_cap > 0) {
+        snprintf(err_out, err_cap, "%s", lerr);
+    }
+    return ok;
+}
+
+static bool resolve_and_validate_host(const WebParsedUrl *u, bool allow_private_net,
+                                      struct sockaddr_storage *chosen_sa, socklen_t *chosen_len,
+                                      char *ip_str_out, size_t ip_str_cap,
                                       bool *blocked_ssrf_out, char *err_out, size_t err_cap) {
     if (blocked_ssrf_out) *blocked_ssrf_out = false;
     if (ip_str_out && ip_str_cap > 0) ip_str_out[0] = '\0';

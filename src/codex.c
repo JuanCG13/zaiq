@@ -266,9 +266,12 @@ bool codex_send_turn(CodexSession *cs, const char *model, const char *cwd,
 
     const char *bin = codex_bin_name();
     bool has_resume = valid_thread_id(cs->thread_id);
-    char *argv[16];
+    const char *no_search = getenv("ZAIQ_CODEX_NO_SEARCH");
+    bool enable_search = !(no_search && strcmp(no_search, "1") == 0);
+    char *argv[18];
     size_t ai = 0;
     argv[ai++] = (char *)bin;
+    if (enable_search) argv[ai++] = "--search";
     argv[ai++] = "exec";
     argv[ai++] = "--json";
     argv[ai++] = "--skip-git-repo-check";

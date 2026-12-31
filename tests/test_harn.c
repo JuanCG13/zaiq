@@ -1,4 +1,5 @@
 #include "agy.h"
+#include "browser.h"
 #include "codex.h"
 #include "compact.h"
 #include "core.h"
@@ -2862,6 +2863,534 @@ static void test_web_search_scrape_and_security(void) {
     g_pass++;
 }
 
+/* ---- Mock Loopback CDP WebSocket Server + Federated Search Server for v1.5 ---- */
+
+typedef struct {
+    int listen_fd;
+    bool fail_fetch_enable;
+    _Atomic int saw_ssrf_denied;
+    _Atomic int saw_userinfo_denied;
+    _Atomic int saw_oopif_guard;
+    _Atomic int saw_oopif_fetch_sid;
+    _Atomic int saw_img_blocked;
+    _Atomic int saw_guard_script;
+    _Atomic int saw_popup_closed;
+    _Atomic int saw_pong;
+    _Atomic int saw_click;
+} MockCdpSrv;
+
+static bool test_ws_send_srv(int cfd, uint8_t first_byte, const char *data, size_t len) {
+    uint8_t hdr[10];
+    size_t hl = 0;
+    hdr[hl++] = first_byte;
+    if (len < 126u) {
+        hdr[hl++] = (uint8_t)len;
+    } else {
+        hdr[hl++] = 126u;
+        hdr[hl++] = (uint8_t)((len >> 8) & 0xFFu);
+        hdr[hl++] = (uint8_t)(len & 0xFFu);
+    }
+    if (send(cfd, hdr, hl, MSG_NOSIGNAL) != (ssize_t)hl) return false;
+    if (len > 0 && send(cfd, data, len, MSG_NOSIGNAL) != (ssize_t)len) return false;
+    return true;
+}
+
+static bool test_ws_recv_cli(int cfd, uint8_t *op_out, Buf *out) {
+    buf_clear(out);
+    uint8_t h2[2];
+    size_t got = 0;
+    while (got < 2u) {
+        ssize_t r = recv(cfd, h2 + got, 2u - got, 0);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    *op_out = h2[0] & 0x0Fu;
+    bool masked = (h2[1] & 0x80u) != 0;
+    size_t plen = (size_t)(h2[1] & 0x7Fu);
+    if (plen == 126u) {
+        uint8_t ex[2];
+        if (recv(cfd, ex, 2u, MSG_WAITALL) != 2) return false;
+        plen = ((size_t)ex[0] << 8) | ex[1];
+    }
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked && recv(cfd, mask, 4u, MSG_WAITALL) != 4) return false;
+    if (plen > 0) {
+        if (!buf_reserve(out, plen)) return false;
+        size_t g = 0;
+        while (g < plen) {
+            ssize_t r = recv(cfd, out->data + g, plen - g, 0);
+            if (r <= 0) return false;
+            g += (size_t)r;
+        }
+        if (masked) {
+            for (size_t i = 0; i < plen; i++) out->data[i] = (char)((uint8_t)out->data[i] ^ mask[i & 3u]);
+        }
+        out->len = plen;
+        out->data[plen] = '\0';
+    }
+    return true;
+}
+
+static void *mock_cdp_ws_thread(void *arg) {
+    MockCdpSrv *s = (MockCdpSrv *)arg;
+    int cfd = accept(s->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    char req[4096];
+    ssize_t n = recv(cfd, req, sizeof(req) - 1u, 0);
+    if (n <= 0) { close(cfd); return NULL; }
+    req[n] = '\0';
+
+    /* Parse Sec-WebSocket-Key and complete RFC 6455 handshake. */
+    const char *kp = strstr(req, "Sec-WebSocket-Key:");
+    char key[64] = {0};
+    if (kp) {
+        kp += 18;
+        while (*kp == ' ') kp++;
+        size_t kl = 0;
+        while (kp[kl] && kp[kl] != '\r' && kp[kl] != '\n' && kl + 1u < sizeof(key)) {
+            key[kl] = kp[kl];
+            kl++;
+        }
+        key[kl] = '\0';
+    }
+    char acc[32];
+    browser_ws_accept_key(key, acc);
+    char resp[512];
+    int rl = snprintf(resp, sizeof(resp),
+                      "HTTP/1.1 101 Switching Protocols\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: %s\r\n\r\n", acc);
+    (void)send(cfd, resp, (size_t)rl, MSG_NOSIGNAL);
+
+    Buf msg;
+    buf_init(&msg);
+    Arena a;
+    arena_init(&a, 8192u);
+    bool clicked = false;
+
+    for (;;) {
+        uint8_t op = 0;
+        if (!test_ws_recv_cli(cfd, &op, &msg)) break;
+        if (op == 0x8u) break;
+        if (op == 0xAu) {
+            atomic_store(&s->saw_pong, 1);
+            continue;
+        }
+        if (op != 0x1u) continue;
+        arena_reset(&a);
+        const JsonVal *root = json_parse(msg.data ? msg.data : "", msg.len, &a, NULL);
+        if (!root || root->type != JSON_OBJ) continue;
+        int64_t id = json_get_i64(root, "id", 0);
+        const char *m = json_get_str(root, "method", "");
+        const char *rsid = json_get_str(root, "sessionId", "");
+        const JsonVal *pr = json_get(root, "params");
+
+        if (strcmp(m, "Fetch.failRequest") == 0 && pr) {
+            const char *rid = json_get_str(pr, "requestId", "");
+            const char *er = json_get_str(pr, "errorReason", "");
+            if (strcmp(rid, "req_imds") == 0 && strcmp(er, "AccessDenied") == 0) {
+                atomic_store(&s->saw_ssrf_denied, 1);
+            }
+            if (strcmp(rid, "req_userinfo") == 0 && strcmp(er, "AccessDenied") == 0) {
+                atomic_store(&s->saw_userinfo_denied, 1);
+            }
+            if (strcmp(rid, "req_oopif_imds") == 0 && strcmp(er, "AccessDenied") == 0 &&
+                strcmp(rsid, "S_OOPIF") == 0) {
+                atomic_store(&s->saw_oopif_fetch_sid, 1);
+            }
+            if (strcmp(rid, "req_img") == 0 && strcmp(er, "BlockedByClient") == 0) {
+                atomic_store(&s->saw_img_blocked, 1);
+            }
+            continue;
+        }
+        if (strcmp(m, "Fetch.continueRequest") == 0) continue;
+        if (strcmp(m, "Target.closeTarget") == 0 && pr) {
+            const char *tid = json_get_str(pr, "targetId", "");
+            if (strcmp(tid, "T_POPUP") == 0) atomic_store(&s->saw_popup_closed, 1);
+            continue;
+        }
+
+        char out[2048];
+        if (strcmp(m, "Target.createTarget") == 0) {
+            snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{\"targetId\":\"T1\"}}", (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        } else if (strcmp(m, "Target.attachToTarget") == 0) {
+            snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{\"sessionId\":\"S1\"}}", (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        } else if (strcmp(m, "Fetch.enable") == 0) {
+            if (s->fail_fetch_enable) {
+                snprintf(out, sizeof(out), "{\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"Fetch.enable unsupported\"}}", (long long)id);
+            } else {
+                snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{}}", (long long)id);
+            }
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        } else if (strcmp(m, "Page.addScriptToEvaluateOnNewDocument") == 0) {
+            const char *src = pr ? json_get_str(pr, "source", "") : "";
+            if (strstr(src, "WebSocket") != NULL && strstr(src, "'open'") != NULL) {
+                if (strcmp(rsid, "S_OOPIF") == 0) atomic_store(&s->saw_oopif_guard, 1);
+                else atomic_store(&s->saw_guard_script, 1);
+            }
+            snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{\"identifier\":\"1\"}}", (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        } else if (strcmp(m, "Page.getFrameTree") == 0) {
+            snprintf(out, sizeof(out),
+                     "{\"id\":%lld,\"result\":{\"frameTree\":{\"frame\":{\"id\":\"F1\",\"url\":\"https://1.1.1.1/app\"}}}}",
+                     (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        } else if (strcmp(m, "Page.navigate") == 0) {
+            /* Exercise WS Ping, Fetch SSRF interception, B1 userinfo@ bypass attempt, Image block, and B2 popup target! */
+            test_ws_send_srv(cfd, 0x89u, "hi", 2u);
+            const char *ev_pub =
+                "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"req_pub\","
+                "\"resourceType\":\"XHR\",\"request\":{\"url\":\"https://1.1.1.1/ok\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_pub, strlen(ev_pub));
+            const char *ev_userinfo =
+                "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"req_userinfo\","
+                "\"resourceType\":\"XHR\",\"request\":{\"url\":\"http://1.1.1.1:x@169.254.169.254/latest/meta-data/\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_userinfo, strlen(ev_userinfo));
+            const char *ev_imds =
+                "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"req_imds\","
+                "\"resourceType\":\"XHR\",\"request\":{\"url\":\"http://169.254.169.254/latest/meta-data/\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_imds, strlen(ev_imds));
+            const char *ev_img =
+                "{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"req_img\","
+                "\"resourceType\":\"Image\",\"request\":{\"url\":\"https://1.1.1.1/banner.png\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_img, strlen(ev_img));
+            const char *ev_popup =
+                "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"SPOP\","
+                "\"targetInfo\":{\"targetId\":\"T_POPUP\",\"type\":\"page\",\"url\":\"http://127.0.0.1:9999/secret\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_popup, strlen(ev_popup));
+            const char *ev_oopif =
+                "{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"S_OOPIF\","
+                "\"targetInfo\":{\"targetId\":\"T_OOPIF\",\"type\":\"iframe\",\"url\":\"https://1.1.1.1/embed\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_oopif, strlen(ev_oopif));
+            const char *ev_oopif_imds =
+                "{\"method\":\"Fetch.requestPaused\",\"sessionId\":\"S_OOPIF\",\"params\":{\"requestId\":\"req_oopif_imds\","
+                "\"resourceType\":\"XHR\",\"request\":{\"url\":\"http://169.254.169.254/oopif\"}}}";
+            test_ws_send_srv(cfd, 0x81u, ev_oopif_imds, strlen(ev_oopif_imds));
+            snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{\"frameId\":\"F1\"}}", (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+            const char *ev_ld = "{\"method\":\"Page.loadEventFired\",\"params\":{\"timestamp\":1.0}}";
+            test_ws_send_srv(cfd, 0x81u, ev_ld, strlen(ev_ld));
+        } else if (strcmp(m, "Runtime.evaluate") == 0) {
+            const char *expr = pr ? json_get_str(pr, "expression", "") : "";
+            if (strstr(expr, "scrollBy")) {
+                /* B3 regression: simulate abrupt server WS Close frame to verify session invalidation. */
+                test_ws_send_srv(cfd, 0x88u, "", 0u);
+                break;
+            } else if (strstr(expr, "el.click()")) {
+                clicked = true;
+                atomic_store(&s->saw_click, 1);
+                snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}}", (long long)id);
+                test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+            } else {
+                /* Send snapshot reply as TWO fragmented WebSocket frames (FIN=0, then continuation FIN=1) + ANSI test! */
+                const char *snap_json = clicked
+                    ? "{\\\"url\\\":\\\"https://1.1.1.1/app\\\",\\\"title\\\":\\\"SPA After Click\\\","
+                      "\\\"desc\\\":\\\"Clicked\\\",\\\"hasCaptcha\\\":false,\\\"elems\\\":[{\\\"ref\\\":\\\"@e1\\\",\\\"role\\\":\\\"button\\\",\\\"name\\\":\\\"Done\\\",\\\"value\\\":\\\"\\\",\\\"href\\\":\\\"\\\"}],"
+                      "\\\"md\\\":\\\"# After Click\\\\nState updated via JS click.\\\"}"
+                    : "{\\\"url\\\":\\\"https://1.1.1.1/app\\\",\\\"title\\\":\\\"SPA Live\\\",\\\"desc\\\":\\\"Demo\\\","
+                      "\\\"hasCaptcha\\\":false,\\\"elems\\\":[{\\\"ref\\\":\\\"@e1\\\",\\\"role\\\":\\\"button\\\",\\\"name\\\":\\\"Run\\\",\\\"value\\\":\\\"\\\",\\\"href\\\":\\\"\\\"}],"
+                      "\\\"md\\\":\\\"# Rendered SPA Body\\\\nHello \\\\u001b[31mSAFE\\\\u001b[0m from V8.\\\"}" ;
+                snprintf(out, sizeof(out),
+                         "{\"id\":%lld,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"%s\"}}}",
+                         (long long)id, snap_json);
+                size_t tl = strlen(out);
+                size_t half = tl / 2u;
+                test_ws_send_srv(cfd, 0x01u, out, half);              /* FIN=0, op=1 (text) */
+                test_ws_send_srv(cfd, 0x80u, out + half, tl - half);  /* FIN=1, op=0 (continuation) */
+            }
+        } else {
+            snprintf(out, sizeof(out), "{\"id\":%lld,\"result\":{}}", (long long)id);
+            test_ws_send_srv(cfd, 0x81u, out, strlen(out));
+        }
+    }
+
+    arena_free(&a);
+    buf_free(&msg);
+    close(cfd);
+    return NULL;
+}
+
+typedef struct {
+    int listen_fd;
+    int port;
+    int reqs_expected;
+    _Atomic int so_hits;
+} MockFedSrv;
+
+static void *mock_fed_server_thread(void *arg) {
+    MockFedSrv *s = (MockFedSrv *)arg;
+    for (int r = 0; r < s->reqs_expected; r++) {
+        int cfd = accept(s->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req[4096];
+        ssize_t n = recv(cfd, req, sizeof(req) - 1u, 0);
+        if (n <= 0) { close(cfd); continue; }
+        req[n] = '\0';
+        char path[1024] = {0};
+        (void)sscanf(req, "GET %1023s ", path);
+
+        if (strncmp(path, "/gh", 3u) == 0) {
+            const char *b =
+                "{\"items\":["
+                "{\"full_name\":\"zaiq/consensus-c11\",\"html_url\":\"https://docs.example.org/c11-guide\","
+                "\"description\":\"Fast C11 agent harness guide\",\"language\":\"C\",\"stargazers_count\":999},"
+                "{\"full_name\":\"other/repo\",\"html_url\":\"https://github.com/other/repo\","
+                "\"description\":\"Another repo\",\"language\":\"C\",\"stargazers_count\":10}"
+                "]}";
+            send_http_reply(cfd, 200, "application/json", NULL, b, strlen(b));
+        } else if (strncmp(path, "/so", 3u) == 0) {
+            atomic_fetch_add(&s->so_hits, 1);
+            send_http_reply(cfd, 429, "application/json", NULL, "{\"error\":\"rate_limited\"}", 24u);
+        } else if (strncmp(path, "/hn", 3u) == 0) {
+            const char *b =
+                "{\"hits\":["
+                "{\"title\":\"Fast C11 Guide on HN\",\"url\":\"https://docs.example.org/c11-guide?utm_source=hn\","
+                "\"objectID\":\"1\",\"points\":500,\"num_comments\":80},"
+                "{\"title\":\"HN Other\",\"url\":\"https://blog.example.org/other\","
+                "\"objectID\":\"2\",\"points\":50,\"num_comments\":5}"
+                "]}";
+            send_http_reply(cfd, 200, "application/json", NULL, b, strlen(b));
+        } else if (strncmp(path, "/wiki", 5u) == 0) {
+            const char *b =
+                "[\"c11\",[\"C11 (C standard revision)\"],[\"ISO C11 standard\"],[\"https://en.wikipedia.org/wiki/C11\"]]";
+            send_http_reply(cfd, 200, "application/json", NULL, b, strlen(b));
+        } else if (strcmp(path, "/llms.txt") == 0) {
+            const char *b =
+                "# Docs Index\n"
+                "- [Getting Started](/docs/start): Install and setup\n"
+                "- [App Router & Routing](/docs/routing): Dynamic routing and middleware guide\n"
+                "- [Deploy](/docs/deploy): Production deployment\n";
+            send_http_reply(cfd, 200, "text/plain", NULL, b, strlen(b));
+        } else {
+            send_http_reply(cfd, 404, "text/plain", NULL, "404", 3u);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_micro_browser_and_federated_search(void) {
+    /* 1. RFC 6455 Sec-WebSocket-Accept canonical test vector. */
+    char acc[32];
+    browser_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==", acc);
+    CHECK(strcmp(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0, "RFC 6455 SHA-1 + Base64 Sec-WebSocket-Accept vector");
+
+    /* 2. http_validate_public_url SSRF single source of truth. */
+    bool ssrf = false;
+    char verr[256];
+    CHECK(!http_validate_public_url("file:///etc/passwd", false, &ssrf, verr, sizeof(verr)), "reject file:// scheme");
+    CHECK(!http_validate_public_url("http://169.254.169.254/latest/meta-data/", false, &ssrf, verr, sizeof(verr)) && ssrf,
+          "http_validate_public_url blocks IMDS");
+    CHECK(!http_validate_public_url("http://[::ffff:127.0.0.1]/", false, &ssrf, verr, sizeof(verr)) && ssrf,
+          "http_validate_public_url blocks IPv4-mapped loopback");
+    CHECK(!http_validate_public_url("http://foo.local./", false, &ssrf, verr, sizeof(verr)) && ssrf,
+          "http_validate_public_url blocks trailing-dot .local.");
+    CHECK(http_validate_public_url("https://1.1.1.1/", false, &ssrf, verr, sizeof(verr)),
+          "http_validate_public_url allows public IP 1.1.1.1");
+    /* B5 regression: strict URL syntax validation for SearXNG & host extraction. */
+    CHECK(!http_is_valid_web_url("http://") && !http_is_valid_web_url("https://") &&
+          !http_is_valid_web_url("http://user:pass@1.1.1.1/") &&
+          !http_is_valid_web_url("http://127.0.0.1:99999/") &&
+          !http_is_valid_web_url("http://bad host/") &&
+          http_is_valid_web_url("http://127.0.0.1:8080") &&
+          http_is_valid_web_url("https://searx.example.org/search"),
+          "http_is_valid_web_url rejects empty-host/userinfo/bad-port and accepts valid http(s) URLs");
+
+    /* 3. Pure-C11 WebSocket + CDP client E2E against mock loopback CDP server. */
+    int cdp_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(cdp_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(cdp_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(cdp_fd, 4) == 0, "bind mock CDP WS");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(cdp_fd, (struct sockaddr *)&addr, &alen) == 0, "getsockname mock CDP WS");
+    int cdp_port = ntohs(addr.sin_port);
+
+    MockCdpSrv csrv = {
+        .listen_fd = cdp_fd, .fail_fetch_enable = false,
+        .saw_ssrf_denied = 0, .saw_userinfo_denied = 0, .saw_oopif_guard = 0, .saw_oopif_fetch_sid = 0,
+        .saw_img_blocked = 0, .saw_guard_script = 0, .saw_popup_closed = 0, .saw_pong = 0, .saw_click = 0
+    };
+    pthread_t ctid;
+    CHECK(pthread_create(&ctid, NULL, mock_cdp_ws_thread, &csrv) == 0, "start mock CDP server");
+
+    char tmp[] = "/tmp/zaiq_v15_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp v15");
+    Store st;
+    CHECK(store_open(&st, tmp), "store_open v15");
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+
+    BrowserSession bs;
+    browser_session_init(&bs);
+    CHECK(browser_connect_ws_for_test(&bs, cdp_port, "/devtools/browser/test", false, verr, sizeof(verr)),
+          "connect C11 WS + CDP handshake & Fetch.enable");
+    CHECK(bs.fetch_intercept, "CDP Fetch.enable active");
+
+    Buf out;
+    buf_init(&out);
+    uint64_t bid = 0;
+    bool is_err = false;
+    /* SSRF blocked BEFORE Page.navigate! */
+    browser_tool_open(&bs, tmp, "http://169.254.169.254/latest/meta-data/", 200, false,
+                      &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "SSRF") != NULL, "browser_tool_open blocks IMDS pre-navigation");
+
+    /* Public URL navigation exercises Ping/Pong, Fetch SSRF block, Image block, fragmented WS frame, ANSI strip, [S1]. */
+    buf_clear(&out);
+    browser_tool_open(&bs, tmp, "https://1.1.1.1/app", 200, false,
+                      &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "[S1]") != NULL &&
+          strstr(out.data, "@e1 [button] \"Run\"") != NULL &&
+          strstr(out.data, "Rendered SPA Body") != NULL &&
+          strstr(out.data, "SAFE") != NULL &&
+          memchr(out.data, 0x1b, out.len) == NULL,
+          "browser_tool_open decodes fragmented WS, extracts @e1 + Markdown, strips ANSI, records [S1]");
+    CHECK(atomic_load(&csrv.saw_pong) == 1, "WS client replied Pong to server Ping");
+    CHECK(atomic_load(&csrv.saw_ssrf_denied) == 1, "CDP Fetch.requestPaused blocked IMDS XHR with AccessDenied");
+    CHECK(atomic_load(&csrv.saw_userinfo_denied) == 1, "B1 regression: Fetch.requestPaused blocked cached-host userinfo@ IMDS URL");
+    CHECK(atomic_load(&csrv.saw_img_blocked) == 1, "CDP Fetch.requestPaused blocked Image with BlockedByClient");
+    CHECK(atomic_load(&csrv.saw_guard_script) == 1, "B2 regression: Page.addScriptToEvaluateOnNewDocument neuters WebSocket & window.open");
+    CHECK(atomic_load(&csrv.saw_popup_closed) == 1, "B2 regression: Target.attachedToTarget popup closed via Target.closeTarget");
+    CHECK(atomic_load(&csrv.saw_oopif_guard) == 1, "B2 regression: cross-site OOPIF receives SSRF_GUARD_JS on its own sessionId");
+    CHECK(atomic_load(&csrv.saw_oopif_fetch_sid) == 1, "B2 regression: OOPIF Fetch.failRequest replies using event sessionId");
+
+    /* Interactive web_act click on @e1 updates DOM state. */
+    buf_clear(&out);
+    browser_tool_act(&bs, tmp, "click", "@e1", NULL, NULL, 100, false,
+                     &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && atomic_load(&csrv.saw_click) == 1 &&
+          strstr(out.data, "State updated via JS click") != NULL,
+          "browser_tool_act click @e1 updates DOM snapshot");
+
+    /* B3 regression: abrupt server WS Close cleanly invalidates bs.active & bs.ws_fd, and next browser_ensure_started cleans profile_dir. */
+    buf_clear(&out);
+    browser_tool_act(&bs, tmp, "scroll", NULL, "down", NULL, 100, false,
+                     &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && !bs.active && bs.ws_fd == -1,
+          "B3 regression: abrupt WS Close invalidates session cleanly");
+    char stale_prof[] = "/tmp/zaiq_br_test_XXXXXX";
+    CHECK(mkdtemp(stale_prof) != NULL, "create stale profile dir for B3 cleanup test");
+    snprintf(bs.profile_dir, sizeof(bs.profile_dir), "%s", stale_prof);
+    CHECK(!browser_ensure_started(&bs, "none", false, NULL, verr, sizeof(verr)) &&
+          access(stale_prof, F_OK) != 0 && bs.profile_dir[0] == '\0',
+          "B3 regression: browser_ensure_started cleans stale profile_dir after invalidate_ws");
+
+    browser_session_close(&bs);
+    pthread_join(ctid, NULL);
+
+    /* B2 regression: Fetch.enable failure under allow_private_net=false MUST fail closed! */
+    MockCdpSrv csrv_fail = {
+        .listen_fd = cdp_fd, .fail_fetch_enable = true,
+        .saw_ssrf_denied = 0, .saw_userinfo_denied = 0, .saw_oopif_guard = 0, .saw_oopif_fetch_sid = 0,
+        .saw_img_blocked = 0, .saw_guard_script = 0, .saw_popup_closed = 0, .saw_pong = 0, .saw_click = 0
+    };
+    CHECK(pthread_create(&ctid, NULL, mock_cdp_ws_thread, &csrv_fail) == 0, "start fail-closed mock CDP");
+    browser_session_init(&bs);
+    CHECK(!browser_connect_ws_for_test(&bs, cdp_port, "/devtools/browser/fail", false, verr, sizeof(verr)) &&
+          strstr(verr, "Fetch.enable") != NULL,
+          "B2 regression: Fetch.enable failure fails closed when allow_private_net=false");
+    browser_session_close(&bs);
+    pthread_join(ctid, NULL);
+    close(cdp_fd);
+
+    /* 4. Native C11 Zero-Key Federated Search: RRF consensus, BM25-lite, partial-failure CB, and site: llms.txt! */
+    int fed_fd = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(fed_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(fed_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fed_fd, 16) == 0, "bind mock Fed server");
+    alen = sizeof(addr);
+    CHECK(getsockname(fed_fd, (struct sockaddr *)&addr, &alen) == 0, "getsockname mock Fed server");
+    int fed_port = ntohs(addr.sin_port);
+
+    /* 1st search = 4 reqs (gh, so->429, hn, wiki); 2nd no-cache search = 3 reqs (so skipped by CB!); site: = 1 req (/llms.txt) -> total 8. */
+    MockFedSrv fsrv = { .listen_fd = fed_fd, .port = fed_port, .reqs_expected = 8, .so_hits = 0 };
+    pthread_t ftid;
+    CHECK(pthread_create(&ftid, NULL, mock_fed_server_thread, &fsrv) == 0, "start mock Fed server");
+
+    char u_gh[128], u_so[128], u_hn[128], u_wk[128], u_site[128];
+    snprintf(u_gh, sizeof(u_gh), "http://127.0.0.1:%d/gh", fed_port);
+    snprintf(u_so, sizeof(u_so), "http://127.0.0.1:%d/so", fed_port);
+    snprintf(u_hn, sizeof(u_hn), "http://127.0.0.1:%d/hn", fed_port);
+    snprintf(u_wk, sizeof(u_wk), "http://127.0.0.1:%d/wiki", fed_port);
+    snprintf(u_site, sizeof(u_site), "http://127.0.0.1:%d", fed_port);
+    setenv("ZAIQ_GH_URL", u_gh, 1);
+    setenv("ZAIQ_SO_URL", u_so, 1);
+    setenv("ZAIQ_HN_URL", u_hn, 1);
+    setenv("ZAIQ_WIKI_URL", u_wk, 1);
+    setenv("ZAIQ_SITE_BASE_URL", u_site, 1);
+
+    WebCfg wcfg;
+    web_cfg_init(&wcfg, tmp);
+    wcfg.allow_private_net = true;
+    WebSearchResult sres;
+    CHECK(web_search(&wcfg, "c11 guide", "native", 5, true, NULL, &sres) &&
+          sres.hit_count >= 3u &&
+          strcmp(sres.hits[0].canonical_url, "https://docs.example.org/c11-guide") == 0 &&
+          strstr(sres.hits[0].engine, "+") != NULL,
+          "native federated search fuses RRF consensus #1 despite SO 429 partial failure");
+    CHECK(atomic_load(&fsrv.so_hits) == 1, "SO adapter hit once and tripped circuit breaker");
+
+    /* Second search with no_cache=true MUST skip SO because its circuit breaker is open! */
+    CHECK(web_search(&wcfg, "c11 guide two", "native", 5, true, NULL, &sres) &&
+          atomic_load(&fsrv.so_hits) == 1,
+          "persistent per-engine circuit breaker skips tripped SO adapter on subsequent search");
+
+    /* site:<domain> query discovers /llms.txt and ranks matching page #1 via BM25-lite! */
+    CHECK(web_search(&wcfg, "site:docs.example.org routing middleware", "auto", 5, true, NULL, &sres) &&
+          strcmp(sres.engine_used, "llms.txt") == 0 && sres.hit_count >= 2u &&
+          strstr(sres.hits[0].url, "/docs/routing") != NULL,
+          "site: directive discovers /llms.txt and ranks matching doc #1 via BM25-lite");
+
+    unsetenv("ZAIQ_GH_URL");
+    unsetenv("ZAIQ_SO_URL");
+    unsetenv("ZAIQ_HN_URL");
+    unsetenv("ZAIQ_WIKI_URL");
+    unsetenv("ZAIQ_SITE_BASE_URL");
+    pthread_join(ftid, NULL);
+    close(fed_fd);
+
+    /* 5. Tool schemas (--ro hides web_act, exposes web_open), /browser cmd, brave/tavily 0600 secrets. */
+    CHECK(tools_is_mutating("web_act") && !tools_is_mutating("web_open"), "web_act mutating, web_open read-only");
+    buf_clear(&out);
+    tools_schema_json_ext(&out, false, false, false, false, true);
+    CHECK(strstr(out.data, "\"web_open\"") != NULL && strstr(out.data, "\"web_act\"") == NULL,
+          "--ro schema exposes web_open and blocks web_act");
+    buf_clear(&out);
+    tools_schema_json_ext(&out, true, true, true, true, false);
+    Arena ja;
+    arena_init(&ja, 16384u);
+    const JsonVal *sv = json_parse(out.data, out.len, &ja, NULL);
+    CHECK(sv && sv->type == JSON_ARR && strstr(out.data, "\"web_act\"") != NULL,
+          "full v1.5 tool schema is valid JSON and includes web_act");
+    arena_free(&ja);
+
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/bro", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/browser") == 0,
+          "/browser slash command registered");
+
+    char serr[128], sk[64];
+    CHECK(ext_secret_set(tmp, "brave", "BSA_test_key_123456", serr, sizeof(serr)) &&
+          ext_secret_get(tmp, "brave", sk, sizeof(sk)) && strcmp(sk, "BSA_test_key_123456") == 0 &&
+          ext_secret_clear(tmp, "brave", serr, sizeof(serr)) && !ext_secret_get(tmp, "brave", sk, sizeof(sk)),
+          "0600 secrets.json supports brave/tavily search keys");
+
+    buf_free(&out);
+    store_close(&st);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -2873,6 +3402,7 @@ int main(void) {
     test_mcp_stdio_http_and_security();
     test_secrets_urls_and_codex();
     test_web_search_scrape_and_security();
+    test_micro_browser_and_federated_search();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";
