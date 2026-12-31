@@ -12,10 +12,12 @@
 #include "subagent.h"
 #include "tools.h"
 #include "ui.h"
+#include "web.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2363,6 +2365,503 @@ static void test_secrets_urls_and_codex(void) {
     g_pass++;
 }
 
+typedef struct {
+    int  listen_fd;
+    int  port;
+    int  reqs_expected;
+    _Atomic int served;
+} MockWebSrv;
+
+static void send_http_reply(int cfd, int code, const char *ct, const char *extra_hdr,
+                            const char *body, size_t body_len) {
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
+                      code, ct, body_len, extra_hdr ? extra_hdr : "");
+    ssize_t w = send(cfd, hdr, (size_t)hl, MSG_NOSIGNAL);
+    (void)w;
+    if (body && body_len > 0) {
+        w = send(cfd, body, body_len, MSG_NOSIGNAL);
+        (void)w;
+    }
+}
+
+static void *mock_web_server_thread(void *arg) {
+    MockWebSrv *s = (MockWebSrv *)arg;
+    for (int r = 0; r < s->reqs_expected; r++) {
+        int cfd = accept(s->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req[4096];
+        ssize_t n = recv(cfd, req, sizeof(req) - 1u, 0);
+        if (n <= 0) { close(cfd); continue; }
+        req[n] = '\0';
+        atomic_fetch_add(&s->served, 1);
+
+        char path[1024];
+        path[0] = '\0';
+        (void)sscanf(req, "GET %1023s ", path);
+
+        if (strcmp(path, "/page") == 0 || strncmp(path, "/page?", 6u) == 0) {
+            Buf big;
+            buf_init(&big);
+            buf_append_str(&big,
+                "<!doctype html><html><head>"
+                "<title>ZaiQ Web &amp; C11 Guide</title>"
+                "<meta name=\"description\" content=\"Fast native C11 guide\">"
+                "<script>alert('drop')</script></head><body>"
+                "<nav>Drop Nav</nav><main><article id=\"doc\">"
+                "<h1>Native C11 Research</h1>"
+                "<p>Hello &mdash; world &#x2713; \x1b[31mCLEAN\x1b[0m.</p>"
+                "<p>Read <a href=\"/sub/next.html\">Next Doc</a>.</p>"
+                "<pre><code>int x = 1;</code></pre>");
+            for (int k = 0; k < 45; k++) {
+                buf_append_f(&big, "<p>Paragraph %d verifying automatic B# blob externalization in ZaiQ store.</p>\n", k);
+            }
+            buf_append_str(&big, "</article></main><footer>Drop Footer</footer></body></html>");
+            send_http_reply(cfd, 200, "text/html; charset=utf-8", NULL, big.data, big.len);
+            buf_free(&big);
+        } else if (strcmp(path, "/redir") == 0) {
+            send_http_reply(cfd, 302, "text/plain", "Location: /page\r\n", "moved", 5u);
+        } else if (strcmp(path, "/binary") == 0) {
+            send_http_reply(cfd, 200, "application/octet-stream", NULL, "\x00\x01\x02\x03", 4u);
+        } else if (strcmp(path, "/rss") == 0) {
+            const char *rss =
+                "<?xml version=\"1.0\"?><rss><channel><title>C11 Feed</title>"
+                "<item><title>Release 1.4</title><link>https://example.org/r14</link>"
+                "<description>Native search &amp; scrape</description></item></channel></rss>";
+            send_http_reply(cfd, 200, "application/rss+xml", NULL, rss, strlen(rss));
+        } else if (strcmp(path, "/atom") == 0) {
+            const char *atom =
+                "<?xml version=\"1.0\"?><feed><title>Atom Feed</title>"
+                "<entry><title>Atom Entry</title><link rel=\"alternate\" href=\"https://example.org/atom1\"/>"
+                "<summary>Atom summary text</summary></entry></feed>";
+            send_http_reply(cfd, 200, "application/atom+xml", NULL, atom, strlen(atom));
+        } else if (strcmp(path, "/loop") == 0) {
+            send_http_reply(cfd, 302, "text/plain", "Location: /loop\r\n", "loop", 4u);
+        } else if (strncmp(path, "/searxng_redir/search", 21u) == 0) {
+            char loc_hdr[128];
+            snprintf(loc_hdr, sizeof(loc_hdr), "Location: http://127.0.0.1:%d/page\r\n", s->port);
+            send_http_reply(cfd, 302, "text/plain", loc_hdr, "redir", 5u);
+        } else if (strncmp(path, "/wayback_esc/available", 22u) == 0) {
+            char wb[512];
+            snprintf(wb, sizeof(wb),
+                     "{\"archived_snapshots\":{\"closest\":{\"available\":true,\"url\":\"http://127.0.0.1:%d/wayback/snap\",\"timestamp\":\"2\\u001b[31m999\"}}}",
+                     s->port);
+            send_http_reply(cfd, 200, "application/json", NULL, wb, strlen(wb));
+        } else if (strcmp(path, "/blocked") == 0 || strcmp(path, "/blocked2") == 0) {
+            const char *blk = "<html><head><title>Just a moment...</title></head><body>cf-browser-verification</body></html>";
+            send_http_reply(cfd, 403, "text/html", NULL, blk, strlen(blk));
+        } else if (strncmp(path, "/wayback/available", 18u) == 0) {
+            char wb[512];
+            snprintf(wb, sizeof(wb),
+                     "{\"archived_snapshots\":{\"closest\":{\"available\":true,\"url\":\"http://127.0.0.1:%d/wayback/snap\",\"timestamp\":\"20260806120000\"}}}",
+                     s->port);
+            send_http_reply(cfd, 200, "application/json", NULL, wb, strlen(wb));
+        } else if (strcmp(path, "/wayback/snap") == 0) {
+            const char *sn =
+                "<html><head><title>Archived Article</title></head><body><main>"
+                "<h1>Archived Facts</h1><p>This archived copy has plenty of clean verified technical content for recovery validation.</p>"
+                "</main></body></html>";
+            send_http_reply(cfd, 200, "text/html", NULL, sn, strlen(sn));
+        } else if (strncmp(path, "/searxng/search", 15u) == 0) {
+            char sj[2048];
+            snprintf(sj, sizeof(sj),
+                     "{\"results\":["
+                     "{\"title\":\"Doc One\",\"url\":\"http://127.0.0.1:%d/page?utm_source=test\",\"content\":\"First hit\",\"engine\":\"google\"},"
+                     "{\"title\":\"Doc One Dup\",\"url\":\"http://127.0.0.1:%d/page\",\"content\":\"Duplicate canonical\",\"engine\":\"bing\"},"
+                     "{\"title\":\"Doc Two\",\"url\":\"http://127.0.0.1:%d/page2\",\"content\":\"Second hit\",\"engine\":\"ddg\"}"
+                     "]}",
+                     s->port, s->port, s->port);
+            send_http_reply(cfd, 200, "application/json", NULL, sj, strlen(sj));
+        } else if (strcmp(path, "/page2") == 0) {
+            const char *p2 = "<html><head><title>Second Source</title></head><body><article><h1>Page Two</h1><p>Independent verification source number two with clear facts.</p></article></body></html>";
+            send_http_reply(cfd, 200, "text/html", NULL, p2, strlen(p2));
+        } else if (strncmp(path, "/ddg", 4u) == 0) {
+            const char *ddg =
+                "<html><body>"
+                "<div class=\"result\"><a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fc11%3Futm_campaign%3Dx&amp;rut=1\">ISO C11 Docs</a>"
+                "<a class=\"result__snippet\">Official C11 reference &amp; notes.</a></div>"
+                "</body></html>";
+            send_http_reply(cfd, 200, "text/html", NULL, ddg, strlen(ddg));
+        } else {
+            send_http_reply(cfd, 404, "text/plain", NULL, "not found", 9u);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_web_search_scrape_and_security(void) {
+    /* 1. SSRF private/loopback/IMDS/CGNAT/IPv6-mapped IP checks. */
+    CHECK(http_is_private_ip_literal("127.0.0.1"), "block IPv4 loopback");
+    CHECK(http_is_private_ip_literal("10.1.2.3"), "block 10/8");
+    CHECK(http_is_private_ip_literal("172.16.0.5"), "block 172.16/12");
+    CHECK(http_is_private_ip_literal("192.168.1.10"), "block 192.168/16");
+    CHECK(http_is_private_ip_literal("169.254.169.254"), "block cloud IMDS 169.254.169.254");
+    CHECK(http_is_private_ip_literal("100.64.0.1"), "block CGNAT/Tailscale 100.64/10");
+    CHECK(http_is_private_ip_literal("0.0.0.0"), "block 0.0.0.0");
+    CHECK(http_is_private_ip_literal("224.0.0.1"), "block multicast");
+    CHECK(http_is_private_ip_literal("::1"), "block IPv6 ::1");
+    CHECK(http_is_private_ip_literal("fc00::1"), "block IPv6 ULA");
+    CHECK(http_is_private_ip_literal("fe80::1"), "block IPv6 link-local");
+    CHECK(http_is_private_ip_literal("::ffff:127.0.0.1"), "block IPv4-mapped loopback");
+    CHECK(http_is_private_ip_literal("::ffff:169.254.169.254"), "block IPv4-mapped IMDS");
+    CHECK(http_is_private_ip_literal("::ffff:0:127.0.0.1"), "block IPv4-translated ::ffff:0:0/96");
+    CHECK(http_is_private_ip_literal("::127.0.0.1"), "block deprecated IPv4-compatible ::/96");
+    CHECK(http_is_private_ip_literal("64:ff9b::10.0.0.1"), "block NAT64 RFC1918");
+    CHECK(http_is_private_ip_literal("64:ff9b:1::127.0.0.1"), "block local-use NAT64 64:ff9b:1::/48");
+    CHECK(http_is_private_ip_literal("2002:7f00:0001::"), "block 6to4 2002::/16");
+    CHECK(http_is_private_ip_literal("100::1"), "block discard-only 100::/64");
+    CHECK(http_is_private_ip_literal("2001:db8::1"), "block documentation 2001:db8::/32");
+    CHECK(http_is_private_ip_literal("2001::1"), "block Teredo 2001::/32");
+    CHECK(!http_is_private_ip_literal("1.1.1.1"), "allow public IPv4 1.1.1.1");
+    CHECK(!http_is_private_ip_literal("93.184.216.34"), "allow public IPv4");
+    CHECK(!http_is_private_ip_literal("2606:4700:4700::1111"), "allow public IPv6");
+
+    /* Live SSRF default guard blocks loopback, IMDS, trailing-dot local FQDNs, and userinfo URLs. */
+    HttpGetOpts def_opts;
+    http_get_opts_init(&def_opts);
+    HttpGetResp gresp;
+    http_get_resp_init(&gresp);
+    CHECK(!http_get_ex("http://127.0.0.1:9/secret", &def_opts, NULL, &gresp) && gresp.blocked_ssrf,
+          "http_get_ex blocks 127.0.0.1 by default");
+    CHECK(!http_get_ex("http://169.254.169.254/latest/meta-data/", &def_opts, NULL, &gresp) && gresp.blocked_ssrf,
+          "http_get_ex blocks cloud IMDS by default");
+    CHECK(!http_get_ex("http://foo.local./", &def_opts, NULL, &gresp) && gresp.blocked_ssrf,
+          "http_get_ex blocks trailing-dot .local. FQDN");
+    CHECK(!http_get_ex("http://metadata.google.internal./", &def_opts, NULL, &gresp) && gresp.blocked_ssrf,
+          "http_get_ex blocks trailing-dot .internal. FQDN");
+    CHECK(!http_get_ex("http://localhost./", &def_opts, NULL, &gresp) && gresp.blocked_ssrf,
+          "http_get_ex blocks trailing-dot localhost.");
+    CHECK(!http_get_ex("http://user:pass@1.1.1.1/", &def_opts, NULL, &gresp),
+          "http_get_ex rejects userinfo credentials in URL");
+    http_get_resp_free(&gresp);
+
+    /* 2. Canonical URL normalization & relative URL resolution. */
+    char cu[512], ru[512];
+    CHECK(web_canonicalize_url("https://Docs.Example.COM:443/guide/?utm_source=x&id=42&fbclid=abc#sec", cu, sizeof(cu)) &&
+          strcmp(cu, "https://docs.example.com/guide?id=42") == 0,
+          "canonicalize strips trackers, fragment, default port, lowercases host");
+    CHECK(http_resolve_relative_url("https://example.com/docs/v1/intro.html", "api.html#top", ru, sizeof(ru)) &&
+          strcmp(ru, "https://example.com/docs/v1/api.html") == 0,
+          "resolve relative path URL");
+    CHECK(http_resolve_relative_url("https://example.com/docs/", "//cdn.example.com/x", ru, sizeof(ru)) &&
+          strcmp(ru, "https://cdn.example.com/x") == 0,
+          "resolve protocol-relative URL");
+    CHECK(!http_resolve_relative_url("https://example.com/", "javascript:alert(1)", ru, sizeof(ru)),
+          "reject javascript: scheme");
+    CHECK(!http_resolve_relative_url("https://example.com/", "file:///etc/passwd", ru, sizeof(ru)),
+          "reject file: scheme");
+
+    /* 3. Pure-C11 HTML-to-Markdown + selector + entity decoding + ANSI sanitization + soft-block. */
+    const char *sample_html =
+        "<html><head><title>Test &amp; Title</title><script>var bad=1;</script></head>"
+        "<body><nav>NavNoise</nav><div class=\"intro\">Intro</div>"
+        "<article id=\"main\" class=\"post\"><h2>Heading &#x2713;</h2>"
+        "<p>Body \x1b[31mSAFE\x1b[0m &mdash; ok</p>"
+        "<ul><li>Item 1</li><li>Item 2</li></ul>"
+        "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"
+        "<a href=\"/rel\">Link</a></article><footer>FootNoise</footer></body></html>";
+    char ti[128], ds[128], ca[256];
+    WebLink links[8];
+    size_t lcnt = 0;
+    Buf md;
+    buf_init(&md);
+    CHECK(web_html_to_markdown(sample_html, strlen(sample_html), "https://example.org/p", "#main",
+                               ti, sizeof(ti), ds, sizeof(ds), ca, sizeof(ca),
+                               links, 8, &lcnt, &md),
+          "html_to_markdown with #main selector");
+    CHECK(strcmp(ti, "Test & Title") == 0, "decoded <title> entity");
+    CHECK(strstr(md.data, "## Heading") != NULL && strstr(md.data, "SAFE") != NULL &&
+          strstr(md.data, "\x1b[") == NULL && strstr(md.data, "NavNoise") == NULL &&
+          strstr(md.data, "Intro") == NULL && strstr(md.data, "bad=1") == NULL &&
+          strstr(md.data, "- Item 1") != NULL && strstr(md.data, "1 | 2") != NULL,
+          "selector isolated #main, dropped script/nav/intro, stripped ANSI, formatted list/table");
+    CHECK(lcnt == 1u && strcmp(links[0].url, "https://example.org/rel") == 0, "relative link resolved");
+    buf_free(&md);
+
+    /* 3b. B6 regressions: HTML5 raw-text <script> containing '<' and apostrophes, plus deep DOM (>256) <script>. */
+    const char *js_lt_html =
+        "<html><head><script>for(var i=0;i<n;i++){// don't break}</script></head>"
+        "<body><script>if (a < b) { console.log(1); }</script>"
+        "<style>.x::after { content: \"<'\"; }</style>"
+        "<main><h1>Real Article</h1><p>Intact body &mdash; ok.</p></main></body></html>";
+    buf_init(&md);
+    CHECK(web_html_to_markdown(js_lt_html, strlen(js_lt_html), "https://example.org/", NULL,
+                               ti, sizeof(ti), ds, sizeof(ds), ca, sizeof(ca), NULL, 0, NULL, &md) &&
+          strstr(md.data, "# Real Article") != NULL && strstr(md.data, "Intact body") != NULL &&
+          strstr(md.data, "console.log") == NULL,
+          "HTML5 raw-text <script>/<style> with '<' and quotes do not wipe page");
+    buf_free(&md);
+
+    Buf deep_html;
+    buf_init(&deep_html);
+    for (int d = 0; d < 270; d++) buf_append_str(&deep_html, "<div>");
+    buf_append_str(&deep_html, "<script>SECRET_JS_LEAK();</script><nav>DEEP_NAV_LEAK</nav><p>DeepOK</p>");
+    for (int d = 0; d < 270; d++) buf_append_str(&deep_html, "</div>");
+    buf_init(&md);
+    CHECK(web_html_to_markdown(deep_html.data, deep_html.len, "https://example.org/", NULL,
+                               ti, sizeof(ti), ds, sizeof(ds), ca, sizeof(ca), NULL, 0, NULL, &md) &&
+          strstr(md.data, "DeepOK") != NULL &&
+          strstr(md.data, "SECRET_JS_LEAK") == NULL &&
+          strstr(md.data, "DEEP_NAV_LEAK") == NULL,
+          "deep DOM (>256) never leaks <script> or <nav> content");
+    buf_free(&md);
+    buf_free(&deep_html);
+
+    /* 3c. B3 regressions: C1 CSI/OSC (HTML entities & UTF-8), 7-bit DCS/APC stripped while UTF-8 preserved. */
+    const char *c1_raw = "Hi \xc2\x9b" "31mRED\xc2\x9d" "0;TITLE\x07 \x1bP" "DCS_EVIL\x1b\\ ok \xe2\x80\x94 \xe2\x9c\x93";
+    Buf san;
+    buf_init(&san);
+    web_sanitize_text(c1_raw, strlen(c1_raw), &san);
+    CHECK(strstr(san.data, "RED") != NULL && strstr(san.data, "ok") != NULL &&
+          strstr(san.data, "\xe2\x80\x94") != NULL && strstr(san.data, "\xe2\x9c\x93") != NULL &&
+          strstr(san.data, "TITLE") == NULL && strstr(san.data, "DCS_EVIL") == NULL &&
+          memchr(san.data, 0x9b, san.len) == NULL && memchr(san.data, 0x1b, san.len) == NULL,
+          "web_sanitize_text strips UTF-8 C1 CSI/OSC and 7-bit DCS while preserving UTF-8");
+    buf_free(&san);
+
+    const char *ent_c1 = "<p>A&#x9b;31mB&#x9d;0;EVIL&#x07;C</p>";
+    buf_init(&md);
+    CHECK(web_html_to_markdown(ent_c1, strlen(ent_c1), "https://example.org/", NULL,
+                               ti, sizeof(ti), ds, sizeof(ds), ca, sizeof(ca), NULL, 0, NULL, &md) &&
+          memchr(md.data, 0x9b, md.len) == NULL && memchr(md.data, 0x9d, md.len) == NULL,
+          "HTML entity decoder blocks C1 control codepoints U+0080..U+009F");
+    buf_free(&md);
+
+    char breason[128];
+    CHECK(web_detect_soft_block(403, "OK", "<html></html>", 13, "", 0, breason, sizeof(breason)), "detect HTTP 403");
+    CHECK(web_detect_soft_block(200, "Just a moment...", "<html>cf-browser-verification</html>", 36, "wait", 4, breason, sizeof(breason)),
+          "detect Cloudflare interstitial");
+    CHECK(!web_detect_soft_block(200, "Normal Docs", "<html><body><p>Hello world</p></body></html>", 44, "Hello world", 11, breason, sizeof(breason)),
+          "normal page not flagged as soft-block");
+
+    /* 4. Loopback mock HTTP server E2E: scrape, B#, cache, redirect, binary reject, RSS, Wayback, SearXNG, DDG, parallel research, ledger. */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "mock web socket");
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 16) == 0, "bind/listen mock web");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0, "getsockname mock web");
+    int port = ntohs(addr.sin_port);
+
+    MockWebSrv srv = { .listen_fd = lfd, .port = port, .reqs_expected = 19, .served = 0 };
+    pthread_t tid;
+    CHECK(pthread_create(&tid, NULL, mock_web_server_thread, &srv) == 0, "start mock web server");
+
+    char tmp[] = "/tmp/zaiq_web_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp web");
+    Store st;
+    CHECK(store_open(&st, tmp), "store_open web");
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+
+    WebCfg wcfg;
+    web_cfg_init(&wcfg, tmp);
+    wcfg.allow_private_net = true;
+
+    char ubuf[256];
+    Buf out;
+    buf_init(&out);
+    uint64_t bid = 0;
+    bool is_err = false;
+
+    /* 4a. Redirect /redir -> /page -> B# externalization + ANSI stripped + [S1] ledger + cache hit. */
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/redir", port);
+    web_tool_scrape(&wcfg, ubuf, NULL, true, false, false, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && bid > 0 && strstr(out.data, "[S1]") != NULL &&
+          strstr(out.data, "ZaiQ Web & C11 Guide") != NULL &&
+          strstr(out.data, "UNTRUSTED WEB CONTENT") != NULL &&
+          strstr(out.data, "\x1b[") == NULL &&
+          strstr(out.data, "/sub/next.html") != NULL,
+          "scrape redirect -> Markdown + B# + [S1] + links + ANSI stripped");
+
+    /* Second scrape of /redir hits disk cache (does NOT increment srv.served!). */
+    int before_served = atomic_load(&srv.served);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, true, false, false, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && atomic_load(&srv.served) == before_served && strstr(out.data, "cache (live)") != NULL,
+          "second scrape hits TTL disk cache");
+
+    /* 4b. Binary Content-Type rejected immediately. */
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/binary", port);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, false, false, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(is_err && strstr(out.data, "binary Content-Type") != NULL, "binary Content-Type rejected");
+
+    /* 4c. RSS + Atom feeds extracted cleanly. */
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/rss", port);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, false, false, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "Release 1.4") != NULL && strstr(out.data, "Native search & scrape") != NULL,
+          "RSS XML extracted cleanly");
+
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/atom", port);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, false, false, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "Atom Entry") != NULL && strstr(out.data, "https://example.org/atom1") != NULL,
+          "Atom XML <link href=...> extracted cleanly");
+
+    /* 4c2. B2 regression: infinite redirect loop fails with 'too many redirects' (never returns 302 success). */
+    HttpGetOpts lopts;
+    http_get_opts_init(&lopts);
+    lopts.allow_private_net = true;
+    lopts.max_redirects = 2;
+    HttpGetResp lresp;
+    http_get_resp_init(&lresp);
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/loop", port);
+    CHECK(!http_get_ex(ubuf, &lopts, NULL, &lresp) && strstr(lresp.err, "too many redirects") != NULL,
+          "redirect loop fails closed with 'too many redirects'");
+    http_get_resp_free(&lresp);
+
+    /* 4c3. B1d regression: local SearXNG refuses redirects (max_redirects=0) so it cannot bounce into IMDS. */
+    char sx_redir[128];
+    snprintf(sx_redir, sizeof(sx_redir), "http://127.0.0.1:%d/searxng_redir", port);
+    WebCfg sx_prod;
+    web_cfg_init(&sx_prod, tmp);
+    sx_prod.searxng_url = sx_redir;
+    WebSearchResult sx_res;
+    CHECK(!web_search(&sx_prod, "test", "searxng", 3, true, NULL, &sx_res),
+          "local SearXNG rejects HTTP redirects (prevents IMDS bounce)");
+
+    /* 4d. Blocked page (403) recovered via Wayback Machine with explicit snapshot provenance! */
+    char wb_url[128];
+    snprintf(wb_url, sizeof(wb_url), "http://127.0.0.1:%d/wayback/available", port);
+    setenv("ZAIQ_WAYBACK_URL", wb_url, 1);
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/blocked", port);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, false, true, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "snapshot (2026-08-06)") != NULL &&
+          strstr(out.data, "Archived Facts") != NULL,
+          "Wayback recovery tags explicit snapshot date provenance");
+
+    /* 4d2. B4 regression: ESC in Wayback timestamp is rejected (falls back to 'unknown', zero ESC bytes). */
+    snprintf(wb_url, sizeof(wb_url), "http://127.0.0.1:%d/wayback_esc/available", port);
+    setenv("ZAIQ_WAYBACK_URL", wb_url, 1);
+    snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%d/blocked2", port);
+    buf_clear(&out);
+    web_tool_scrape(&wcfg, ubuf, NULL, false, true, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "snapshot (unknown)") != NULL &&
+          memchr(out.data, 0x1b, out.len) == NULL,
+          "Wayback timestamp ESC injection neutralized");
+    unsetenv("ZAIQ_WAYBACK_URL");
+
+    /* 4e. Built-in zero-config DuckDuckGo HTML search parser + uddg decode. */
+    char ddg_url[128];
+    snprintf(ddg_url, sizeof(ddg_url), "http://127.0.0.1:%d/ddg", port);
+    setenv("ZAIQ_DDG_URL", ddg_url, 1);
+    buf_clear(&out);
+    web_tool_search(&wcfg, "iso c11", "ddg", 5, true, false, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "ISO C11 Docs") != NULL &&
+          strstr(out.data, "https://docs.example.org/c11") != NULL &&
+          strstr(out.data, "Official C11 reference & notes.") != NULL,
+          "DDG HTML parser decodes uddg URLs and snippets");
+    unsetenv("ZAIQ_DDG_URL");
+
+    /* 4f. Parallel multi-source web_research via SearXNG (dedupes canonical URL, fetches /page + /page2 concurrently). */
+    char sx_url[128];
+    snprintf(sx_url, sizeof(sx_url), "http://127.0.0.1:%d/searxng", port);
+    wcfg.searxng_url = sx_url;
+    buf_clear(&out);
+    web_tool_research(&wcfg, "c11 test", "searxng", 4, false, true, &st, &ccfg, NULL, &out, &bid, &is_err);
+    CHECK(!is_err && strstr(out.data, "fetched: 2/2 sources") != NULL &&
+          strstr(out.data, "ZaiQ Web & C11 Guide") != NULL &&
+          strstr(out.data, "Second Source") != NULL &&
+          strstr(out.data, "[S") != NULL,
+          "parallel web_research dedupes SearXNG hits and fetches sources concurrently");
+
+    /* 4g. Grounded citation ledger render & reset. */
+    buf_clear(&out);
+    CHECK(web_ledger_render(tmp, true, &out) && strstr(out.data, "## Sources") != NULL &&
+          strstr(out.data, "[S1]") != NULL && strstr(out.data, "snapshot (2026-08-06)") != NULL,
+          "grounded citation ledger renders Markdown Sources with provenance");
+    CHECK(web_ledger_reset(tmp), "web_ledger_reset");
+    buf_clear(&out);
+    CHECK(web_ledger_render(tmp, false, &out) && strstr(out.data, "no web sources") != NULL,
+          "ledger empty after reset");
+
+    /* 4g2. B3b & B5 regressions: pre-planted cache sanitized + SSRF checked before cache + ledger symlink blocked. */
+    char cdir[512], cfile[600];
+    snprintf(cdir, sizeof(cdir), "%s/web_cache", tmp);
+    mkdir_p(cdir);
+    uint64_t now_ts = now_unix_sec();
+    char pkey[512];
+    snprintf(pkey, sizeof(pkey), "v1|https://cachetest.example.org/p||0");
+    snprintf(cfile, sizeof(cfile), "%s/p_%016llx.json", cdir, (unsigned long long)fnv1a64(pkey, strlen(pkey)));
+    char poison[512];
+    snprintf(poison, sizeof(poison),
+             "{\"ts\":%llu,\"status\":200,\"raw_bytes\":20,\"final_url\":\"https://cachetest.example.org/p\","
+             "\"canonical_url\":\"https://cachetest.example.org/p\",\"title\":\"T\",\"provenance\":\"\\u001b[31mlive\","
+             "\"markdown\":\"Safe \\u001b[31mANSI\\u001b[0m text\"}\n",
+             (unsigned long long)now_ts);
+    CHECK(atomic_write_file_mode(cfile, poison, strlen(poison), 0600), "plant poisoned cache file");
+    WebCfg prod_wcfg;
+    web_cfg_init(&prod_wcfg, tmp);
+    WebScrapeResult csr;
+    web_scrape_result_init(&csr);
+    CHECK(web_scrape(&prod_wcfg, "https://cachetest.example.org/p", NULL, false, false, false, NULL, &csr) &&
+          csr.from_cache && memchr(csr.markdown.data, 0x1b, csr.markdown.len) == NULL &&
+          memchr(csr.provenance, 0x1b, strlen(csr.provenance)) == NULL,
+          "scrape_cache_load sanitizes ANSI escapes in markdown and provenance");
+    web_scrape_result_free(&csr);
+
+    snprintf(pkey, sizeof(pkey), "v1|http://169.254.169.254/latest/meta-data||0");
+    snprintf(cfile, sizeof(cfile), "%s/p_%016llx.json", cdir, (unsigned long long)fnv1a64(pkey, strlen(pkey)));
+    CHECK(atomic_write_file_mode(cfile, poison, strlen(poison), 0600), "plant IMDS cache file");
+    web_scrape_result_init(&csr);
+    CHECK(!web_scrape(&prod_wcfg, "http://169.254.169.254/latest/meta-data/", NULL, false, false, false, NULL, &csr) &&
+          csr.blocked_ssrf,
+          "web_scrape enforces SSRF guard before reading disk cache");
+    web_scrape_result_free(&csr);
+
+    char victim[512], lpath[512];
+    snprintf(victim, sizeof(victim), "%s/victim.txt", tmp);
+    snprintf(lpath, sizeof(lpath), "%s/web_sources.jsonl", tmp);
+    CHECK(atomic_write_file_mode(victim, "UNTOUCHED\n", 10u, 0600), "create victim file");
+    unlink(lpath);
+    CHECK(symlink(victim, lpath) == 0, "create ledger symlink");
+    WebScrapeResult fake_sr;
+    web_scrape_result_init(&fake_sr);
+    strcpy(fake_sr.url, "https://example.org/a");
+    strcpy(fake_sr.final_url, "https://example.org/a");
+    strcpy(fake_sr.canonical_url, "https://example.org/a");
+    strcpy(fake_sr.title, "Injected");
+    (void)web_ledger_upsert(tmp, &fake_sr);
+    web_scrape_result_free(&fake_sr);
+    Buf vbuf;
+    buf_init(&vbuf);
+    CHECK(read_file_all(victim, &vbuf, 1024u, NULL) && vbuf.len == 10u && memcmp(vbuf.data, "UNTOUCHED\n", 10u) == 0,
+          "web_ledger_upsert refuses symlink target (O_NOFOLLOW)");
+    buf_free(&vbuf);
+    unlink(lpath);
+
+    /* 4h. Slash commands & --ro tool schema exposure. */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/sea", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/search") == 0, "/search cmd");
+    CHECK(ui_filter_cmds("/scr", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/scrape") == 0, "/scrape cmd");
+    CHECK(ui_filter_cmds("/res", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/research") == 0, "/research cmd");
+    CHECK(ui_filter_cmds("/sou", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/sources") == 0, "/sources cmd");
+    buf_clear(&out);
+    tools_schema_json_ext(&out, false, false, false, false, true);
+    CHECK(strstr(out.data, "\"web_search\"") != NULL &&
+          strstr(out.data, "\"web_scrape\"") != NULL &&
+          strstr(out.data, "\"web_research\"") != NULL,
+          "web tools exposed in read-only (--ro) schema");
+
+    pthread_join(tid, NULL);
+    close(lfd);
+    buf_free(&out);
+    store_close(&st);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -2373,6 +2872,7 @@ int main(void) {
     test_ext_skills_and_plugins();
     test_mcp_stdio_http_and_security();
     test_secrets_urls_and_codex();
+    test_web_search_scrape_and_security();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

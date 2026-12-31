@@ -372,6 +372,7 @@ bool atomic_write_file_mode(const char *path, const void *data, size_t len, mode
 
     int fd = mkstemp(tmpl);
     if (fd < 0) return false;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 
     bool ok = fchmod(fd, mode & 0777u) == 0 &&
               write_all_fd(fd, data, len) &&
@@ -400,7 +401,7 @@ bool atomic_write_file(const char *path, const void *data, size_t len) {
 
 bool read_file_all(const char *path, Buf *out, size_t max_bytes, bool *truncated_out) {
     if (truncated_out) *truncated_out = false;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     char chunk[16384];

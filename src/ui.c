@@ -29,6 +29,10 @@
 static const UiCmd ZAIQ_CMDS[] = {
     { "/goal",     "/goal <objective>", "Run autonomous loop with <=5K rolls",        true  },
     { "/agents",   "/agents <t1>|<t2>", "Run parallel isolated subagents (@m, --ro)", true  },
+    { "/search",   "/search <query>",   "Search public web (SearXNG/Brave/Tavily/DDG)", true },
+    { "/scrape",   "/scrape <url> [sel]","Fetch & extract clean Markdown + [S#]/B#",  true  },
+    { "/research", "/research <query>", "Parallel multi-source web research + [S#]",  true  },
+    { "/sources",  "/sources [cmd]",    "Show or render grounded web citation ledger",false },
     { "/continue", "/continue",         "Continue from last step limit (/c)",         false },
     { "/compact",  "/compact",          "Roll history to fresh <=5K working memory",  false },
     { "/thinking", "/thinking",         "Toggle model reasoning display/request",     false },
@@ -1577,6 +1581,10 @@ void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
         const char *sv = json_get_str(v, "server", "");
         const char *tl = json_get_str(v, "tool", "");
         snprintf(raw, sizeof(raw), "%s::%s", sv, tl);
+    } else if (strcmp(tool_name, "web_search") == 0 || strcmp(tool_name, "web_research") == 0) {
+        snprintf(raw, sizeof(raw), "\"%s\"", json_get_str(v, "query", ""));
+    } else if (strcmp(tool_name, "web_scrape") == 0) {
+        snprintf(raw, sizeof(raw), "%s", json_get_str(v, "url", ""));
     }
 
     size_t n = copy_single_line_utf8(dst, dst_cap, raw, strlen(raw));

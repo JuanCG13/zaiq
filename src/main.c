@@ -12,6 +12,7 @@
 #include "subagent.h"
 #include "tools.h"
 #include "ui.h"
+#include "web.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -692,6 +693,10 @@ static void print_usage(void) {
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
         "  zaiq auth [status|set|clear|openai-device]     Configure API keys, custom URLs, or OpenAI login\n"
+        "  zaiq search <query> [--engine E] [--limit N]   Native C11 web search (SearXNG/Brave/Tavily/DDG)\n"
+        "  zaiq scrape <url> [--selector S] [--archive]   SSRF-safe HTML-to-Markdown scrape + [S#]/B#\n"
+        "  zaiq research <query> [--sources N] [--archive] Parallel multi-source grounded web research\n"
+        "  zaiq sources [list|render|reset] [--dir D]     Inspect or render grounded [S#] citation ledger\n"
         "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
         "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
@@ -1453,8 +1458,10 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                          "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
                          "For parallel isolated fan-out workers (<=6), you may run:\n"
                          "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
+                         "For fast native web search/scraping with grounded [S#] citations & B# blobs:\n"
+                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
             if (opts->read_only) {
                 buf_append_str(&wire,
                                "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
@@ -1896,8 +1903,10 @@ static PromptOutcome run_codex_prompt(RuntimeState *rt, const CliOpts *opts,
                          "  zaiq mem put --kind fact --key <topic> --title \"<short>\" --body \"<1-2 lines>\" --dir %s\n"
                          "For parallel isolated fan-out workers (<=6), you may run:\n"
                          "  zaiq subagent run --ro --task \"role:brief\" --task \"role2:brief2\" --dir %s\n"
+                         "For fast native web search/scraping with grounded [S#] citations & B# blobs:\n"
+                         "  zaiq research \"<query>\" --sources 4 --dir %s  |  zaiq scrape \"<url>\" --dir %s\n"
                          "Working memory (<=5K deterministic):\n%s\n",
-                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
+                         opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, opts->dir, wm.data ? wm.data : "");
             if (opts->read_only) {
                 buf_append_str(&wire,
                                "Constraint: READ-ONLY MODE. Inspect only; do NOT modify files or run mutating commands.\n");
@@ -2593,6 +2602,40 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             } else if (strcmp(tname, "mcp_call") == 0) {
                 mcp_tool_call_json(&rt->mcp, args, alen, opts->read_only, false,
                                    &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "web_search") == 0 ||
+                       strcmp(tname, "web_scrape") == 0 ||
+                       strcmp(tname, "web_research") == 0) {
+                Arena wa;
+                arena_init(&wa, 4096u);
+                const JsonVal *av = json_parse(args ? args : "{}", alen, &wa, NULL);
+                WebCfg wcfg;
+                web_cfg_init(&wcfg, opts->dir);
+                if (strcmp(tname, "web_search") == 0) {
+                    const char *q = av ? json_get_str(av, "query", "") : "";
+                    const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
+                    int lim = av ? (int)json_get_i64(av, "limit", 8) : 8;
+                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                    web_tool_search(&wcfg, q, eng, lim > 0 ? (size_t)lim : 8u, nc, false,
+                                    &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                } else if (strcmp(tname, "web_scrape") == 0) {
+                    const char *u = av ? json_get_str(av, "url", "") : "";
+                    const char *sel = av ? json_get_str(av, "selector", NULL) : NULL;
+                    bool lnk = av ? json_get_bool(av, "include_links", false) : false;
+                    bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
+                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                    web_tool_scrape(&wcfg, u, sel, lnk, arc, nc, false,
+                                    &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                } else {
+                    const char *q = av ? json_get_str(av, "query", "") : "";
+                    const char *eng = av ? json_get_str(av, "engine", "auto") : "auto";
+                    int ms = av ? (int)json_get_i64(av, "max_sources", 4) : 4;
+                    bool arc = av ? json_get_bool(av, "allow_archive", false) : false;
+                    bool nc = av ? json_get_bool(av, "no_cache", false) : false;
+                    web_tool_research(&wcfg, q, eng, ms > 0 ? (size_t)ms : 4u, arc, nc,
+                                      &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                }
+                arena_free(&wa);
                 ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
@@ -3608,6 +3651,100 @@ static int cmd_chat(int argc, char **argv) {
                 continue;
             }
             if (strcmp(line, "/mem") == 0) { ui_info(&rt.ui, "usage: /mem <query>"); continue; }
+            if (strcmp(line, "/search") == 0) { ui_info(&rt.ui, "usage: /search <query>"); continue; }
+            if (strcmp(line, "/scrape") == 0) { ui_info(&rt.ui, "usage: /scrape <url> [selector]"); continue; }
+            if (strcmp(line, "/research") == 0) { ui_info(&rt.ui, "usage: /research <query>"); continue; }
+            if (strcmp(line, "/sources") == 0 || strncmp(line, "/sources ", 9) == 0) {
+                const char *arg = (line[8] == ' ') ? (line + 9) : "list";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (strcmp(arg, "reset") == 0) {
+                    if (web_ledger_reset(opts.dir)) ui_info(&rt.ui, "reset grounded web citation ledger");
+                    else ui_err(&rt.ui, "failed resetting web citation ledger");
+                } else {
+                    Buf sb;
+                    buf_init(&sb);
+                    web_ledger_render(opts.dir, strcmp(arg, "render") == 0, &sb);
+                    printf("%s\n", sb.data ? sb.data : "");
+                    buf_free(&sb);
+                }
+                continue;
+            }
+            if (strncmp(line, "/search ", 8) == 0) {
+                const char *q = line + 8;
+                while (*q == ' ' || *q == '\t') q++;
+                WebCfg wcfg;
+                web_cfg_init(&wcfg, opts.dir);
+                Buf wout;
+                buf_init(&wout);
+                uint64_t bid = 0;
+                bool werr = false;
+                UiSpinner wsp;
+                ui_spinner_start(&wsp, &rt.ui, NULL, true, "web_search", q, 0, 0, NULL);
+                web_tool_search(&wcfg, q, "auto", 8u, false, false, &rt.store, &rt.cfg,
+                                &g_cancel, &wout, &bid, &werr);
+                ui_spinner_stop(&wsp);
+                if (werr) ui_err(&rt.ui, wout.data ? wout.data : "search failed");
+                else printf("%s\n", wout.data ? wout.data : "");
+                buf_free(&wout);
+                continue;
+            }
+            if (strncmp(line, "/scrape ", 8) == 0) {
+                const char *arg = line + 8;
+                while (*arg == ' ' || *arg == '\t') arg++;
+                char u[1024], sel[128];
+                u[0] = '\0'; sel[0] = '\0';
+                size_t ul = 0;
+                while (arg[ul] && arg[ul] != ' ' && arg[ul] != '\t') ul++;
+                if (ul > 0 && ul < sizeof(u)) { memcpy(u, arg, ul); u[ul] = '\0'; }
+                const char *sp = arg + ul;
+                while (*sp == ' ' || *sp == '\t') sp++;
+                if (*sp) copy_single_line_utf8(sel, sizeof(sel), sp, strlen(sp));
+                WebCfg wcfg;
+                web_cfg_init(&wcfg, opts.dir);
+                Buf wout;
+                buf_init(&wout);
+                uint64_t bid = 0;
+                bool werr = false;
+                UiSpinner wsp;
+                ui_spinner_start(&wsp, &rt.ui, NULL, true, "web_scrape", u, 0, 0, NULL);
+                web_tool_scrape(&wcfg, u, sel[0] ? sel : NULL, false, true, false, false,
+                                &rt.store, &rt.cfg, &g_cancel, &wout, &bid, &werr);
+                ui_spinner_stop(&wsp);
+                if (werr) ui_err(&rt.ui, wout.data ? wout.data : "scrape failed");
+                else {
+                    ui_print_assistant(&rt.ui, wout.data ? wout.data : "");
+                    char hsum[180];
+                    snprintf(hsum, sizeof(hsum), "[T%u] /scrape %.120s%s", rt.turns.next_id, u,
+                             bid > 0 ? " -> B#" : "");
+                    rt_push_turn(&rt, TURN_USER, wout.data ? wout.data : "", hsum, false, bid, NULL, NULL, NULL);
+                }
+                buf_free(&wout);
+                continue;
+            }
+            if (strncmp(line, "/research ", 10) == 0) {
+                const char *q = line + 10;
+                while (*q == ' ' || *q == '\t') q++;
+                WebCfg wcfg;
+                web_cfg_init(&wcfg, opts.dir);
+                Buf wout;
+                buf_init(&wout);
+                uint64_t bid = 0;
+                bool werr = false;
+                UiSpinner wsp;
+                ui_spinner_start(&wsp, &rt.ui, NULL, true, "web_research", q, 0, 0, NULL);
+                web_tool_research(&wcfg, q, "auto", 4u, true, false, &rt.store, &rt.cfg,
+                                  &g_cancel, &wout, &bid, &werr);
+                ui_spinner_stop(&wsp);
+                if (werr) ui_err(&rt.ui, wout.data ? wout.data : "research failed");
+                else {
+                    ui_print_assistant(&rt.ui, wout.data ? wout.data : "");
+                    char hsum[180];
+                    snprintf(hsum, sizeof(hsum), "[T%u] /research %.120s", rt.turns.next_id, q);
+                    rt_push_turn(&rt, TURN_USER, wout.data ? wout.data : "", hsum, false, bid, NULL, NULL, NULL);
+                }
+                buf_free(&wout);
+                continue;
+            }
             if (strcmp(line, "/pin") == 0) { ui_info(&rt.ui, "usage: /pin <constraint>"); continue; }
             if (strcmp(line, "/goal") == 0) { ui_info(&rt.ui, "usage: /goal <objective>"); continue; }
             if (strcmp(line, "/continue") == 0 || strcmp(line, "/c") == 0) {
@@ -4845,6 +4982,189 @@ static int cmd_auth(int argc, char **argv) {
     return 2;
 }
 
+static int cmd_search(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *engine = "auto";
+    size_t limit = 8;
+    bool no_cache = false, as_json = false;
+    Buf qbuf;
+    buf_init(&qbuf);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            puts("usage: zaiq search <query> [--engine auto|searxng|brave|tavily|ddg] [--limit N] [--no-cache] [--json] [--dir D]");
+            buf_free(&qbuf);
+            return 0;
+        }
+        if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); buf_free(&qbuf); return 2; }
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--engine") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --engine requires a value\n"); buf_free(&qbuf); return 2; }
+            engine = argv[++i];
+        } else if (strcmp(argv[i], "--limit") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --limit requires a value\n"); buf_free(&qbuf); return 2; }
+            limit = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--no-cache") == 0) no_cache = true;
+        else if (strcmp(argv[i], "--json") == 0) as_json = true;
+        else {
+            if (qbuf.len > 0) buf_append_ch(&qbuf, ' ');
+            buf_append_str(&qbuf, argv[i]);
+        }
+    }
+    if (qbuf.len == 0) {
+        fprintf(stderr, "usage: zaiq search <query> [--engine auto|searxng|brave|tavily|ddg] [--limit N] [--no-cache] [--json] [--dir D]\n");
+        buf_free(&qbuf);
+        return 2;
+    }
+    WebCfg wcfg;
+    web_cfg_init(&wcfg, dir);
+    Buf out;
+    buf_init(&out);
+    bool is_err = false;
+    web_tool_search(&wcfg, qbuf.data, engine, limit, no_cache, as_json,
+                    NULL, NULL, &g_cancel, &out, NULL, &is_err);
+    if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "search failed");
+    else printf("%s\n", out.data ? out.data : "");
+    buf_free(&out);
+    buf_free(&qbuf);
+    return is_err ? 1 : 0;
+}
+
+static int cmd_scrape(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *url = NULL;
+    const char *selector = NULL;
+    bool include_links = false, allow_archive = false, no_cache = false, as_json = false;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            puts("usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--no-cache] [--json] [--dir D]");
+            return 0;
+        }
+        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--selector") == 0 && i + 1 < argc) selector = argv[++i];
+        else if (strcmp(argv[i], "--links") == 0) include_links = true;
+        else if (strcmp(argv[i], "--archive") == 0) allow_archive = true;
+        else if (strcmp(argv[i], "--no-cache") == 0) no_cache = true;
+        else if (strcmp(argv[i], "--json") == 0) as_json = true;
+        else if (!url && argv[i][0] != '-') url = argv[i];
+        else {
+            fprintf(stderr, "error: unknown scrape option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!url || !url[0]) {
+        fprintf(stderr, "usage: zaiq scrape <url> [--selector SEL] [--links] [--archive] [--no-cache] [--json] [--dir D]\n");
+        return 2;
+    }
+    Store st;
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+    bool has_st = !as_json && store_open(&st, dir);
+    WebCfg wcfg;
+    web_cfg_init(&wcfg, dir);
+    Buf out;
+    buf_init(&out);
+    uint64_t bid = 0;
+    bool is_err = false;
+    web_tool_scrape(&wcfg, url, selector, include_links, allow_archive, no_cache, as_json,
+                    has_st ? &st : NULL, has_st ? &ccfg : NULL,
+                    &g_cancel, &out, &bid, &is_err);
+    if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "scrape failed");
+    else printf("%s\n", out.data ? out.data : "");
+    buf_free(&out);
+    if (has_st) store_close(&st);
+    return is_err ? 1 : 0;
+}
+
+static int cmd_research(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *engine = "auto";
+    size_t max_sources = 4;
+    bool allow_archive = false, no_cache = false;
+    Buf qbuf;
+    buf_init(&qbuf);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            puts("usage: zaiq research <query> [--sources N] [--engine auto|searxng|brave|tavily|ddg] [--archive] [--no-cache] [--dir D]");
+            buf_free(&qbuf);
+            return 0;
+        }
+        if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); buf_free(&qbuf); return 2; }
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--engine") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --engine requires a value\n"); buf_free(&qbuf); return 2; }
+            engine = argv[++i];
+        } else if (strcmp(argv[i], "--sources") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --sources requires a value\n"); buf_free(&qbuf); return 2; }
+            max_sources = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--archive") == 0) allow_archive = true;
+        else if (strcmp(argv[i], "--no-cache") == 0) no_cache = true;
+        else {
+            if (qbuf.len > 0) buf_append_ch(&qbuf, ' ');
+            buf_append_str(&qbuf, argv[i]);
+        }
+    }
+    if (qbuf.len == 0) {
+        fprintf(stderr, "usage: zaiq research <query> [--sources N] [--engine E] [--archive] [--no-cache] [--dir D]\n");
+        buf_free(&qbuf);
+        return 2;
+    }
+    Store st;
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+    bool has_st = store_open(&st, dir);
+    WebCfg wcfg;
+    web_cfg_init(&wcfg, dir);
+    Buf out;
+    buf_init(&out);
+    uint64_t bid = 0;
+    bool is_err = false;
+    web_tool_research(&wcfg, qbuf.data, engine, max_sources, allow_archive, no_cache,
+                      has_st ? &st : NULL, has_st ? &ccfg : NULL,
+                      &g_cancel, &out, &bid, &is_err);
+    if (is_err) fprintf(stderr, "%s\n", out.data ? out.data : "research failed");
+    else printf("%s\n", out.data ? out.data : "");
+    buf_free(&out);
+    buf_free(&qbuf);
+    if (has_st) store_close(&st);
+    return is_err ? 1 : 0;
+}
+
+static int cmd_sources(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *sub = "list";
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            puts("usage: zaiq sources [list|render|reset] [--dir D]");
+            return 0;
+        }
+        if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); return 2; }
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "list") == 0 || strcmp(argv[i], "render") == 0 || strcmp(argv[i], "reset") == 0) {
+            sub = argv[i];
+        } else {
+            fprintf(stderr, "usage: zaiq sources [list|render|reset] [--dir D]\n");
+            return 2;
+        }
+    }
+    if (strcmp(sub, "reset") == 0) {
+        if (!web_ledger_reset(dir)) {
+            fprintf(stderr, "error: failed resetting web citation ledger\n");
+            return 1;
+        }
+        puts("web citation ledger reset");
+        return 0;
+    }
+    Buf out;
+    buf_init(&out);
+    web_ledger_render(dir, strcmp(sub, "render") == 0, &out);
+    printf("%s\n", out.data ? out.data : "");
+    buf_free(&out);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     install_sigint_handler();
@@ -4862,6 +5182,10 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "goal") == 0)     return cmd_goal(argc - 2, argv + 2);
     if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);
     if (strcmp(cmd, "auth") == 0)     return cmd_auth(argc - 2, argv + 2);
+    if (strcmp(cmd, "search") == 0)   return cmd_search(argc - 2, argv + 2);
+    if (strcmp(cmd, "scrape") == 0)   return cmd_scrape(argc - 2, argv + 2);
+    if (strcmp(cmd, "research") == 0) return cmd_research(argc - 2, argv + 2);
+    if (strcmp(cmd, "sources") == 0)  return cmd_sources(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);
     if (strcmp(cmd, "mcp") == 0)      return cmd_mcp(argc - 2, argv + 2);

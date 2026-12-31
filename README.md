@@ -16,13 +16,13 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~390 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~530 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
 
 ### By the Numbers
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size** | **~390 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
+| **Binary size** | **~530 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
 | **Resident memory (RSS)** | **~2.6 MB** idle | ~30–100× lighter than typical JS/Python agent CLIs |
 | **Build time** | **< 1 second** (`cc` + `make`) | Native install on Linux, macOS, and WSL2 from source |
 | **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000 entries |
@@ -40,7 +40,7 @@
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~390 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
+| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~530 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
 | **Memory lookup** | Scans full JSON/Markdown logs or calls an embedding DB | **O(1) `mmap` index + single `pread()`** (`2.3 µs` p50 across 10,000 entries) |
 | **Compaction** | Slow, lossy LLM summarization calls that cost extra tokens | **Deterministic ≤5K tiered compaction in `~50 µs`** (0 LLM calls, pinned invariants preserved) |
 | **Context runaway** | Silent drift, truncated tool pairs, or broken mid-turn loops | **Hard ≤128K ceiling + 90% auto-roll** preserving intact `assistant(tool_calls)` + `tool` bridges |
@@ -63,7 +63,9 @@ flowchart LR
     O --> H["HTTP / OpenAI-Compatible Port<br/>OpenAI · OpenRouter · Custom / Local APIs"]
     O --> A["Local CLI Subprocess Port<br/>Codex Device Code · Optional CLI Adapters"]
     O --> E["Extensions & MCP Gateway<br/>SKILL.md · Plugins · Stdio & HTTP MCP"]
+    O --> W["Native Web Research Engine (C11)<br/>Search · HTML->MD · SSRF Guard · [S#] Ledger"]
     O --> P["Subagent Pool (Single poll() Loop)<br/>≤6 Isolated Workers · --ro · M#/B# Ingest"]
+    W --> S
     P --> S
 ```
 
@@ -215,7 +217,15 @@ Zero-migration compatibility with existing skill/plugin setups — no files to r
   - **Meta-Tool Gateway (`mcp_list` + `mcp_call`)**: ~250 fixed tokens regardless of how many MCP servers you connect; large outputs (`> 2048 B`) automatically externalize to `B#` pointers.
   - **Hardened for YOLO mode**: Project-local MCP servers require explicit SHA-256-pinned trust (`/mcp trust` / `zaiq mcp trust`) before execution; `${ENV_VAR}` secrets expand strictly in wiped memory (and pass via `/dev/fd` pipe to `curl`, never `argv`/stderr/cache); `--ro` mode enforces live-verified `annotations.readOnlyHint: true` (fail-closed).
 
-### 6. Real-Time Terminal UX
+### 6. Native C11 Web Search, Scraping & Grounded Research (`web_search`, `web_scrape`, `web_research`)
+Zero-dependency native internet research built straight into the binary — no Python runtime or headless browser required:
+- **Multi-backend search cascade (`auto`)**: Uses local **SearXNG** (`SEARXNG_URL`), **Brave Search** (`BRAVE_API_KEY`), **Tavily** (`TAVILY_API_KEY`), or falls back to **built-in DuckDuckGo HTML parsing** with zero API keys required. Deduplicates canonical URLs (stripping `utm_*`/`fbclid`/`gclid` trackers) and caches responses in `.zaiq/web_cache/` (`15m` search / `60m` scrape TTL).
+- **SSRF-hardened GET + DNS IP Pinning**: Blocks loopback, RFC1918, CGNAT (`100.64.0.0/10`), cloud IMDS (`169.254.169.254`), and private/link-local IPv6 (`::1`, `fc00::/7`, `fe80::/10`, `::ffff:127.0.0.1`), pins validated public IPs (direct `sockaddr` on HTTP, `--resolve` via `/dev/fd` pipe on HTTPS), validates every redirect hop manually (`<=5`), rejects binary payloads at header arrival, and caps downloads at `2 MiB`.
+- **Linear-time HTML-to-Markdown + Lightweight Selector**: Pure-C11 entity decoder, boilerplate stripping (`<script>`, `<style>`, `<nav>`, `<footer>`, `<aside>`), headings/lists/tables/code blocks, RSS/Atom/JSON support, optional Scrapling-style selector (`article`, `#content`, `.markdown-body`), ANSI escape stripping, and `[UNTRUSTED WEB CONTENT]` framing.
+- **Honest Block Detection & Grounded Citations (`[S#]`)**: Detects HTTP 403/429/503, WAF/Cloudflare interstitials, and empty JS-only shells without bypassing CAPTCHAs; optional legitimate provenance recovery (`--archive`) checks the Wayback Machine (explicitly tagged `snapshot (YYYY-MM-DD)`) or `JINA_API_KEY`. Every scraped source gets a stable `[S#]` entry in `.zaiq/web_sources.jsonl` and large pages (`>2 KB`) auto-externalize into `B#` pointers.
+- **Bounded Parallel Research**: `zaiq research "<query>"` / `/research` / `web_research` fans out up to **4 concurrent** C11 fetches (`<=6` sources), ranking official/primary documentation domains first.
+
+### 7. Real-Time Terminal UX
 - Minimalist pastel-blue ANSI 256 palette (`NO_COLOR` and `isatty` aware; clean raw output when piped).
 - Opens clean on the normal buffer (`\x1b[2J\x1b[3J\x1b[H`) so native mouse-wheel scrollback and text selection always work.
 - Wrapped multi-row `termios` editor, live `/` command dropdown, interactive arrow-key `/provider`, `/model`, and `/effort` selectors, live header & status bar refresh, real-time mid-run steering (`↳ type to steer…`) with microsecond self-pipe spinner wakeup, live commentary (`◆`), and `thinking_tokens` telemetry.
@@ -251,6 +261,10 @@ make OPT="-O3"
 | `zaiq [chat] [options]` | Interactive REPL (or single-shot with `-p "<prompt>"`) |
 | `zaiq goal "<objective>" [options]` | Autonomous loop with `<=5K` rolls, `--verify-cmd`, `--max-iters`, `--max-tokens` |
 | `zaiq auth [status\|set\|clear\|openai-device]` | Configure `0600` API keys, presets/custom URLs, or OpenAI Codex Device Code login |
+| `zaiq search <query> [--engine E] [--limit N]` | Native C11 web search (`auto\|searxng\|brave\|tavily\|ddg`, `--json`, `--no-cache`) |
+| `zaiq scrape <url> [--selector S] [--archive]` | SSRF-hardened HTML-to-Markdown scrape with `[S#]` provenance & `B#` externalization |
+| `zaiq research <query> [--sources N] [--archive]` | Parallel multi-source search + scrape dossier with grounded `[S#]` citations |
+| `zaiq sources [list\|render\|reset] [--dir D]` | Inspect, render Markdown `## Sources`, or reset `.zaiq/web_sources.jsonl` |
 | `zaiq subagent run --task "[role:]brief" ...` | Run up to 6 isolated parallel workers (`--ro`, `--parallel N`, `--timeout S`) |
 | `zaiq skills [list\|find Q\|read NAME]` | Discover, search, and read `SKILL.md` skills across ZaiQ/Claude/Agents roots |
 | `zaiq plugin [list\|enable\|disable\|install URL]` | Manage compatible plugin bundles and install from Git |
@@ -269,6 +283,8 @@ make OPT="-O3"
 | `/provider [name\|preset]` | Interactive backend picker or instant switch (`openai`, `openrouter`, `custom`, `codex`, `agy`, or preset) |
 | `/model [id]` / `/effort [level]` | Interactive arrow-key selector or direct model override (persisted automatically) |
 | `/agents [@model] [--ro] <t1> \| <t2>` | Fan out isolated parallel subagents (`/sub`, `/swarm`, `/agents list`) |
+| `/search <query>` / `/scrape <url> [sel]` | Run native C11 web search or HTML-to-Markdown scrape live |
+| `/research <query>` / `/sources [render\|reset]` | Parallel multi-source web research or inspect/render `[S#]` citations |
 | `/skills [query\|reload]` / `/<skill-name>` | List/search installed skills or activate a skill directly in your prompt |
 | `/plugins [list\|enable\|disable\|install\|reload]` | Manage compatible plugins live |
 | `/mcp [list\|tools\|trust\|refresh\|restart]` | Inspect, trust project `.mcp.json`, refresh schemas, or restart MCP servers |

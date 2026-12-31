@@ -84,7 +84,36 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"id\":{\"type\":\"integer\"},"
         "\"offset\":{\"type\":\"integer\"},"
         "\"max_bytes\":{\"type\":\"integer\"}"
-        "},\"required\":[\"id\"]}}}"
+        "},\"required\":[\"id\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"web_search\","
+        "\"description\":\"Search the public web (auto: SearXNG, Brave, Tavily, or built-in DuckDuckGo) with canonical URL dedup and TTL cache.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"searxng\",\"brave\",\"tavily\",\"ddg\"]},"
+        "\"limit\":{\"type\":\"integer\"},"
+        "\"no_cache\":{\"type\":\"boolean\"}"
+        "},\"required\":[\"query\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"web_scrape\","
+        "\"description\":\"Fetch a public web page (SSRF-hardened), extract clean Markdown + metadata + provenance [S#], auto-externalizing >2KB to B#.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"url\":{\"type\":\"string\"},"
+        "\"selector\":{\"type\":\"string\"},"
+        "\"include_links\":{\"type\":\"boolean\"},"
+        "\"allow_archive\":{\"type\":\"boolean\"},"
+        "\"no_cache\":{\"type\":\"boolean\"}"
+        "},\"required\":[\"url\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"web_research\","
+        "\"description\":\"Parallel multi-source web research: searches, ranks primary sources, scrapes up to 6 pages concurrently, registers grounded [S#] citations and B# blobs.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"max_sources\":{\"type\":\"integer\"},"
+        "\"engine\":{\"type\":\"string\",\"enum\":[\"auto\",\"searxng\",\"brave\",\"tavily\",\"ddg\"]},"
+        "\"allow_archive\":{\"type\":\"boolean\"},"
+        "\"no_cache\":{\"type\":\"boolean\"}"
+        "},\"required\":[\"query\"]}}}"
     );
     if (!read_only) {
         buf_append_str(out,
