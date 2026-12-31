@@ -34,7 +34,7 @@ lines = [
     "",
     f"/* raw={len(raw)} bytes, gzip={len(gz)} bytes, icon_svg={len(icon_svg)} bytes */",
     f'#define ZAIQ_DESKTOP_SCRIPT_SHA256 "{sha}"',
-    f"static const char ZAIQ_ICON_SVG[] = {icon_c_str};",
+    f"#define ZAIQ_ICON_SVG {icon_c_str}",
     "",
     "static const unsigned char ZAIQ_DESKTOP_HTML_GZ[] = {",
 ]

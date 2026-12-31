@@ -819,6 +819,7 @@ static bool desk_is_existing_dir(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+#ifndef __APPLE__
 /* Walk relative path components under base_fd strictly with O_NOFOLLOW + owner check (zero symlink traversal). */
 static int desk_open_rel_chain_nofollow(int base_fd, const char *rel, bool create, mode_t mode) {
     if (base_fd < 0 || !rel || !rel[0] || rel[0] == '/') return -1;
@@ -853,6 +854,7 @@ static int desk_open_rel_chain_nofollow(int base_fd, const char *rel, bool creat
     }
     return cur;
 }
+#endif
 
 /* Dirfd-anchored atomic file write with O_NOFOLLOW + symlink leaf refusal + owner check + fsync. */
 static bool desk_atomic_write_dirfd(int dfd, const char *filename, const void *data, size_t len, mode_t mode) {
@@ -3183,10 +3185,14 @@ bool desktop_launch_window_tracked(uint16_t port, const char *launch_code, const
 #else
     (void)core_resolve_exec("xdg-open", fb_exe, sizeof(fb_exe));
 #endif
-    if (!browser_exe[0] && !fb_exe[0]) return false;
+    if (!browser_exe[0] && !fb_exe[0]) {
+        wipe_bytes(url, sizeof(url));
+        wipe_bytes(app_arg, sizeof(app_arg));
+        return false;
+    }
 
-    char profile_arg[4200] = {0};
 #ifndef __APPLE__
+    char profile_arg[4200] = {0};
     /* Avoid Snap-confined Chromium refusing custom --user-data-dir outside ~/snap */
     if (browser_exe[0] && strstr(browser_exe, "/snap/") == NULL) {
         const char *xdg_cache = getenv("XDG_CACHE_HOME");
@@ -3202,7 +3208,11 @@ bool desktop_launch_window_tracked(uint16_t port, const char *launch_code, const
 #endif
 
     pid_t p1 = fork();
-    if (p1 < 0) return false;
+    if (p1 < 0) {
+        wipe_bytes(url, sizeof(url));
+        wipe_bytes(app_arg, sizeof(app_arg));
+        return false;
+    }
     if (p1 == 0) {
         (void)setsid();
         pid_t p2 = fork();
