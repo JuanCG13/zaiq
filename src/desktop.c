@@ -9,6 +9,7 @@
 #include "mcp.h"
 #include "migrate.h"
 #include "odd.h"
+#include "projects.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -79,6 +80,7 @@ struct DesktopServer {
     char                  home_dir[4096];
     char                  self_exe[4096];
     char                  project_id[64];
+    char                  active_proj_id[40];
     bool                  read_only;
 
     int                   wake_pipe[2];
@@ -94,14 +96,16 @@ struct DesktopServer {
     char                  model[256];
     char                  effort[24];
 
-    /* Active background chat turn */
+    /* Active background chat turn & workspace-switch serialization */
     bool                  running;
+    bool                  switching_ws;
     bool                  worker_started;
     pthread_t             worker_tid;
     pid_t                 child_pgid;
     _Atomic int           run_cancel;
     _Atomic int           pick_busy;
     char                  steer_chat_id[64];
+    char                  steer_store_dir[4096];
 
     ConnSlot              conns[DESKTOP_MAX_CONNS];
     SseSub                subs[DESKTOP_MAX_SSE];
@@ -802,6 +806,8 @@ typedef struct {
     char cwd[4096];
     char store_dir[4096];
     char project_id[64];
+    char active_proj_id[40];
+    char active_chat[64];
 } DeskWsSnap;
 
 static void desk_ws_snap(DesktopServer *srv, DeskWsSnap *out) {
@@ -810,6 +816,8 @@ static void desk_ws_snap(DesktopServer *srv, DeskWsSnap *out) {
     snprintf(out->cwd, sizeof(out->cwd), "%s", srv->cwd);
     snprintf(out->store_dir, sizeof(out->store_dir), "%s", srv->store_dir);
     snprintf(out->project_id, sizeof(out->project_id), "%s", srv->project_id);
+    snprintf(out->active_proj_id, sizeof(out->active_proj_id), "%s", srv->active_proj_id);
+    snprintf(out->active_chat, sizeof(out->active_chat), "%s", srv->active_chat);
     pthread_mutex_unlock(&srv->mu);
 }
 
@@ -817,6 +825,113 @@ static bool desk_is_existing_dir(const char *path) {
     if (!path || path[0] != '/') return false;
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool desk_is_home_or_root(const char *path, const char *home_dir) {
+    if (!path || !path[0] || strcmp(path, "/") == 0) return true;
+    if (home_dir && home_dir[0]) {
+        char hrp[PATH_MAX];
+        if (strcmp(path, home_dir) == 0) return true;
+        if (realpath(home_dir, hrp) && strcmp(path, hrp) == 0) return true;
+    }
+    return false;
+}
+
+static void desk_resolve_rec_store(const SessionMetaRec *mrec, const char *fallback_store,
+                                   char *out, size_t cap) {
+    snprintf(out, cap, "%s", fallback_store ? fallback_store : "");
+    if (!mrec) return;
+    if (mrec->store_dir[0] == '/') {
+        snprintf(out, cap, "%s", mrec->store_dir);
+    } else if (mrec->store_dir[0] && mrec->cwd[0] == '/') {
+        (void)path_join(out, cap, mrec->cwd, mrec->store_dir);
+    }
+}
+
+static void desk_resolve_chat_store(const char *home_dir, const char *fallback_store,
+                                    const char *chat_id, char *out, size_t cap) {
+    snprintf(out, cap, "%s", fallback_store ? fallback_store : "");
+    if (!home_dir || !chat_id || !chat_id[0] || strcmp(chat_id, "default") == 0) return;
+    if (!session_valid_id(chat_id)) return;
+    SessionMetaRec mrec;
+    if (session_reg_get(home_dir, chat_id, &mrec)) {
+        desk_resolve_rec_store(&mrec, fallback_store, out, cap);
+    }
+}
+
+static bool desk_proj_in_store(const ProjStore *ps, const char *pid) {
+    if (!ps || !pid || !pid[0]) return false;
+    for (size_t i = 0; i < ps->n; i++) {
+        if (strcmp(ps->items[i].id, pid) == 0) return true;
+    }
+    return false;
+}
+
+static bool desk_str_contains_ci(const char *hay, const char *ndl) {
+    if (!ndl || !ndl[0]) return true;
+    if (!hay || !hay[0]) return false;
+    size_t nlen = strlen(ndl);
+    for (const char *p = hay; *p; p++) {
+        size_t j = 0;
+        while (j < nlen && p[j] &&
+               tolower((unsigned char)p[j]) == tolower((unsigned char)ndl[j])) j++;
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static bool desk_proj_has_cwd(const ProjRec *pr, const char *cwd) {
+    if (!pr || !cwd || !cwd[0]) return false;
+    for (size_t f = 0; f < pr->n_folders; f++) {
+        if (strcmp(pr->folders[f].path, cwd) == 0) return true;
+    }
+    return false;
+}
+
+static bool desk_proj_id_exists(const char *home_dir, const char *pid) {
+    if (!proj_valid_id(pid)) return false;
+    ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+    if (!ps) return false;
+    bool found = false;
+    if (projects_load(home_dir, ps)) {
+        for (size_t i = 0; i < ps->n; i++) {
+            if (strcmp(ps->items[i].id, pid) == 0) { found = true; break; }
+        }
+    }
+    free(ps);
+    return found;
+}
+
+static void desk_emit_proj_json(Buf *b, const ProjRec *r, const char *active_proj_id,
+                                const char *active_cwd, uint32_t chat_count) {
+    bool is_act = (active_proj_id && active_proj_id[0] && strcmp(r->id, active_proj_id) == 0);
+    buf_append_str(b, "{\"id\":");
+    buf_append_json_str(b, r->id, strlen(r->id));
+    buf_append_str(b, ",\"name\":");
+    buf_append_json_str(b, r->name, strlen(r->name));
+    buf_append_str(b, ",\"color\":");
+    buf_append_json_str(b, r->color, strlen(r->color));
+    buf_append_str(b, ",\"source\":");
+    buf_append_json_str(b, r->source, strlen(r->source));
+    buf_append_f(b, ",\"pinned\":%s,\"active\":%s,\"active_folder\":%zu,\"updated_at\":%llu,\"chat_count\":%u,\"folders\":[",
+                 r->pinned ? "true" : "false", is_act ? "true" : "false",
+                 r->active_folder, (unsigned long long)r->updated_at, chat_count);
+    for (size_t f = 0; f < r->n_folders; f++) {
+        if (f > 0) buf_append_ch(b, ',');
+        bool exists = desk_is_existing_dir(r->folders[f].path);
+        char gb[128] = {0};
+        if (exists) ui_detect_git_branch(r->folders[f].path, gb, sizeof(gb));
+        bool fact = is_act && active_cwd && strcmp(r->folders[f].path, active_cwd) == 0;
+        buf_append_str(b, "{\"path\":");
+        buf_append_json_str(b, r->folders[f].path, strlen(r->folders[f].path));
+        buf_append_str(b, ",\"label\":");
+        buf_append_json_str(b, r->folders[f].label, strlen(r->folders[f].label));
+        buf_append_str(b, ",\"git_branch\":");
+        buf_append_json_str(b, gb, strlen(gb));
+        buf_append_f(b, ",\"exists\":%s,\"active\":%s}",
+                     exists ? "true" : "false", fact ? "true" : "false");
+    }
+    buf_append_str(b, "]}");
 }
 
 #ifndef __APPLE__
@@ -1125,6 +1240,7 @@ typedef struct {
     char           chat_id[64];
     char           cwd[4096];
     char           store_dir[4096];
+    bool           keep_reg_cwd;
     char           prompt[16384];
     char           image_path[4096];
 } ChatRunArgs;
@@ -1149,8 +1265,13 @@ static void *chat_worker_thread(void *arg) {
     snprintf(prov, sizeof(prov), "%s", srv->provider);
     snprintf(mod, sizeof(mod), "%s", srv->model);
     snprintf(eff, sizeof(eff), "%s", srv->effort);
-    if (!srv->read_only) snprintf(srv->steer_chat_id, sizeof(srv->steer_chat_id), "%s", ca->chat_id);
-    else srv->steer_chat_id[0] = '\0';
+    if (!srv->read_only) {
+        snprintf(srv->steer_chat_id, sizeof(srv->steer_chat_id), "%s", ca->chat_id);
+        snprintf(srv->steer_store_dir, sizeof(srv->steer_store_dir), "%s", ca->store_dir);
+    } else {
+        srv->steer_chat_id[0] = '\0';
+        srv->steer_store_dir[0] = '\0';
+    }
     pthread_mutex_unlock(&srv->mu);
 
     char steer_kv[4200] = {0};
@@ -1345,6 +1466,7 @@ static void *chat_worker_thread(void *arg) {
 
     pthread_mutex_lock(&srv->mu);
     srv->steer_chat_id[0] = '\0';
+    srv->steer_store_dir[0] = '\0';
     pthread_mutex_unlock(&srv->mu);
 
     /* A6: Clean up temporary desk_* image copy after child finishes ingesting it. */
@@ -1364,8 +1486,9 @@ static void *chat_worker_thread(void *arg) {
             strcmp(existing.title, "New Chat") == 0 && title_hint[0]) {
             t_upd = title_hint;
         }
-        (void)session_reg_touch(srv->home_dir, ca->chat_id, ca->cwd, ca->store_dir,
-                                t_upd, prov, mod, 2u);
+        (void)session_reg_touch(srv->home_dir, ca->chat_id,
+                                ca->keep_reg_cwd ? NULL : ca->cwd,
+                                ca->store_dir, t_upd, prov, mod, 2u);
     }
 
     if (atomic_load(&srv->run_cancel)) sse_broadcast_text(srv, "done", "cancelled");
@@ -1377,6 +1500,7 @@ cleanup:
     pthread_mutex_lock(&srv->mu);
     srv->running = false;
     srv->steer_chat_id[0] = '\0';
+    srv->steer_store_dir[0] = '\0';
     pthread_mutex_unlock(&srv->mu);
     free(ca);
     return NULL;
@@ -1384,7 +1508,7 @@ cleanup:
 
 /* ---- API Handlers ---- */
 
-static void desk_compute_telemetry(const DeskWsSnap *ws, const char *chat_id,
+static void desk_compute_telemetry(const char *home_dir, const DeskWsSnap *ws, const char *chat_id,
                                    const char *safe_odd_path,
                                    uint32_t *mem_cnt_out, uint32_t *blob_cnt_out,
                                    size_t *wm_tok_out, size_t *ctx_tok_out,
@@ -1405,7 +1529,9 @@ static void desk_compute_telemetry(const DeskWsSnap *ws, const char *chat_id,
 
     bool is_legacy = (!chat_id || !chat_id[0] || strcmp(chat_id, "default") == 0);
     if (is_legacy || session_valid_id(chat_id)) {
-        int dfd = desk_open_leaf_dir_nofollow(ws->store_dir, false, 0755);
+        char chat_sdir[4096];
+        desk_resolve_chat_store(home_dir, ws->store_dir, chat_id, chat_sdir, sizeof(chat_sdir));
+        int dfd = desk_open_leaf_dir_nofollow(chat_sdir, false, 0755);
         if (dfd >= 0) {
             int sfd_file = -1;
             if (is_legacy) {
@@ -1495,9 +1621,25 @@ static void handle_api_state(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
     uint32_t mem_cnt = 0, blob_cnt = 0;
     size_t wm_tok = 0, ctx_tok = 0;
     uint64_t in_tok = 0, out_tok = 0;
-    desk_compute_telemetry(ws, achat, odd.doc_path[0] ? odd.doc_path : NULL,
+    desk_compute_telemetry(srv->home_dir, ws, achat, odd.doc_path[0] ? odd.doc_path : NULL,
                            &mem_cnt, &blob_cnt,
                            &wm_tok, &ctx_tok, &in_tok, &out_tok);
+
+    char ap_name[80] = {0}, ap_color[16] = "sky";
+    size_t ap_folder_idx = 0, proj_count = 0;
+    ProjStore *pstore = (ProjStore *)calloc(1u, sizeof(ProjStore));
+    if (pstore && projects_load(srv->home_dir, pstore)) {
+        proj_count = pstore->n;
+        for (size_t pi = 0; pi < pstore->n; pi++) {
+            if (ws->active_proj_id[0] && strcmp(pstore->items[pi].id, ws->active_proj_id) == 0) {
+                snprintf(ap_name, sizeof(ap_name), "%s", pstore->items[pi].name);
+                snprintf(ap_color, sizeof(ap_color), "%s", pstore->items[pi].color);
+                ap_folder_idx = pstore->items[pi].active_folder;
+                break;
+            }
+        }
+    }
+    free(pstore);
 
     Buf b; buf_init(&b);
     buf_append_str(&b, "{\"version\":");
@@ -1510,6 +1652,13 @@ static void handle_api_state(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
     buf_append_json_str(&b, git_branch, strlen(git_branch));
     buf_append_str(&b, ",\"project\":");
     buf_append_json_str(&b, ws->project_id, strlen(ws->project_id));
+    buf_append_str(&b, ",\"active_project_id\":");
+    buf_append_json_str(&b, ws->active_proj_id, strlen(ws->active_proj_id));
+    buf_append_str(&b, ",\"active_project_name\":");
+    buf_append_json_str(&b, ap_name[0] ? ap_name : cwd_short, strlen(ap_name[0] ? ap_name : cwd_short));
+    buf_append_str(&b, ",\"active_project_color\":");
+    buf_append_json_str(&b, ap_color, strlen(ap_color));
+    buf_append_f(&b, ",\"active_folder_index\":%zu,\"project_count\":%zu", ap_folder_idx, proj_count);
     buf_append_str(&b, ",\"provider\":");
     buf_append_json_str(&b, prov, strlen(prov));
     buf_append_str(&b, ",\"model\":");
@@ -1591,36 +1740,243 @@ static void handle_api_workspaces(DesktopServer *srv, const DeskWsSnap *ws, int 
     free(paths);
 }
 
+static void handle_api_projects(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
+    ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+    SessionMetaRec *srecs = (SessionMetaRec *)calloc(256u, sizeof(SessionMetaRec));
+    if (!ps || !srecs) {
+        free(ps); free(srecs);
+        send_err_json(fd, 500, "Internal Server Error", "oom");
+        return;
+    }
+    (void)projects_load(srv->home_dir, ps);
+    ChatOrgMap cmap = {0};
+    (void)chat_org_load(srv->home_dir, &cmap);
+    size_t sn = 0;
+    (void)session_reg_list(srv->home_dir, NULL, NULL, srecs, 256u, &sn);
+
+    size_t order[PROJ_MAX_PROJECTS];
+    for (size_t i = 0; i < ps->n; i++) order[i] = i;
+    for (size_t i = 0; i < ps->n; i++) {
+        for (size_t j = i + 1u; j < ps->n; j++) {
+            const ProjRec *a = &ps->items[order[i]];
+            const ProjRec *c = &ps->items[order[j]];
+            bool swap = false;
+            if (a->pinned != c->pinned) swap = (!a->pinned && c->pinned);
+            else if (c->updated_at > a->updated_at) swap = true;
+            if (swap) { size_t t = order[i]; order[i] = order[j]; order[j] = t; }
+        }
+    }
+
+    Buf b; buf_init(&b);
+    buf_append_str(&b, "{\"active_project_id\":");
+    buf_append_json_str(&b, ws->active_proj_id, strlen(ws->active_proj_id));
+    buf_append_str(&b, ",\"projects\":[");
+    for (size_t oi = 0; oi < ps->n; oi++) {
+        const ProjRec *r = &ps->items[order[oi]];
+        uint32_t ccnt = 0;
+        for (size_t si = 0; si < sn; si++) {
+            const ChatOrgRec *org = chat_org_find(&cmap, srecs[si].id);
+            if (org && org->archived) continue;
+            bool has_live_pid = (org && org->project_id[0] && desk_proj_in_store(ps, org->project_id));
+            bool match = has_live_pid
+                ? (strcmp(org->project_id, r->id) == 0)
+                : desk_proj_has_cwd(r, srecs[si].cwd);
+            if (match) ccnt++;
+        }
+        if (oi > 0) buf_append_ch(&b, ',');
+        desk_emit_proj_json(&b, r, ws->active_proj_id, ws->cwd, ccnt);
+    }
+    buf_append_str(&b, "]}");
+    send_json_resp(fd, 200, "OK", b.data, b.len);
+    buf_free(&b);
+    chat_org_free(&cmap);
+    free(srecs);
+    free(ps);
+}
+
+static void handle_api_projects_discover(DesktopServer *srv, int fd) {
+    ProjDiscoverItem *items = (ProjDiscoverItem *)calloc(PROJ_MAX_DISCOVER, sizeof(ProjDiscoverItem));
+    if (!items) {
+        send_err_json(fd, 500, "Internal Server Error", "oom");
+        return;
+    }
+    size_t n = projects_discover_external(srv->home_dir, items, PROJ_MAX_DISCOVER);
+    Buf b; buf_init(&b);
+    buf_append_str(&b, "{\"items\":[");
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) buf_append_ch(&b, ',');
+        buf_append_str(&b, "{\"name\":");
+        buf_append_json_str(&b, items[i].name, strlen(items[i].name));
+        buf_append_str(&b, ",\"source\":");
+        buf_append_json_str(&b, items[i].source, strlen(items[i].source));
+        buf_append_str(&b, ",\"git_branch\":");
+        buf_append_json_str(&b, items[i].git_branch, strlen(items[i].git_branch));
+        buf_append_f(&b, ",\"already_imported\":%s,\"folders\":[",
+                     items[i].already_imported ? "true" : "false");
+        for (size_t f = 0; f < items[i].n_folders; f++) {
+            if (f > 0) buf_append_ch(&b, ',');
+            buf_append_str(&b, "{\"path\":");
+            buf_append_json_str(&b, items[i].folders[f].path, strlen(items[i].folders[f].path));
+            buf_append_str(&b, ",\"label\":");
+            buf_append_json_str(&b, items[i].folders[f].label, strlen(items[i].folders[f].label));
+            buf_append_ch(&b, '}');
+        }
+        buf_append_str(&b, "]}");
+    }
+    buf_append_str(&b, "]}");
+    send_json_resp(fd, 200, "OK", b.data, b.len);
+    buf_free(&b);
+    free(items);
+}
+
 static void handle_api_chats(DesktopServer *srv, const DeskWsSnap *ws, const HttpReq *req, int fd) {
-    char q[128] = {0};
-    if (query_get_param_strict(req->query, "q", q, sizeof(q)) < 0) {
+    char q[128] = {0}, proj_q[48] = {0}, all_q[8] = {0}, tag_q[32] = {0}, grp_q[64] = {0}, arch_q[8] = {0};
+    if (query_get_param_strict(req->query, "q", q, sizeof(q)) < 0 ||
+        query_get_param_strict(req->query, "project", proj_q, sizeof(proj_q)) < 0 ||
+        query_get_param_strict(req->query, "all", all_q, sizeof(all_q)) < 0 ||
+        query_get_param_strict(req->query, "tag", tag_q, sizeof(tag_q)) < 0 ||
+        query_get_param_strict(req->query, "group", grp_q, sizeof(grp_q)) < 0 ||
+        query_get_param_strict(req->query, "archived", arch_q, sizeof(arch_q)) < 0) {
         send_err_json(fd, 400, "Bad Request", "invalid query parameter");
         return;
     }
-    SessionMetaRec recs[128];
+    bool want_all  = (strcmp(all_q, "1") == 0);
+    bool want_arch = (strcmp(arch_q, "1") == 0);
+    char norm_tag_f[28] = {0};
+    if (tag_q[0]) (void)proj_norm_tag(tag_q, norm_tag_f, sizeof(norm_tag_f));
+
+    SessionMetaRec *recs = (SessionMetaRec *)calloc(256u, sizeof(SessionMetaRec));
+    ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+    if (!recs || !ps) {
+        free(recs); free(ps);
+        send_err_json(fd, 500, "Internal Server Error", "oom");
+        return;
+    }
     size_t n = 0;
-    /* Scope sidebar chats to active workspace ws->cwd so messages & deletes always match store_dir! */
-    if (!session_reg_list(srv->home_dir, ws->cwd, q[0] ? q : NULL, recs, 128u, &n)) {
+    if (!session_reg_list(srv->home_dir, NULL, NULL, recs, 256u, &n)) {
+        free(recs); free(ps);
         send_err_json(fd, 500, "Internal Server Error", "failed reading chat registry");
         return;
     }
+    (void)projects_load(srv->home_dir, ps);
+    ChatOrgMap cmap = {0};
+    (void)chat_org_load(srv->home_dir, &cmap);
+
+    const char *scope_pid = proj_q[0] ? proj_q : ws->active_proj_id;
+    const ProjRec *scope_proj = NULL;
+    if (!want_all && scope_pid[0]) {
+        for (size_t pi = 0; pi < ps->n; pi++) {
+            if (strcmp(ps->items[pi].id, scope_pid) == 0) { scope_proj = &ps->items[pi]; break; }
+        }
+    }
+
+    char groups[32][48];
+    size_t n_groups = 0;
+    char tags[48][28];
+    size_t n_tags = 0;
+
     Buf b; buf_init(&b);
     buf_append_str(&b, "{\"chats\":[");
+    size_t emitted = 0;
     for (size_t i = 0; i < n; i++) {
-        if (i > 0) buf_append_ch(&b, ',');
+        const ChatOrgRec *org = chat_org_find(&cmap, recs[i].id);
+        bool has_live_pid = (org && org->project_id[0] && desk_proj_in_store(ps, org->project_id));
+        const char *eff_pid = has_live_pid ? org->project_id : "";
+        char inferred_pid[40] = {0};
+        if (!eff_pid[0] && projects_match_cwd(ps, recs[i].cwd, inferred_pid, sizeof(inferred_pid), NULL)) {
+            eff_pid = inferred_pid;
+        }
+
+        if (!want_all) {
+            if (scope_proj) {
+                bool in_p = has_live_pid
+                    ? (strcmp(org->project_id, scope_proj->id) == 0)
+                    : desk_proj_has_cwd(scope_proj, recs[i].cwd);
+                if (!in_p) continue;
+            } else if (strcmp(recs[i].cwd, ws->cwd) != 0) {
+                continue;
+            }
+        }
+
+        bool is_arch = org ? org->archived : false;
+        /* Collect groups & tags for filter strip across non-archived chats in project scope */
+        if (!is_arch && org) {
+            if (org->group[0] && n_groups < 32u) {
+                bool gd = false;
+                for (size_t g = 0; g < n_groups; g++) if (strcmp(groups[g], org->group) == 0) { gd = true; break; }
+                if (!gd) snprintf(groups[n_groups++], sizeof(groups[0]), "%s", org->group);
+            }
+            for (size_t t = 0; t < org->n_tags && n_tags < 48u; t++) {
+                bool td = false;
+                for (size_t u = 0; u < n_tags; u++) if (strcmp(tags[u], org->tags[t]) == 0) { td = true; break; }
+                if (!td) snprintf(tags[n_tags++], sizeof(tags[0]), "%s", org->tags[t]);
+            }
+        }
+
+        if (want_arch ? !is_arch : is_arch) continue;
+        if (grp_q[0] && (!org || strcmp(org->group, grp_q) != 0)) continue;
+        if (norm_tag_f[0]) {
+            bool ht = false;
+            if (org) {
+                for (size_t t = 0; t < org->n_tags; t++) {
+                    if (strcmp(org->tags[t], norm_tag_f) == 0) { ht = true; break; }
+                }
+            }
+            if (!ht) continue;
+        }
+        if (q[0]) {
+            const char *qs = (q[0] == '#' && q[1]) ? (q + 1) : q;
+            bool mq = desk_str_contains_ci(recs[i].title, qs) ||
+                      (org && desk_str_contains_ci(org->group, qs));
+            if (!mq && org) {
+                for (size_t t = 0; t < org->n_tags; t++) {
+                    if (desk_str_contains_ci(org->tags[t], qs)) { mq = true; break; }
+                }
+            }
+            if (!mq) continue;
+        }
+
+        if (emitted > 0) buf_append_ch(&b, ',');
+        emitted++;
         buf_append_str(&b, "{\"id\":");
         buf_append_json_str(&b, recs[i].id, strlen(recs[i].id));
         buf_append_str(&b, ",\"title\":");
         buf_append_json_str(&b, recs[i].title, strlen(recs[i].title));
         buf_append_str(&b, ",\"cwd\":");
         buf_append_json_str(&b, recs[i].cwd, strlen(recs[i].cwd));
-        buf_append_f(&b, ",\"pinned\":%s,\"msg_count\":%u,\"updated_ts\":%llu}",
+        buf_append_str(&b, ",\"project_id\":");
+        buf_append_json_str(&b, eff_pid, strlen(eff_pid));
+        buf_append_str(&b, ",\"group\":");
+        const char *gr = org ? org->group : "";
+        buf_append_json_str(&b, gr, strlen(gr));
+        buf_append_str(&b, ",\"tags\":[");
+        if (org) {
+            for (size_t t = 0; t < org->n_tags; t++) {
+                if (t > 0) buf_append_ch(&b, ',');
+                buf_append_json_str(&b, org->tags[t], strlen(org->tags[t]));
+            }
+        }
+        buf_append_f(&b, "],\"archived\":%s,\"pinned\":%s,\"msg_count\":%u,\"updated_ts\":%llu}",
+                     is_arch ? "true" : "false",
                      (recs[i].flags & SESS_FLAG_PINNED) ? "true" : "false",
                      recs[i].msg_count, (unsigned long long)recs[i].updated_ts);
+    }
+    buf_append_str(&b, "],\"groups\":[");
+    for (size_t g = 0; g < n_groups; g++) {
+        if (g > 0) buf_append_ch(&b, ',');
+        buf_append_json_str(&b, groups[g], strlen(groups[g]));
+    }
+    buf_append_str(&b, "],\"tags\":[");
+    for (size_t t = 0; t < n_tags; t++) {
+        if (t > 0) buf_append_ch(&b, ',');
+        buf_append_json_str(&b, tags[t], strlen(tags[t]));
     }
     buf_append_str(&b, "]}");
     send_json_resp(fd, 200, "OK", b.data, b.len);
     buf_free(&b);
+    chat_org_free(&cmap);
+    free(ps);
+    free(recs);
 }
 
 static void handle_api_memory(DesktopServer *srv, const DeskWsSnap *ws, const HttpReq *req, int fd) {
@@ -1770,13 +2126,180 @@ static void handle_api_extensions(DesktopServer *srv, const DeskWsSnap *ws, int 
     ext_free(&ext);
 }
 
+static void handle_api_chats_merge(DesktopServer *srv, const DeskWsSnap *ws, const JsonVal *v, int fd) {
+    if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); return; }
+    const JsonVal *iarr = json_get(v, "ids");
+    size_t il = json_arr_len(iarr);
+    if (!iarr || iarr->type != JSON_ARR || il < 2u || il > 16u) {
+        send_err_json(fd, 400, "Bad Request", "merge requires 2..16 chat ids");
+        return;
+    }
+    SessionMetaRec *src_recs = (SessionMetaRec *)calloc(16u, sizeof(SessionMetaRec));
+    if (!src_recs) { send_err_json(fd, 500, "Internal Server Error", "oom"); return; }
+
+    size_t n_src = 0;
+    bool merge_bad = false;
+    for (size_t i = 0; i < il; i++) {
+        const JsonVal *ie = json_arr_get(iarr, i);
+        const char *cid_i = (ie && ie->type == JSON_STR) ? ie->u.str.ptr : "";
+        if (!session_valid_id(cid_i)) { merge_bad = true; break; }
+        for (size_t d = 0; d < n_src; d++) {
+            if (strcmp(src_recs[d].id, cid_i) == 0) { merge_bad = true; break; }
+        }
+        if (merge_bad || !session_reg_get(srv->home_dir, cid_i, &src_recs[n_src])) {
+            merge_bad = true;
+            break;
+        }
+        n_src++;
+    }
+    if (merge_bad || n_src < 2u) {
+        free(src_recs);
+        send_err_json(fd, 400, "Bad Request", "all merge ids must be unique existing chats");
+        return;
+    }
+
+    const char *raw_title = json_get_str(v, "title", "");
+    char mtitle[128] = {0};
+    proj_sanitize_text(raw_title, mtitle, sizeof(mtitle));
+    if (!mtitle[0]) {
+        snprintf(mtitle, sizeof(mtitle), "Merged: %.48s + %zu more",
+                 src_recs[0].title[0] ? src_recs[0].title : src_recs[0].id, n_src - 1u);
+    }
+    const JsonVal *gv = json_get(v, "group");
+    const JsonVal *tv = json_get(v, "tags");
+    const char *grp_opt = (gv && gv->type == JSON_STR) ? gv->u.str.ptr : NULL;
+    const char *tptrs[PROJ_MAX_TAGS];
+    int n_tags = -1;
+    if (tv && tv->type == JSON_ARR) {
+        n_tags = 0;
+        size_t tl = json_arr_len(tv);
+        for (size_t ti = 0; ti < tl && n_tags < (int)PROJ_MAX_TAGS; ti++) {
+            const JsonVal *te = json_arr_get(tv, ti);
+            if (te && te->type == JSON_STR && te->u.str.ptr) tptrs[n_tags++] = te->u.str.ptr;
+        }
+    }
+
+    char prov[32], mod[256];
+    pthread_mutex_lock(&srv->mu);
+    snprintf(prov, sizeof(prov), "%s", srv->provider);
+    snprintf(mod, sizeof(mod), "%s", srv->model);
+    pthread_mutex_unlock(&srv->mu);
+
+    SessionMetaRec new_rec;
+    if (!session_reg_create(srv->home_dir, ws->cwd, ws->store_dir, mtitle, prov, mod, &new_rec)) {
+        free(src_recs);
+        send_err_json(fd, 500, "Internal Server Error", "failed creating merged chat");
+        return;
+    }
+
+    Session *dst = (Session *)calloc(1u, sizeof(Session));
+    Session *ss  = (Session *)calloc(1u, sizeof(Session));
+    char *sdir   = (char *)calloc(1u, 4096u);
+    uint32_t next_tid = 1u;
+    bool wrote_ok = false;
+    if (dst && ss && sdir) {
+        dst->fd = -1;
+        ss->fd = -1;
+        wrote_ok = session_open_chat(dst, ws->store_dir, new_rec.id);
+        if (wrote_ok) {
+            Buf hdr; buf_init(&hdr);
+            buf_append_f(&hdr, "Merged %zu chats into one combined thread (original chats preserved):\n", n_src);
+            for (size_t s = 0; s < n_src; s++) {
+                buf_append_f(&hdr, "- %s (%s)\n",
+                             src_recs[s].title[0] ? src_recs[s].title : src_recs[s].id,
+                             src_recs[s].id);
+            }
+            TurnMsg hm;
+            memset(&hm, 0, sizeof(hm));
+            hm.turn_id = next_tid++;
+            hm.role = TURN_USER;
+            hm.content = hdr.data ? hdr.data : "";
+            (void)session_append_turn(dst, &hm);
+            buf_free(&hdr);
+
+            const uint32_t MAX_MERGED_TURNS = 300u;
+            for (size_t s = 0; s < n_src && next_tid <= MAX_MERGED_TURNS; s++) {
+                desk_resolve_rec_store(&src_recs[s], ws->store_dir, sdir, 4096u);
+                memset(ss, 0, sizeof(*ss));
+                ss->fd = -1;
+                if (!session_open_chat_ro(ss, sdir, src_recs[s].id)) continue;
+                TurnList tl; turns_init(&tl);
+                (void)session_load(ss, &tl, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);
+                session_close(ss);
+                for (size_t ti = 0; ti < tl.len && next_tid <= MAX_MERGED_TURNS; ti++) {
+                    TurnMsg *tm = &tl.items[ti];
+                    if (tm->role != TURN_USER && tm->role != TURN_ASSISTANT) continue;
+                    if (!tm->content || !tm->content[0]) continue;
+                    size_t clen = strlen(tm->content);
+                    char *clip = NULL;
+                    if (clen > 32768u) {
+                        clip = (char *)malloc(32784u);
+                        if (clip) {
+                            memcpy(clip, tm->content, 32768u);
+                            strcpy(clip + 32768u, "\n...(truncated)");
+                        }
+                    }
+                    TurnMsg copy = *tm;
+                    copy.turn_id = next_tid++;
+                    copy.blob_id = 0u;
+                    copy.tool_calls_json = NULL;
+                    copy.tool_call_id = NULL;
+                    copy.tool_name = NULL;
+                    if (clip) copy.content = clip;
+                    (void)session_append_turn(dst, &copy);
+                    free(clip);
+                }
+                turns_free(&tl);
+            }
+            session_close(dst);
+        }
+    }
+    free(sdir);
+    free(ss);
+    free(dst);
+    free(src_recs);
+
+    pthread_mutex_lock(&srv->mu);
+    bool ws_same = (strcmp(srv->store_dir, ws->store_dir) == 0);
+    if (wrote_ok && ws_same) snprintf(srv->active_chat, sizeof(srv->active_chat), "%s", new_rec.id);
+    pthread_mutex_unlock(&srv->mu);
+
+    if (!wrote_ok || !ws_same) {
+        (void)session_reg_delete(srv->home_dir, new_rec.id, ws->store_dir);
+        send_err_json(fd, ws_same ? 500 : 409,
+                      ws_same ? "Internal Server Error" : "Conflict",
+                      ws_same ? "failed writing merged chat" : "workspace switched mid-merge; retry");
+    } else {
+        uint32_t mturns = next_tid > 1u ? (next_tid - 1u) : 0u;
+        (void)session_reg_touch(srv->home_dir, new_rec.id, ws->cwd, ws->store_dir,
+                                NULL, prov, mod, mturns);
+        if (ws->active_proj_id[0] || grp_opt || n_tags >= 0) {
+            (void)chat_org_set(srv->home_dir, new_rec.id,
+                               ws->active_proj_id[0] ? ws->active_proj_id : NULL,
+                               grp_opt, n_tags >= 0 ? tptrs : NULL, n_tags, 0);
+        }
+        Buf b; buf_init(&b);
+        buf_append_str(&b, "{\"id\":");
+        buf_append_json_str(&b, new_rec.id, strlen(new_rec.id));
+        buf_append_str(&b, ",\"title\":");
+        buf_append_json_str(&b, new_rec.title, strlen(new_rec.title));
+        buf_append_f(&b, ",\"merged_chats\":%zu,\"merged_turns\":%u}", n_src, mturns);
+        send_json_resp(fd, 200, "OK", b.data, b.len);
+        buf_free(&b);
+    }
+}
+
 static bool is_mutation_path(const char *path) {
     static const char *const MUT[] = {
         "/api/auth/exchange",
         "/api/workspace/select", "/api/workspace/pick",
+        "/api/projects/create", "/api/projects/update", "/api/projects/select",
+        "/api/projects/folder/add", "/api/projects/folder/remove",
+        "/api/projects/delete", "/api/projects/import",
         "/api/chats/new", "/api/chats/select", "/api/chats/rename",
-        "/api/chats/pin", "/api/chats/delete", "/api/chat/send",
-        "/api/chat/steer", "/api/chat/cancel", "/api/config",
+        "/api/chats/pin", "/api/chats/delete", "/api/chats/organize",
+        "/api/chats/batch", "/api/chats/group/rename", "/api/chats/merge",
+        "/api/chat/send", "/api/chat/steer", "/api/chat/cancel", "/api/config",
         "/api/subagents/run", "/api/memory/review", "/api/graph/build",
         "/api/crons/add", "/api/crons/toggle", "/api/crons/run",
         "/api/crons/rm", "/api/odd/mode", "/api/odd/init",
@@ -2004,6 +2527,18 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         http_req_free(&req);
         return;
     }
+    if (strcmp(req.path, "/api/projects") == 0) {
+        if (!is_get) send_method_not_allowed(fd, "GET");
+        else handle_api_projects(srv, &ws, fd);
+        http_req_free(&req);
+        return;
+    }
+    if (strcmp(req.path, "/api/projects/discover") == 0) {
+        if (!is_get) send_method_not_allowed(fd, "GET");
+        else handle_api_projects_discover(srv, fd);
+        http_req_free(&req);
+        return;
+    }
     if (strcmp(req.path, "/api/chats") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
         else handle_api_chats(srv, &ws, &req, fd);
@@ -2019,9 +2554,12 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             http_req_free(&req);
             return;
         }
+        char chat_sdir[4096];
+        desk_resolve_chat_store(srv->home_dir, ws.store_dir, cid[0] ? cid : "default",
+                                chat_sdir, sizeof(chat_sdir));
         Buf b; buf_init(&b);
         buf_append_str(&b, "{\"messages\":");
-        (void)session_export_messages_json(ws.store_dir, cid[0] ? cid : "default", 200u, &b);
+        (void)session_export_messages_json(chat_sdir, cid[0] ? cid : "default", 200u, &b);
         buf_append_ch(&b, '}');
         send_json_resp(fd, 200, "OK", b.data, b.len);
         buf_free(&b);
@@ -2222,16 +2760,40 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             } else {
                 (void)store_detect_project_id(rp, new_proj, sizeof(new_proj));
                 pthread_mutex_lock(&srv->mu);
-                if (srv->running) {
+                if (srv->running || srv->switching_ws) {
                     pthread_mutex_unlock(&srv->mu);
-                    send_err_json(fd, 409, "Conflict", "cannot switch workspace while agent is running");
+                    send_err_json(fd, 409, "Conflict", "cannot switch workspace while agent is running or switching");
                 } else {
+                    srv->switching_ws = true;
                     snprintf(srv->cwd, sizeof(srv->cwd), "%s", rp);
                     snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", new_sd);
                     snprintf(srv->project_id, sizeof(srv->project_id), "%s", new_proj);
+                    srv->active_proj_id[0] = '\0';
                     srv->active_chat[0] = '\0';
                     pthread_mutex_unlock(&srv->mu);
-                    if (!srv->read_only) desk_ws_record_recent(srv->home_dir, rp);
+                    char matched_pid[40] = {0};
+                    if (!srv->read_only) {
+                        desk_ws_record_recent(srv->home_dir, rp);
+                        if (!desk_is_home_or_root(rp, srv->home_dir)) {
+                            ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+                            if (prec && projects_ensure_folder(srv->home_dir, rp, "manual", true, prec)) {
+                                snprintf(matched_pid, sizeof(matched_pid), "%s", prec->id);
+                            }
+                            free(prec);
+                        }
+                    } else {
+                        ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+                        if (ps && projects_load(srv->home_dir, ps)) {
+                            (void)projects_match_cwd(ps, rp, matched_pid, sizeof(matched_pid), NULL);
+                        }
+                        free(ps);
+                    }
+                    pthread_mutex_lock(&srv->mu);
+                    if (matched_pid[0] && strcmp(srv->cwd, rp) == 0) {
+                        snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", matched_pid);
+                    }
+                    srv->switching_ws = false;
+                    pthread_mutex_unlock(&srv->mu);
                     const char *bn = strrchr(rp, '/');
                     const char *short_n = (bn && bn[1]) ? (bn + 1) : rp;
                     char gb[128] = {0};
@@ -2245,6 +2807,8 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                     buf_append_json_str(&b, gb, strlen(gb));
                     buf_append_str(&b, ",\"project\":");
                     buf_append_json_str(&b, new_proj, strlen(new_proj));
+                    buf_append_str(&b, ",\"active_project_id\":");
+                    buf_append_json_str(&b, matched_pid, strlen(matched_pid));
                     buf_append_ch(&b, '}');
                     send_json_resp(fd, 200, "OK", b.data, b.len);
                     buf_free(&b);
@@ -2266,10 +2830,398 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             send_json_resp(fd, 200, "OK", b.data, b.len);
             buf_free(&b);
         }
+    } else if (strcmp(req.path, "/api/projects/create") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pname = json_get_str(v, "name", "");
+            const char *pcolor = json_get_str(v, "color", "");
+            const char *psrc = json_get_str(v, "source", "manual");
+            bool do_sel = json_get_bool(v, "select", true);
+            const char *fptrs[PROJ_MAX_FOLDERS];
+            size_t nf = 0;
+            const JsonVal *farr = json_get(v, "folders");
+            if (farr && farr->type == JSON_ARR) {
+                size_t fl = json_arr_len(farr);
+                for (size_t fi = 0; fi < fl && nf < PROJ_MAX_FOLDERS; fi++) {
+                    const JsonVal *fj = json_arr_get(farr, fi);
+                    const char *fp = NULL;
+                    if (fj && fj->type == JSON_STR) fp = fj->u.str.ptr;
+                    else if (fj && fj->type == JSON_OBJ) fp = json_get_str(fj, "path", "");
+                    if (fp && fp[0] == '/') fptrs[nf++] = fp;
+                }
+            }
+            const char *sp = json_get_str(v, "path", "");
+            if (nf == 0 && sp[0] == '/') fptrs[nf++] = sp;
+
+            bool busy_sel = false;
+            if (do_sel) {
+                pthread_mutex_lock(&srv->mu);
+                if (srv->running || srv->switching_ws) busy_sel = true;
+                else srv->switching_ws = true;
+                pthread_mutex_unlock(&srv->mu);
+            }
+            if (busy_sel) {
+                send_err_json(fd, 409, "Conflict", "cannot switch to new project while agent is running");
+            } else {
+                ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+                char perr[256] = {0};
+                if (!prec) {
+                    if (do_sel) { pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu); }
+                    send_err_json(fd, 500, "Internal Server Error", "oom");
+                } else if (!projects_create(srv->home_dir, pname, pcolor, psrc, fptrs, nf, do_sel, prec, perr, sizeof(perr))) {
+                    if (do_sel) { pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu); }
+                    free(prec);
+                    send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed creating project");
+                } else {
+                    const char *fcwd = prec->folders[0].path;
+                    if (do_sel) {
+                        char nsd[4096], npid[64] = {0};
+                        if (path_join(nsd, sizeof(nsd), fcwd, ".zaiq")) {
+                            (void)store_detect_project_id(fcwd, npid, sizeof(npid));
+                            pthread_mutex_lock(&srv->mu);
+                            snprintf(srv->cwd, sizeof(srv->cwd), "%s", fcwd);
+                            snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", nsd);
+                            snprintf(srv->project_id, sizeof(srv->project_id), "%s", npid);
+                            snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", prec->id);
+                            srv->active_chat[0] = '\0';
+                            srv->switching_ws = false;
+                            pthread_mutex_unlock(&srv->mu);
+                            desk_ws_record_recent(srv->home_dir, fcwd);
+                        } else {
+                            pthread_mutex_lock(&srv->mu);
+                            srv->switching_ws = false;
+                            pthread_mutex_unlock(&srv->mu);
+                        }
+                    }
+                    DeskWsSnap cur;
+                    desk_ws_snap(srv, &cur);
+                    Buf b; buf_init(&b);
+                    buf_append_str(&b, "{\"ok\":true,\"project\":");
+                    desk_emit_proj_json(&b, prec, cur.active_proj_id, cur.cwd, 0u);
+                    buf_append_ch(&b, '}');
+                    send_json_resp(fd, 200, "OK", b.data, b.len);
+                    buf_free(&b);
+                    free(prec);
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/update") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            const JsonVal *nv = json_get(v, "name");
+            const JsonVal *cv = json_get(v, "color");
+            const JsonVal *pv = json_get(v, "pinned");
+            const char *name_opt = (nv && nv->type == JSON_STR) ? nv->u.str.ptr : NULL;
+            const char *color_opt = (cv && cv->type == JSON_STR) ? cv->u.str.ptr : NULL;
+            int pin_opt = (pv && pv->type == JSON_BOOL) ? (pv->u.b ? 1 : 0) : -1;
+            ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+            char perr[256] = {0};
+            if (!prec) {
+                send_err_json(fd, 500, "Internal Server Error", "oom");
+            } else if (!projects_update(srv->home_dir, pid, name_opt, color_opt, pin_opt, prec, perr, sizeof(perr))) {
+                free(prec);
+                send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed updating project");
+            } else {
+                Buf b; buf_init(&b);
+                buf_append_str(&b, "{\"ok\":true,\"project\":");
+                desk_emit_proj_json(&b, prec, ws.active_proj_id, ws.cwd, 0u);
+                buf_append_ch(&b, '}');
+                send_json_resp(fd, 200, "OK", b.data, b.len);
+                buf_free(&b);
+                free(prec);
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/select") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            const JsonVal *fiv = json_get(v, "folder_index");
+            int fidx = -1;
+            bool bad_fi = false;
+            if (fiv) {
+                if (fiv->type != JSON_NUM || fiv->u.num < 0 || fiv->u.num >= (double)PROJ_MAX_FOLDERS) bad_fi = true;
+                else fidx = (int)fiv->u.num;
+            }
+            if (bad_fi || !proj_valid_id(pid)) {
+                send_err_json(fd, 400, "Bad Request", "invalid project id or folder_index");
+            } else {
+                pthread_mutex_lock(&srv->mu);
+                bool busy = (srv->running || srv->switching_ws);
+                if (!busy) srv->switching_ws = true;
+                pthread_mutex_unlock(&srv->mu);
+                if (busy) {
+                    send_err_json(fd, 409, "Conflict", "cannot switch project while agent is running");
+                } else {
+                    ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+                    char perr[256] = {0};
+                    if (!prec) {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        send_err_json(fd, 500, "Internal Server Error", "oom");
+                    } else if (!projects_select(srv->home_dir, pid, fidx, prec, perr, sizeof(perr))) {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        free(prec);
+                        send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed selecting project");
+                    } else {
+                        const char *tcwd = prec->folders[prec->active_folder].path;
+                        char nsd[4096], npid[64] = {0};
+                        if (!path_join(nsd, sizeof(nsd), tcwd, ".zaiq")) {
+                            pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                            free(prec);
+                            send_err_json(fd, 400, "Bad Request", "project folder path too long");
+                        } else {
+                            (void)store_detect_project_id(tcwd, npid, sizeof(npid));
+                            pthread_mutex_lock(&srv->mu);
+                            snprintf(srv->cwd, sizeof(srv->cwd), "%s", tcwd);
+                            snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", nsd);
+                            snprintf(srv->project_id, sizeof(srv->project_id), "%s", npid);
+                            snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", prec->id);
+                            srv->active_chat[0] = '\0';
+                            srv->switching_ws = false;
+                            pthread_mutex_unlock(&srv->mu);
+                            desk_ws_record_recent(srv->home_dir, tcwd);
+                            const char *bn = strrchr(tcwd, '/');
+                            const char *sn = (bn && bn[1]) ? (bn + 1) : tcwd;
+                            char gb[128] = {0};
+                            ui_detect_git_branch(tcwd, gb, sizeof(gb));
+                            Buf b; buf_init(&b);
+                            buf_append_str(&b, "{\"ok\":true,\"cwd\":");
+                            buf_append_json_str(&b, tcwd, strlen(tcwd));
+                            buf_append_str(&b, ",\"cwd_short\":");
+                            buf_append_json_str(&b, sn, strlen(sn));
+                            buf_append_str(&b, ",\"git_branch\":");
+                            buf_append_json_str(&b, gb, strlen(gb));
+                            buf_append_str(&b, ",\"project\":");
+                            buf_append_json_str(&b, npid, strlen(npid));
+                            buf_append_str(&b, ",\"active_project_id\":");
+                            buf_append_json_str(&b, prec->id, strlen(prec->id));
+                            buf_append_f(&b, ",\"active_folder\":%zu}", prec->active_folder);
+                            send_json_resp(fd, 200, "OK", b.data, b.len);
+                            buf_free(&b);
+                            free(prec);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/folder/add") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            const char *fp  = json_get_str(v, "path", "");
+            const char *lbl = json_get_str(v, "label", "");
+            ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+            char perr[256] = {0};
+            if (!prec) {
+                send_err_json(fd, 500, "Internal Server Error", "oom");
+            } else if (!projects_add_folder(srv->home_dir, pid, fp, lbl[0] ? lbl : NULL, prec, perr, sizeof(perr))) {
+                free(prec);
+                send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed adding folder");
+            } else {
+                Buf b; buf_init(&b);
+                buf_append_str(&b, "{\"ok\":true,\"project\":");
+                desk_emit_proj_json(&b, prec, ws.active_proj_id, ws.cwd, 0u);
+                buf_append_ch(&b, '}');
+                send_json_resp(fd, 200, "OK", b.data, b.len);
+                buf_free(&b);
+                free(prec);
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/folder/remove") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            const char *fp  = json_get_str(v, "path", "");
+            pthread_mutex_lock(&srv->mu);
+            bool busy_here = (srv->switching_ws || (srv->running && (strcmp(srv->cwd, fp) == 0 || strcmp(srv->active_proj_id, pid) == 0)));
+            if (!busy_here) srv->switching_ws = true;
+            pthread_mutex_unlock(&srv->mu);
+            if (busy_here) {
+                send_err_json(fd, 409, "Conflict", "cannot remove active folder while agent is running");
+            } else {
+                ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+                char perr[256] = {0};
+                if (!prec) {
+                    pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                    send_err_json(fd, 500, "Internal Server Error", "oom");
+                } else if (!projects_remove_folder(srv->home_dir, pid, fp, prec, perr, sizeof(perr))) {
+                    pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                    free(prec);
+                    send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed removing folder");
+                } else {
+                    const char *ncwd = prec->folders[prec->active_folder].path;
+                    if (strcmp(ws.active_proj_id, pid) == 0 && strcmp(ws.cwd, ncwd) != 0 && desk_is_existing_dir(ncwd)) {
+                        char nsd[4096], npid[64] = {0};
+                        if (path_join(nsd, sizeof(nsd), ncwd, ".zaiq")) {
+                            (void)store_detect_project_id(ncwd, npid, sizeof(npid));
+                            pthread_mutex_lock(&srv->mu);
+                            if (strcmp(srv->active_proj_id, pid) == 0) {
+                                snprintf(srv->cwd, sizeof(srv->cwd), "%s", ncwd);
+                                snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", nsd);
+                                snprintf(srv->project_id, sizeof(srv->project_id), "%s", npid);
+                                srv->active_chat[0] = '\0';
+                            }
+                            srv->switching_ws = false;
+                            pthread_mutex_unlock(&srv->mu);
+                        } else {
+                            pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        }
+                    } else {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                    }
+                    DeskWsSnap cur;
+                    desk_ws_snap(srv, &cur);
+                    Buf b; buf_init(&b);
+                    buf_append_str(&b, "{\"ok\":true,\"project\":");
+                    desk_emit_proj_json(&b, prec, cur.active_proj_id, cur.cwd, 0u);
+                    buf_append_ch(&b, '}');
+                    send_json_resp(fd, 200, "OK", b.data, b.len);
+                    buf_free(&b);
+                    free(prec);
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/delete") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            pthread_mutex_lock(&srv->mu);
+            bool busy_act = (srv->switching_ws || (srv->running && strcmp(srv->active_proj_id, pid) == 0));
+            if (!busy_act) srv->switching_ws = true;
+            pthread_mutex_unlock(&srv->mu);
+            if (busy_act) {
+                send_err_json(fd, 409, "Conflict", "cannot delete active project while agent is running");
+            } else {
+                char perr[256] = {0};
+                if (!projects_delete(srv->home_dir, pid, perr, sizeof(perr))) {
+                    pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                    send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed deleting project");
+                } else {
+                    if (strcmp(ws.active_proj_id, pid) == 0) {
+                        ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+                        char next_pid[40] = {0}, next_cwd[4096] = {0}, next_sd[4096] = {0}, next_gpid[64] = {0};
+                        if (ps && projects_load(srv->home_dir, ps) && ps->n > 0) {
+                            const ProjRec *np = &ps->items[0];
+                            for (size_t pi = 0; pi < ps->n; pi++) {
+                                if (strcmp(ps->items[pi].id, ps->active_id) == 0) { np = &ps->items[pi]; break; }
+                            }
+                            const char *fc = np->folders[np->active_folder < np->n_folders ? np->active_folder : 0].path;
+                            if (desk_is_existing_dir(fc) && path_join(next_sd, sizeof(next_sd), fc, ".zaiq")) {
+                                snprintf(next_pid, sizeof(next_pid), "%s", np->id);
+                                snprintf(next_cwd, sizeof(next_cwd), "%s", fc);
+                                (void)store_detect_project_id(fc, next_gpid, sizeof(next_gpid));
+                            }
+                        }
+                        free(ps);
+                        pthread_mutex_lock(&srv->mu);
+                        if (strcmp(srv->active_proj_id, pid) == 0) {
+                            if (next_pid[0]) {
+                                snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", next_pid);
+                                snprintf(srv->cwd, sizeof(srv->cwd), "%s", next_cwd);
+                                snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", next_sd);
+                                snprintf(srv->project_id, sizeof(srv->project_id), "%s", next_gpid);
+                                srv->active_chat[0] = '\0';
+                            } else {
+                                srv->active_proj_id[0] = '\0';
+                            }
+                        }
+                        srv->switching_ws = false;
+                        pthread_mutex_unlock(&srv->mu);
+                    } else {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                    }
+                    send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/projects/import") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const JsonVal *arr = json_get(v, "items");
+            size_t al = json_arr_len(arr);
+            if (!arr || arr->type != JSON_ARR || al == 0) {
+                send_err_json(fd, 400, "Bad Request", "items array required");
+            } else {
+                if (al > PROJ_MAX_DISCOVER) al = PROJ_MAX_DISCOVER;
+                ProjDiscoverItem *imp = (ProjDiscoverItem *)calloc(al, sizeof(ProjDiscoverItem));
+                if (!imp) {
+                    send_err_json(fd, 500, "Internal Server Error", "oom");
+                } else {
+                    size_t valid_n = 0;
+                    for (size_t i = 0; i < al; i++) {
+                        const JsonVal *it = json_arr_get(arr, i);
+                        if (!it || it->type != JSON_OBJ) continue;
+                        ProjDiscoverItem *dst = &imp[valid_n];
+                        proj_sanitize_text(json_get_str(it, "name", ""), dst->name, sizeof(dst->name));
+                        snprintf(dst->source, sizeof(dst->source), "%s", json_get_str(it, "source", "manual"));
+                        const JsonVal *farr = json_get(it, "folders");
+                        size_t fl = json_arr_len(farr);
+                        for (size_t fi = 0; fi < fl && dst->n_folders < PROJ_MAX_FOLDERS; fi++) {
+                            const JsonVal *fj = json_arr_get(farr, fi);
+                            const char *fp = NULL, *flbl = "";
+                            if (fj && fj->type == JSON_STR) fp = fj->u.str.ptr;
+                            else if (fj && fj->type == JSON_OBJ) {
+                                fp = json_get_str(fj, "path", "");
+                                flbl = json_get_str(fj, "label", "");
+                            }
+                            if (!fp || fp[0] != '/') continue;
+                            snprintf(dst->folders[dst->n_folders].path, sizeof(dst->folders[0].path), "%s", fp);
+                            proj_sanitize_text(flbl, dst->folders[dst->n_folders].label, sizeof(dst->folders[0].label));
+                            dst->n_folders++;
+                        }
+                        if (dst->n_folders > 0) valid_n++;
+                    }
+                    size_t imported = projects_import_batch(srv->home_dir, imp, valid_n);
+                    free(imp);
+                    if (imported > 0 && !ws.active_proj_id[0] && desk_is_home_or_root(ws.cwd, srv->home_dir)) {
+                        ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+                        if (ps && projects_load(srv->home_dir, ps) && ps->n > 0) {
+                            const ProjRec *ap = &ps->items[0];
+                            for (size_t pi = 0; pi < ps->n; pi++) {
+                                if (strcmp(ps->items[pi].id, ps->active_id) == 0) { ap = &ps->items[pi]; break; }
+                            }
+                            const char *fc = ap->folders[ap->active_folder < ap->n_folders ? ap->active_folder : 0].path;
+                            char nsd[4096], npid[64] = {0};
+                            if (desk_is_existing_dir(fc) && path_join(nsd, sizeof(nsd), fc, ".zaiq")) {
+                                (void)store_detect_project_id(fc, npid, sizeof(npid));
+                                pthread_mutex_lock(&srv->mu);
+                                if (!srv->running && !srv->switching_ws && !srv->active_proj_id[0]) {
+                                    snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", ap->id);
+                                    snprintf(srv->cwd, sizeof(srv->cwd), "%s", fc);
+                                    snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", nsd);
+                                    snprintf(srv->project_id, sizeof(srv->project_id), "%s", npid);
+                                    srv->active_chat[0] = '\0';
+                                }
+                                pthread_mutex_unlock(&srv->mu);
+                                desk_ws_record_recent(srv->home_dir, fc);
+                            }
+                        }
+                        free(ps);
+                    }
+                    Buf b; buf_init(&b);
+                    buf_append_f(&b, "{\"ok\":true,\"imported\":%zu}", imported);
+                    send_json_resp(fd, 200, "OK", b.data, b.len);
+                    buf_free(&b);
+                }
+            }
+        }
     } else if (strcmp(req.path, "/api/chats/new") == 0) {
         if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
         else {
             const char *title = json_get_str(v, "title", "New Chat");
+            const JsonVal *gv = json_get(v, "group");
+            const JsonVal *tv = json_get(v, "tags");
+            const char *grp_opt = (gv && gv->type == JSON_STR) ? gv->u.str.ptr : NULL;
+            const char *tptrs[PROJ_MAX_TAGS];
+            int n_tags = -1;
+            if (tv && tv->type == JSON_ARR) {
+                n_tags = 0;
+                size_t tl = json_arr_len(tv);
+                for (size_t ti = 0; ti < tl && n_tags < (int)PROJ_MAX_TAGS; ti++) {
+                    const JsonVal *te = json_arr_get(tv, ti);
+                    if (te && te->type == JSON_STR && te->u.str.ptr) tptrs[n_tags++] = te->u.str.ptr;
+                }
+            }
             SessionMetaRec rec;
             char prov[32], mod[256];
             pthread_mutex_lock(&srv->mu);
@@ -2287,6 +3239,11 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                     (void)session_reg_delete(srv->home_dir, rec.id, ws.store_dir);
                     send_err_json(fd, 409, "Conflict", "workspace switched mid-request; retry");
                 } else {
+                    if (ws.active_proj_id[0] || grp_opt || n_tags >= 0) {
+                        (void)chat_org_set(srv->home_dir, rec.id,
+                                           ws.active_proj_id[0] ? ws.active_proj_id : NULL,
+                                           grp_opt, n_tags >= 0 ? tptrs : NULL, n_tags, 0);
+                    }
                     Buf b; buf_init(&b);
                     buf_append_str(&b, "{\"id\":");
                     buf_append_json_str(&b, rec.id, strlen(rec.id));
@@ -2328,15 +3285,140 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
         else {
             const char *id = json_get_str(v, "id", "");
-            if (!session_reg_delete(srv->home_dir, id, ws.store_dir)) {
+            char chat_sdir[4096];
+            desk_resolve_chat_store(srv->home_dir, ws.store_dir, id, chat_sdir, sizeof(chat_sdir));
+            if (!session_reg_delete(srv->home_dir, id, chat_sdir)) {
                 send_err_json(fd, 400, "Bad Request", "failed deleting chat");
             } else {
+                (void)chat_org_delete(srv->home_dir, id);
                 pthread_mutex_lock(&srv->mu);
                 if (strcmp(srv->active_chat, id) == 0) srv->active_chat[0] = '\0';
                 pthread_mutex_unlock(&srv->mu);
                 send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
             }
         }
+    } else if (strcmp(req.path, "/api/chats/organize") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *id = json_get_str(v, "id", "");
+            if (!id[0] || (strcmp(id, "default") != 0 && !session_valid_id(id))) {
+                send_err_json(fd, 400, "Bad Request", "invalid chat id");
+            } else {
+                const JsonVal *pv = json_get(v, "project_id");
+                const JsonVal *gv = json_get(v, "group");
+                const JsonVal *tv = json_get(v, "tags");
+                const JsonVal *av = json_get(v, "archived");
+                const char *pid_opt = (pv && pv->type == JSON_STR) ? pv->u.str.ptr : NULL;
+                const char *grp_opt = (gv && gv->type == JSON_STR) ? gv->u.str.ptr : NULL;
+                int arch_opt = (av && av->type == JSON_BOOL) ? (av->u.b ? 1 : 0) : -1;
+                if (pid_opt && pid_opt[0] && !desk_proj_id_exists(srv->home_dir, pid_opt)) {
+                    send_err_json(fd, 400, "Bad Request", "target project_id not found");
+                } else {
+                    const char *tptrs[PROJ_MAX_TAGS];
+                    int n_tags = -1;
+                    if (tv && tv->type == JSON_ARR) {
+                        n_tags = 0;
+                        size_t tl = json_arr_len(tv);
+                        for (size_t ti = 0; ti < tl && n_tags < (int)PROJ_MAX_TAGS; ti++) {
+                            const JsonVal *te = json_arr_get(tv, ti);
+                            if (te && te->type == JSON_STR && te->u.str.ptr) tptrs[n_tags++] = te->u.str.ptr;
+                        }
+                    }
+                    /* Preserve or attach active project_id so group renames remain strictly project-scoped */
+                    const char *eff_pid = pid_opt;
+                    if (!eff_pid && ws.active_proj_id[0]) {
+                        ChatOrgMap cm = {0};
+                        (void)chat_org_load(srv->home_dir, &cm);
+                        const ChatOrgRec *ex = chat_org_find(&cm, id);
+                        if (!ex || !ex->project_id[0]) eff_pid = ws.active_proj_id;
+                        chat_org_free(&cm);
+                    }
+                    if (!chat_org_set(srv->home_dir, id, eff_pid, grp_opt,
+                                      n_tags >= 0 ? tptrs : NULL, n_tags, arch_opt)) {
+                        send_err_json(fd, 400, "Bad Request", "failed organizing chat");
+                    } else {
+                        send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                    }
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/chats/batch") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const JsonVal *iarr = json_get(v, "ids");
+            size_t il = json_arr_len(iarr);
+            if (!iarr || iarr->type != JSON_ARR || il == 0 || il > 64u) {
+                send_err_json(fd, 400, "Bad Request", "ids array (1..64) required");
+            } else {
+                const char *id_ptrs[64];
+                size_t ni = 0;
+                for (size_t i = 0; i < il && ni < 64u; i++) {
+                    const JsonVal *ie = json_arr_get(iarr, i);
+                    if (ie && ie->type == JSON_STR && ie->u.str.ptr && ie->u.str.ptr[0]) {
+                        id_ptrs[ni++] = ie->u.str.ptr;
+                    }
+                }
+                const JsonVal *pv = json_get(v, "project_id");
+                const JsonVal *gv = json_get(v, "group");
+                const JsonVal *tv = json_get(v, "add_tag");
+                const JsonVal *tarr = json_get(v, "add_tags");
+                const JsonVal *av = json_get(v, "archived");
+                const char *pid_opt = (pv && pv->type == JSON_STR) ? pv->u.str.ptr : NULL;
+                const char *grp_opt = (gv && gv->type == JSON_STR) ? gv->u.str.ptr : NULL;
+                const char *tag_opt = (tv && tv->type == JSON_STR) ? tv->u.str.ptr : NULL;
+                int arch_opt = (av && av->type == JSON_BOOL) ? (av->u.b ? 1 : 0) : -1;
+                if (pid_opt && pid_opt[0] && !desk_proj_id_exists(srv->home_dir, pid_opt)) {
+                    send_err_json(fd, 400, "Bad Request", "target project_id not found");
+                } else {
+                    /* Preserve each chat's existing project_id when project_id is omitted (NOTE-5). */
+                    const char *add_list[PROJ_MAX_TAGS];
+                    size_t n_add = 0;
+                    if (tag_opt && tag_opt[0]) add_list[n_add++] = tag_opt;
+                    if (tarr && tarr->type == JSON_ARR) {
+                        size_t tl = json_arr_len(tarr);
+                        for (size_t ti = 0; ti < tl && n_add < PROJ_MAX_TAGS; ti++) {
+                            const JsonVal *te = json_arr_get(tarr, ti);
+                            if (te && te->type == JSON_STR && te->u.str.ptr && te->u.str.ptr[0]) {
+                                add_list[n_add++] = te->u.str.ptr;
+                            }
+                        }
+                    }
+                    bool bok = false;
+                    if (n_add == 0) {
+                        bok = chat_org_batch(srv->home_dir, id_ptrs, ni, pid_opt, grp_opt, NULL, arch_opt);
+                    } else {
+                        bok = true;
+                        for (size_t ti = 0; ti < n_add && bok; ti++) {
+                            bok = chat_org_batch(srv->home_dir, id_ptrs, ni,
+                                                 ti == 0 ? pid_opt : NULL,
+                                                 ti == 0 ? grp_opt : NULL,
+                                                 add_list[ti],
+                                                 ti == 0 ? arch_opt : -1);
+                        }
+                    }
+                    if (!bok) {
+                        send_err_json(fd, 400, "Bad Request", "failed batch organizing chats");
+                    } else {
+                        send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                    }
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/chats/group/rename") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *og = json_get_str(v, "old_group", "");
+            const char *ng = json_get_str(v, "new_group", "");
+            const char *pid = json_get_str(v, "project_id", "");
+            const char *scope_p = pid[0] ? pid : ws.active_proj_id;
+            if (!og[0] || !chat_org_rename_group(srv->home_dir, scope_p[0] ? scope_p : NULL, og, ng)) {
+                send_err_json(fd, 400, "Bad Request", "failed renaming chat group");
+            } else {
+                send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+            }
+        }
+    } else if (strcmp(req.path, "/api/chats/merge") == 0) {
+        handle_api_chats_merge(srv, &ws, v, fd);
     } else if (strcmp(req.path, "/api/chat/send") == 0) {
         if (srv->read_only) {
             send_err_json(fd, 403, "Forbidden", "chat execution disabled in read-only mode");
@@ -2349,8 +3431,15 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             } else if (cid[0] && strcmp(cid, "default") != 0 && !session_valid_id(cid)) {
                 send_err_json(fd, 400, "Bad Request", "invalid chat_id");
             } else {
+                /* Resolve target chat's store BEFORE acquiring srv->mu (zero blocking flock under mutex, zero cross-folder image leak!). */
+                char target_cid[64];
+                snprintf(target_cid, sizeof(target_cid), "%s",
+                         cid[0] ? cid : (ws.active_chat[0] ? ws.active_chat : "default"));
+                char target_sdir[4096];
+                desk_resolve_chat_store(srv->home_dir, ws.store_dir, target_cid, target_sdir, sizeof(target_sdir));
+
                 char saved_img[4096] = {0};
-                if (img_url[0] && !save_pasted_data_url(ws.store_dir, img_url, saved_img, sizeof(saved_img))) {
+                if (img_url[0] && !save_pasted_data_url(target_sdir, img_url, saved_img, sizeof(saved_img))) {
                     send_err_json(fd, 400, "Bad Request", "invalid or unsafe pasted image data URL");
                 } else {
                     pthread_mutex_lock(&srv->mu);
@@ -2362,26 +3451,27 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                         pthread_join(old_t, NULL);
                         pthread_mutex_lock(&srv->mu);
                     }
-                    if (strcmp(srv->store_dir, ws.store_dir) != 0) {
+                    if (srv->switching_ws || strcmp(srv->store_dir, ws.store_dir) != 0 ||
+                        (!cid[0] && strcmp(srv->active_chat, ws.active_chat) != 0)) {
                         pthread_mutex_unlock(&srv->mu);
-                        unlink_desk_temp_image(ws.store_dir, saved_img);
-                        send_err_json(fd, 409, "Conflict", "workspace switched mid-request; retry");
+                        unlink_desk_temp_image(target_sdir, saved_img);
+                        send_err_json(fd, 409, "Conflict", "workspace or active chat switched mid-request; retry");
                     } else if (srv->running) {
                         pthread_mutex_unlock(&srv->mu);
-                        unlink_desk_temp_image(ws.store_dir, saved_img);
+                        unlink_desk_temp_image(target_sdir, saved_img);
                         send_err_json(fd, 409, "Conflict", "agent already running (use /api/chat/steer or /api/chat/cancel)");
                     } else {
                         ChatRunArgs *ca = (ChatRunArgs *)calloc(1u, sizeof(ChatRunArgs));
                         if (!ca) {
                             pthread_mutex_unlock(&srv->mu);
-                            unlink_desk_temp_image(ws.store_dir, saved_img);
+                            unlink_desk_temp_image(target_sdir, saved_img);
                             send_err_json(fd, 500, "Internal Server Error", "oom");
                         } else {
                             ca->srv = srv;
                             snprintf(ca->cwd, sizeof(ca->cwd), "%s", srv->cwd);
-                            snprintf(ca->store_dir, sizeof(ca->store_dir), "%s", srv->store_dir);
-                            snprintf(ca->chat_id, sizeof(ca->chat_id), "%s",
-                                     cid[0] ? cid : (srv->active_chat[0] ? srv->active_chat : "default"));
+                            snprintf(ca->chat_id, sizeof(ca->chat_id), "%s", target_cid);
+                            snprintf(ca->store_dir, sizeof(ca->store_dir), "%s", target_sdir);
+                            ca->keep_reg_cwd = (strcmp(target_sdir, srv->store_dir) != 0);
                             snprintf(ca->prompt, sizeof(ca->prompt), "%s",
                                      prompt[0] ? prompt : "Inspect attached image.");
                             if (saved_img[0]) snprintf(ca->image_path, sizeof(ca->image_path), "%s", saved_img);
@@ -2394,7 +3484,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                             } else {
                                 srv->running = false;
                                 pthread_mutex_unlock(&srv->mu);
-                                unlink_desk_temp_image(ws.store_dir, saved_img);
+                                unlink_desk_temp_image(target_sdir, saved_img);
                                 free(ca);
                                 send_err_json(fd, 500, "Internal Server Error", "failed starting worker thread");
                             }
@@ -2414,7 +3504,8 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             pthread_mutex_lock(&srv->mu);
             bool running = srv->running;
             if (srv->steer_chat_id[0]) snprintf(scid, sizeof(scid), "%s", srv->steer_chat_id);
-            snprintf(steer_sdir, sizeof(steer_sdir), "%s", srv->store_dir);
+            snprintf(steer_sdir, sizeof(steer_sdir), "%s",
+                     srv->steer_store_dir[0] ? srv->steer_store_dir : srv->store_dir);
             pthread_mutex_unlock(&srv->mu);
             if (!running || !line[0] || !scid[0]) {
                 send_err_json(fd, 400, "Bad Request", "no active run or empty steer message");
@@ -2890,18 +3981,6 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
     srv->launch_expires = now_mono_ns() + DESKTOP_LAUNCH_TTL_SEC * 1000000000ULL;
     srv->launch_used = false;
 
-    if (cfg && cfg->cwd && cfg->cwd[0]) {
-        char crp[PATH_MAX];
-        if (realpath(cfg->cwd, crp)) snprintf(srv->cwd, sizeof(srv->cwd), "%s", crp);
-        else snprintf(srv->cwd, sizeof(srv->cwd), "%s", cfg->cwd);
-    } else if (!getcwd(srv->cwd, sizeof(srv->cwd))) {
-        snprintf(srv->cwd, sizeof(srv->cwd), ".");
-    }
-
-    const char *sd = (cfg && cfg->store_dir && cfg->store_dir[0]) ? cfg->store_dir : ".zaiq";
-    if (sd[0] == '/') snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", sd);
-    else (void)path_join(srv->store_dir, sizeof(srv->store_dir), srv->cwd, sd);
-
     if (cfg && cfg->home_dir && cfg->home_dir[0]) snprintf(srv->home_dir, sizeof(srv->home_dir), "%s", cfg->home_dir);
     else {
         const char *zh = getenv("ZAIQ_HOME");
@@ -2909,10 +3988,59 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
         snprintf(srv->home_dir, sizeof(srv->home_dir), "%s", (zh && zh[0]) ? zh : (eh ? eh : ""));
     }
 
+    bool explicit_cwd = (cfg && cfg->cwd && cfg->cwd[0]);
+    if (explicit_cwd) {
+        char crp[PATH_MAX];
+        if (realpath(cfg->cwd, crp)) snprintf(srv->cwd, sizeof(srv->cwd), "%s", crp);
+        else snprintf(srv->cwd, sizeof(srv->cwd), "%s", cfg->cwd);
+    } else if (!getcwd(srv->cwd, sizeof(srv->cwd))) {
+        snprintf(srv->cwd, sizeof(srv->cwd), ".");
+    }
+
+    srv->read_only = cfg ? cfg->read_only : false;
+    const char *sd = (cfg && cfg->store_dir && cfg->store_dir[0]) ? cfg->store_dir : ".zaiq";
+    bool explicit_abs_store = (sd[0] == '/');
+
+    /* Global desktop-icon launch (cwd is $HOME or / without --cwd): auto-restore active project! */
+    if (!explicit_cwd && desk_is_home_or_root(srv->cwd, srv->home_dir)) {
+        ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+        if (ps && projects_load(srv->home_dir, ps) && ps->n > 0) {
+            const ProjRec *ap = &ps->items[0];
+            for (size_t pi = 0; pi < ps->n; pi++) {
+                if (ps->active_id[0] && strcmp(ps->items[pi].id, ps->active_id) == 0) {
+                    ap = &ps->items[pi];
+                    break;
+                }
+            }
+            size_t af = ap->active_folder < ap->n_folders ? ap->active_folder : 0u;
+            if (desk_is_existing_dir(ap->folders[af].path)) {
+                snprintf(srv->cwd, sizeof(srv->cwd), "%s", ap->folders[af].path);
+                snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", ap->id);
+            }
+        }
+        free(ps);
+    } else if (srv->cwd[0] == '/' && !desk_is_home_or_root(srv->cwd, srv->home_dir)) {
+        if (!srv->read_only) {
+            ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+            if (prec && projects_ensure_folder(srv->home_dir, srv->cwd, "manual", true, prec)) {
+                snprintf(srv->active_proj_id, sizeof(srv->active_proj_id), "%s", prec->id);
+            }
+            free(prec);
+        } else {
+            ProjStore *ps = (ProjStore *)calloc(1u, sizeof(ProjStore));
+            if (ps && projects_load(srv->home_dir, ps)) {
+                (void)projects_match_cwd(ps, srv->cwd, srv->active_proj_id, sizeof(srv->active_proj_id), NULL);
+            }
+            free(ps);
+        }
+    }
+
+    if (explicit_abs_store) snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", sd);
+    else (void)path_join(srv->store_dir, sizeof(srv->store_dir), srv->cwd, sd);
+
     resolve_self_exe_path(cfg ? cfg->self_exe : NULL, srv->self_exe, sizeof(srv->self_exe));
     (void)store_detect_project_id(srv->cwd, srv->project_id, sizeof(srv->project_id));
-    srv->read_only = cfg ? cfg->read_only : false;
-    if (!srv->read_only && srv->cwd[0] == '/') {
+    if (!srv->read_only && srv->cwd[0] == '/' && !desk_is_home_or_root(srv->cwd, srv->home_dir)) {
         desk_ws_record_recent(srv->home_dir, srv->cwd);
     }
 

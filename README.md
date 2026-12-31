@@ -16,13 +16,13 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native Obsidian Precision desktop app (~970 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and runs a native **Obsidian Precision Desktop App (`zaiq app`)** using thin OS WebViews (`~55 KB` `WKWebView` on macOS, `~19 KB` `dlopen` WebKitGTK on Linux, zero Electron).
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native Obsidian Precision Multi-Project Desktop App (~1.03 MB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and runs a native **Obsidian Precision Multi-Project Command Center (`zaiq app`)** using thin OS WebViews (`~55 KB` `WKWebView` on macOS, `~19 KB` `dlopen` WebKitGTK on Linux, zero Electron) with multi-folder workspaces, collapsible chat groups, `#tags`, non-destructive chat merging, live structured execution timelines, and 1-click project import from **Claude Code**, **OpenAI Codex**, and **Antigravity**.
 
 ### By the Numbers (`v1.12.0`)
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size (all-in-one)** | **~959 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + Trigram CodeGraph & Memory + Micro-Browser + Crons + Global Vault |
+| **Binary size (all-in-one)** | **~1.03 MB** stripped (`0` external deps) | CLI + Multi-Project Desktop HTTP/SSE + Trigram CodeGraph & Memory + Micro-Browser + Crons + Global Vault |
 | **Resident memory (RSS)** | **~2.0 MB** idle (`-100 KB` anon heap drift over `260K` soak ops) | ~30–100× lighter than Electron/Node/Python agent apps; zero leaks under ASan/LSan |
 | **50-Year Global Vault (`2,000,000` records)** | **`mem_find` `1.47 µs` (10K) · `7 µs` miss / `112 µs` hit / `847 µs` proj (2M)** | **`mem.tri` LSM trigram sidecar (`17,912×` faster global miss at 2M, `0` parity errors)** + flat `O(1)` put (`3 µs`) & `2 µs` pread get across `200` projects |
 | **Linux Kernel CodeGraph v2 (Trigram)** | **`66,338` files · `2.49M` syms · `31.2M` trigram postings -> `60 µs` p50 find** | **`958×` faster** than linear scan (`57.5 ms -> 60 µs`), `0 µs` miss, `0` parity errors vs brute-force; also `kubernetes` (`49 µs`) & `vscode` (`43 µs`) |
@@ -67,8 +67,8 @@ Modern coding agents optimize for different constraints. The table below compare
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~959 KB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
-| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **28.9 KB gzip** Obsidian Precision UI + `~19–55 KB` native WebView over `127.0.0.1:0` HTTP/1.1 + SSE |
+| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~1.03 MB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
+| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **38.7 KB gzip** Obsidian Precision Multi-Project Command Center (multi-folder workspaces, chat groups, `#tags`, chat merge, Claude/Codex/Antigravity import, live execution timeline) + `~19–55 KB` native WebView over `127.0.0.1:0` HTTP/1.1 + SSE |
 | **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` + `mem.tri` trigram sidecar** (`1.47 µs` at 10K · `7 µs` miss / `112 µs` hit at `2M` records, `flock`-safe) |
 | **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 CodeGraph v2 trigram CSR (`60 µs` on Linux kernel)**: `graph_find`, `graph_refs`, `graph_map` |
 | **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick, 50-yr verified)** |
@@ -88,7 +88,7 @@ ZaiQ uses a **hexagonal (ports-and-adapters) core in C11**: the memory store, de
 
 ```mermaid
 flowchart LR
-    U["Terminal UI & Desktop App (zaiq app)<br/>termios + Pastel-Blue Dark 127.0.0.1 HTTP/SSE"] --> O["ZaiQ Core Loop (C11)"]
+    U["Terminal UI & Multi-Project Desktop App (zaiq app)<br/>termios + Obsidian Precision 127.0.0.1 HTTP/SSE"] --> O["ZaiQ Core Loop (C11)"]
     O --> C["Deterministic Compactor & Native ODD FSM<br/>≤128K Cap · ≤5K WorkMem · Auto --ro Verify"]
     O --> S["Project + Global mmap Vault (~/.zaiq/global_mem)<br/>O(1) pread · flock() · Multi-Chat sessions.idx"]
     O --> G["Native Incremental CodeGraph & Docs<br/>mmap CSR graph.idx · Context7 + /llms.txt"]
@@ -161,7 +161,7 @@ curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 git clone --depth 1 https://github.com/JuanCG13/zaiq.git
 cd zaiq
 make && make install                 # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
-make test && make asan               # runs 24 unit + loopback E2E + ASan/UBSan/LSan tests
+make test && make asan               # runs 25 unit + loopback E2E + ASan/UBSan/LSan tests
 make stress && make stress-asan      # runs 7-workload enterprise stress + ASan/LSan torture suite
 make stress-tsan                     # runs 7-workload enterprise stress under ThreadSanitizer
 make stress-5yr                      # runs 5-year aging, giant monorepo & security fuzzing lab

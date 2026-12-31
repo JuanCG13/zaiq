@@ -68,11 +68,11 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 /* Bounded 3-Column Grid — prevents flex/grid vertical overflow clipping */
 .app{
   display:grid;
-  grid-template-columns:236px minmax(0,1fr) 0px;
+  grid-template-columns:264px minmax(0,1fr) 0px;
   grid-template-rows:minmax(0,1fr);
   height:100vh;height:100dvh;width:100vw;overflow:hidden;
 }
-.app.with-insp{grid-template-columns:236px minmax(0,1fr) 316px}
+.app.with-insp{grid-template-columns:264px minmax(0,1fr) 316px}
 .app:not(.with-insp) .insp{display:none}
 
 .side,.main,.insp{
@@ -83,8 +83,8 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 /* Left Sidebar */
 .side{background:var(--side);border-right:1px solid var(--bd)}
 .brand{
-  display:flex;align-items:center;gap:9px;
-  height:46px;padding:0 14px;flex-shrink:0;
+  display:flex;align-items:center;gap:8px;
+  height:46px;padding:0 10px 0 13px;flex-shrink:0;
 }
 .logo-mark{
   width:22px;height:22px;border-radius:6px;
@@ -93,31 +93,138 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 }
 .brand-name{font-weight:600;font-size:14px;letter-spacing:-.02em;color:var(--tx)}
 .ver-pill{
-  margin-left:auto;
-  font-family:var(--mono);font-size:10.5px;font-variant-numeric:tabular-nums;
+  font-family:var(--mono);font-size:10.2px;font-variant-numeric:tabular-nums;
   color:var(--tx3);background:var(--surf);border:1px solid var(--bd);
-  padding:1px 6px;border-radius:5px;
+  padding:1px 5px;border-radius:5px;
 }
+.brand-acts{margin-left:auto;display:flex;align-items:center;gap:3px}
 
-.side-act{padding:4px 12px 8px;display:flex;flex-direction:column;gap:7px;flex-shrink:0}
+/* Projects Command Rail */
+.proj-sec{
+  padding:2px 10px 9px;border-bottom:1px solid var(--bd);
+  display:flex;flex-direction:column;gap:5px;flex-shrink:0;
+}
+.sec-hd{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:2px 4px 1px;
+  font-size:10.3px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--tx3);
+}
+.sec-hd-btn{
+  font-size:10.8px;font-weight:500;letter-spacing:0;text-transform:none;
+  color:var(--tx3);padding:1px 5px;border-radius:4px;
+  transition:color .12s,background .12s;
+}
+.sec-hd-btn:hover{color:var(--acc);background:rgba(125,211,252,.08)}
+.proj-list{display:flex;flex-direction:column;gap:2px;max-height:178px;overflow-y:auto}
+.proj-item{
+  position:relative;display:flex;align-items:center;gap:8px;
+  height:30px;padding:0 8px 0 9px;border-radius:7px;
+  color:var(--tx2);cursor:pointer;overflow:hidden;
+  transition:background .12s ease,color .12s ease;
+}
+.proj-item:hover{background:#16181D;color:var(--tx)}
+.proj-item.act{background:var(--surf);color:var(--tx)}
+.proj-item.act::before{
+  content:"";position:absolute;left:0;top:6px;bottom:6px;width:2px;
+  border-radius:2px;background:var(--acc);
+}
+.proj-dot{width:7px;height:7px;border-radius:99px;flex-shrink:0}
+.c-sky{background:#7DD3FC}.c-emerald{background:#6EE7B7}.c-amber{background:#FCD34D}
+.c-violet{background:#C4B5FD}.c-rose{background:#FDA4AF}.c-slate{background:#94A3B8}
+.proj-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;font-weight:500}
+.proj-meta{
+  display:flex;align-items:center;gap:4px;flex-shrink:0;
+  font-family:var(--mono);font-size:10.4px;color:var(--tx3);font-variant-numeric:tabular-nums;
+}
+.proj-dirs{
+  padding:0 4px;border-radius:4px;background:rgba(255,255,255,.04);border:1px solid var(--bd);
+}
+.proj-edit{
+  position:absolute;right:4px;top:50%;transform:translateY(-50%);
+  opacity:0;pointer-events:none;padding-left:18px;
+  background:linear-gradient(90deg,transparent 0%,#16181D 42%);
+  transition:opacity .12s;
+}
+.proj-item:hover .proj-edit,.proj-item:focus-within .proj-edit{opacity:1;pointer-events:auto}
+.proj-item.act:hover .proj-edit,.proj-item.act:focus-within .proj-edit{background:linear-gradient(90deg,transparent 0%,#16181D 42%)}
+.proj-empty-card{
+  padding:9px 10px;border-radius:8px;background:var(--surf);border:1px dashed var(--bd2);
+  display:flex;flex-direction:column;gap:7px;
+}
+.proj-empty-card p{font-size:11.6px;color:var(--tx2);line-height:1.42}
+.proj-empty-acts{display:flex;gap:5px}
+.proj-empty-acts .btn{height:26px;font-size:11.4px;padding:0 8px;flex:1;justify-content:center}
+
+/* Active Project Multi-Folder Strip */
+.dir-strip{
+  display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+  padding:3px 2px 1px;
+}
+.dir-chip{
+  height:22px;padding:0 7px;border-radius:5px;max-width:128px;
+  background:rgba(255,255,255,.025);border:1px solid var(--bd);
+  color:var(--tx3);font-family:var(--mono);font-size:10.8px;
+  display:inline-flex;align-items:center;gap:4px;
+  transition:border-color .12s,color .12s,background .12s;
+}
+.dir-chip span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dir-chip:hover{border-color:var(--bd2);color:var(--tx2);background:var(--surf)}
+.dir-chip.act{border-color:var(--bd-acc);color:var(--acc);background:var(--acc-dim)}
+.dir-chip.add{padding:0 6px;color:var(--tx3)}
+.dir-chip.add:hover{color:var(--acc);border-color:var(--bd-acc)}
+
+.side-act{padding:8px 10px 6px;display:flex;flex-direction:column;gap:6px;flex-shrink:0}
+.chat-bar{display:flex;align-items:center;gap:5px}
 .btn-new{
-  height:32px;padding:0 10px;border-radius:7px;
+  flex:1;height:31px;padding:0 9px;border-radius:7px;
   background:var(--surf);border:1px solid var(--bd);
-  color:var(--tx);font-size:12.5px;font-weight:500;
-  display:flex;align-items:center;gap:8px;
+  color:var(--tx);font-size:12.4px;font-weight:500;
+  display:flex;align-items:center;gap:7px;
   transition:background .14s ease,border-color .14s ease,transform .08s ease;
 }
 .btn-new:hover{background:var(--surf2);border-color:var(--bd2)}
 .btn-new:active{transform:scale(.986)}
+.btn-sel-tog{
+  width:31px;height:31px;border-radius:7px;flex-shrink:0;
+  background:var(--surf);border:1px solid var(--bd);color:var(--tx3);
+  display:grid;place-items:center;
+  transition:background .12s,border-color .12s,color .12s;
+}
+.btn-sel-tog:hover{background:var(--surf2);border-color:var(--bd2);color:var(--tx)}
+.btn-sel-tog.act{background:var(--acc-dim);border-color:var(--bd-acc);color:var(--acc)}
 .kbd{
   margin-left:auto;
-  font-family:var(--mono);font-size:10.5px;color:var(--tx3);
+  font-family:var(--mono);font-size:10.2px;color:var(--tx3);
   padding:1px 5px;border-radius:4px;
   border:1px solid var(--bd);background:rgba(255,255,255,.02);
 }
 
+.flt-strip{
+  display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+  max-height:52px;overflow-y:auto;padding-bottom:1px;
+}
+.flt-pill{
+  height:21px;padding:0 7px;border-radius:99px;flex-shrink:0;
+  background:rgba(255,255,255,.025);border:1px solid var(--bd);
+  color:var(--tx3);font-size:11px;font-family:var(--mono);
+  transition:border-color .12s,color .12s,background .12s;
+}
+.flt-pill:hover{border-color:var(--bd2);color:var(--tx2)}
+.flt-pill.act{border-color:var(--bd-acc);color:var(--acc);background:var(--acc-dim)}
+
+/* Multi-select Batch Bar */
+.batch-bar{
+  margin:0 10px 6px;padding:6px 8px;border-radius:8px;flex-shrink:0;
+  background:rgba(125,211,252,.07);border:1px solid rgba(125,211,252,.28);
+  display:none;flex-direction:column;gap:5px;
+}
+.batch-bar.open{display:flex;animation:popIn .12s ease}
+.batch-top{display:flex;align-items:center;justify-content:space-between;font-size:11.4px;color:var(--acc);font-weight:600}
+.batch-acts{display:flex;gap:4px;flex-wrap:wrap}
+.batch-acts .btn{height:24px;padding:0 7px;font-size:11.2px}
+
 .search-wrap{
-  height:31px;padding:0 9px;border-radius:7px;
+  height:30px;padding:0 9px;border-radius:7px;
   background:rgba(255,255,255,.025);border:1px solid var(--bd);
   display:flex;align-items:center;gap:7px;
   transition:border-color .14s ease,background .14s ease,box-shadow .14s ease;
@@ -129,39 +236,108 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 }
 .search-wrap svg{color:var(--tx3);flex-shrink:0;transition:color .14s ease}
 .search-wrap:focus-within svg{color:var(--acc)}
-.search-wrap input{width:100%;font-size:12.5px;color:var(--tx);background:transparent}
+.search-wrap input{width:100%;font-size:12.3px;color:var(--tx);background:transparent}
 .search-wrap input::placeholder{color:var(--tx3)}
 
-.chats{flex:1;min-height:0;overflow-y:auto;padding:4px 8px 10px}
+.chats{flex:1;min-height:0;overflow-y:auto;padding:2px 8px 10px}
 .chat-empty{padding:12px 8px;font-size:12px;color:var(--tx3)}
+.cgrp{margin-bottom:6px}
+.cgrp > summary{
+  list-style:none;cursor:pointer;user-select:none;
+  height:25px;padding:0 6px;border-radius:6px;
+  display:flex;align-items:center;gap:5px;
+  font-size:11.2px;font-weight:600;color:var(--tx3);
+  transition:background .1s,color .1s;
+}
+.cgrp > summary::-webkit-details-marker{display:none}
+.cgrp > summary:hover{background:rgba(255,255,255,.03);color:var(--tx2)}
+.cgrp-chev{display:inline-flex;transition:transform .13s;flex-shrink:0}
+.cgrp[open] > summary .cgrp-chev{transform:rotate(90deg)}
+.cgrp-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cgrp-cnt{font-family:var(--mono);font-size:10.4px;color:var(--tx3)}
+.cgrp-ren{opacity:0;transition:opacity .1s}
+.cgrp > summary:hover .cgrp-ren{opacity:1}
+.cgrp-body{padding-left:6px;margin-top:2px;border-left:1px solid rgba(255,255,255,.05);margin-left:9px}
+.chat-sep{padding:6px 8px 3px;font-size:10.3px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)}
+
 .chat-item{
   position:relative;
-  display:flex;align-items:center;gap:6px;
-  height:32px;padding:0 10px 0 11px;border-radius:6px;margin-bottom:2px;
+  display:flex;flex-direction:column;justify-content:center;gap:3px;
+  min-height:31px;padding:5px 10px 5px 10px;border-radius:6px;margin-bottom:2px;
   color:var(--tx2);cursor:pointer;overflow:hidden;
   transition:background .12s ease,color .12s ease;
 }
+.chat-row-top{display:flex;align-items:center;gap:6px;min-width:0}
 .chat-item:hover{background:#16181D;color:var(--tx)}
 .chat-item.act{background:var(--surf);color:var(--tx)}
+.chat-item.sel-on{background:rgba(125,211,252,.11);color:var(--tx)}
 .chat-item.act::before{
   content:"";position:absolute;left:0;top:5px;bottom:5px;width:2px;
   border-radius:2px;background:var(--acc);
 }
+.chat-chk{flex-shrink:0;width:13px;height:13px}
 .chat-pin{color:var(--acc);font-size:10px;flex-shrink:0}
 .chat-title{
   flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-  font-size:12.6px;
+  font-size:12.5px;line-height:1.3;
+}
+.chat-tags{display:flex;flex-wrap:wrap;gap:3px;padding-left:2px}
+.ctag{
+  font-family:var(--mono);font-size:9.9px;line-height:1.35;
+  padding:0 5px;border-radius:4px;
+  color:var(--acc);background:rgba(125,211,252,.08);border:1px solid rgba(125,211,252,.18);
 }
 .chat-acts{
-  position:absolute;right:4px;top:50%;transform:translateY(-50%);
-  display:flex;align-items:center;gap:2px;padding-left:28px;
+  position:absolute;right:4px;top:4px;
+  display:flex;align-items:center;gap:1px;padding-left:26px;
   opacity:0;pointer-events:none;
-  background:linear-gradient(90deg,transparent 0%,#16181D 38%);
+  background:linear-gradient(90deg,transparent 0%,#16181D 36%);
   transition:opacity .12s ease;
 }
-.chat-item:hover .chat-acts,.chat-item.act .chat-acts{opacity:1;pointer-events:auto}
-.chat-item.act .chat-acts{background:linear-gradient(90deg,transparent 0%,var(--surf) 38%)}
-.chat-item.act:hover .chat-acts{background:linear-gradient(90deg,transparent 0%,#16181D 38%)}
+.chat-item:hover .chat-acts,.chat-item:focus-within .chat-acts{opacity:1;pointer-events:auto}
+.chat-item.act:hover .chat-acts,.chat-item.act:focus-within .chat-acts{background:linear-gradient(90deg,transparent 0%,#16181D 36%)}
+.proj-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  height:25px;padding:0 8px;border-radius:6px;
+  background:var(--surf);border:1px solid var(--bd);
+  color:var(--tx);font-size:12px;font-weight:500;max-width:170px;
+  transition:border-color .12s,background .12s;
+}
+.proj-pill span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.proj-pill:hover{border-color:var(--bd2);background:var(--surf2)}
+.swatch-row{display:flex;align-items:center;gap:7px}
+.swatch{
+  width:20px;height:20px;border-radius:99px;border:2px solid transparent;
+  transition:transform .1s,border-color .1s;
+}
+.swatch:hover{transform:scale(1.1)}
+.swatch.act{border-color:#F8FAFC;box-shadow:0 0 0 2px var(--bg)}
+.f-list{display:flex;flex-direction:column;gap:5px;max-height:170px;overflow-y:auto}
+.f-row{
+  display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:7px;
+  background:var(--side);border:1px solid var(--bd);
+}
+.f-row-main{flex:1;min-width:0}
+.f-row-lbl{font-size:12.2px;font-weight:600;color:var(--tx);display:flex;align-items:center;gap:6px}
+.f-row-path{font-family:var(--mono);font-size:10.8px;color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.imp-list{display:flex;flex-direction:column;gap:5px;max-height:290px;overflow-y:auto}
+.imp-row{
+  display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;
+  background:var(--side);border:1px solid var(--bd);cursor:pointer;
+  transition:border-color .1s,background .1s;
+}
+.imp-row:hover{border-color:var(--bd2);background:var(--surf2)}
+.imp-row.done{opacity:.52;cursor:default}
+.imp-main{flex:1;min-width:0}
+.imp-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.imp-path{font-family:var(--mono);font-size:10.8px;color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.chip-picks{display:flex;flex-wrap:wrap;gap:5px}
+.chip-pick{
+  height:23px;padding:0 8px;border-radius:99px;font-size:11.2px;font-family:var(--mono);
+  background:var(--side);border:1px solid var(--bd);color:var(--tx2);
+  transition:border-color .1s,color .1s,background .1s;
+}
+.chip-pick:hover{border-color:var(--bd-acc);color:var(--acc);background:var(--acc-dim)}
 .ico-btn{
   width:22px;height:22px;border-radius:5px;
   display:grid;place-items:center;color:var(--tx3);
@@ -908,23 +1084,52 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
         </svg>
       </div>
       <span class="brand-name">ZaiQ</span>
-      <span class="ver-pill" id="verBadge">v1.11</span>
+      <span class="ver-pill" id="verBadge">v1.12</span>
+      <div class="brand-acts">
+        <button class="ico-btn" id="btnOpenImport" type="button" title="Import projects from Claude Code, Codex &amp; Antigravity" aria-label="Import projects">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v7.5M5 7.5L8 10.5l3-3M2.5 12.5h11" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="ico-btn" id="btnNewProj" type="button" title="New multi-folder project" aria-label="New project">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="proj-sec">
+      <div class="sec-hd">
+        <span id="projSecTitle">Projects</span>
+        <button class="sec-hd-btn" id="btnWsSwitch" type="button" title="Quick folder switcher (Ctrl+O)">Folders…</button>
+      </div>
+      <div class="proj-list" id="projList"></div>
+      <div class="dir-strip" id="dirStrip"></div>
     </div>
 
     <div class="side-act">
-      <button class="ws-btn" id="btnWsSwitch" type="button" title="Switch workspace folder (Ctrl+O / Cmd+O)">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M2 4.5a1 1 0 011-1h3.2l1.3 1.5H13a1 1 0 011 1v5.5a1 1 0 01-1 1H3a1 1 0 01-1-1V4.5z" stroke-linejoin="round"/></svg>
-        <span class="ws-btn-name" id="wsSideName">.</span>
-        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
-      <button class="btn-new" id="btnNewChat" type="button">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10" stroke-linecap="round"/></svg>
-        <span>New chat</span>
-        <span class="kbd" id="kbdNew">Ctrl N</span>
-      </button>
+      <div class="chat-bar">
+        <button class="btn-new" id="btnNewChat" type="button">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10" stroke-linecap="round"/></svg>
+          <span>New chat</span>
+          <span class="kbd" id="kbdNew">Ctrl N</span>
+        </button>
+        <button class="btn-sel-tog" id="btnSelMode" type="button" title="Select chats to group, tag, move, or merge" aria-label="Select multiple chats">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 8l1.8 1.8L11 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
       <div class="search-wrap">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
-        <input id="chatSearch" placeholder="Search..." aria-label="Filter chats">
+        <input id="chatSearch" placeholder="Search chats or #tag..." aria-label="Filter chats">
+      </div>
+      <div class="flt-strip" id="fltStrip"></div>
+    </div>
+
+    <div class="batch-bar" id="batchBar">
+      <div class="batch-top">
+        <span id="batchCnt">0 selected</span>
+        <button class="sec-hd-btn" id="btnBatchClear" type="button">Done</button>
+      </div>
+      <div class="batch-acts">
+        <button class="btn" id="btnBatchOrg" type="button">Group / Tag</button>
+        <button class="btn pri" id="btnBatchMerge" type="button">Merge</button>
       </div>
     </div>
 
@@ -961,8 +1166,9 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
   <!-- CENTER STAGE -->
   <main class="main">
     <header class="top">
+      <button class="proj-pill" id="topProjPill" type="button" title="Manage active project &amp; folders"><span class="proj-dot c-sky" id="topProjDot"></span><span id="topProjName">Workspace</span></button>
+      <button class="repo-pill" id="cwdPill" type="button" title="Click to switch workspace folder">.</button>
       <div class="top-title" id="topTitle">New Chat</div>
-      <button class="repo-pill" id="cwdPill" type="button" title="Click to switch workspace">.</button>
       <div class="top-sp"></div>
       <span class="live-ind" id="ssePill"><span class="live-dot"></span><span id="sseTxt">Connecting</span></span>
       <button class="top-btn" id="btnCmdK" type="button" title="Command palette (Ctrl+K / Cmd+K)">Ctrl K</button>
@@ -1132,6 +1338,7 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
             </select>
             <button class="btn" id="btnMigDry" type="button">Dry Run</button>
             <button class="btn pri" id="btnMigApply" type="button">Apply Migration</button>
+            <button class="btn" id="btnExtImpProj" type="button">Import Projects…</button>
           </div>
           <pre id="migOut" class="mono muted" style="white-space:pre-wrap;margin-top:6px"></pre>
         </div>
@@ -1179,6 +1386,94 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
   </div>
 </div>
 
+<!-- PROJECT MANAGER MODAL (Create / Edit Multi-Folder Project) -->
+<div class="modal-bg" id="projModalBg">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Project manager" style="width:520px">
+    <div class="card-h" style="margin-bottom:0">
+      <h3 id="pmTitle">New Project</h3>
+      <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="pmPinned"> Pin</label>
+    </div>
+    <div class="pop-row">
+      <input class="inp" id="pmName" style="flex:1;min-width:0" placeholder="Project name (e.g. Payments Platform)">
+    </div>
+    <div class="pop-row" style="justify-content:space-between">
+      <span class="pop-lbl">Accent Color</span>
+      <div class="swatch-row" id="pmColors"></div>
+    </div>
+    <div class="pop-lbl">Project Folders (multi-folder workspace)</div>
+    <div class="f-list" id="pmFolders"></div>
+    <div class="pop-row">
+      <input class="inp mono" id="pmFolderInp" style="flex:1;min-width:0" placeholder="/abs/path/to/folder">
+      <button class="btn" id="btnPmBrowse" type="button">Browse…</button>
+      <button class="btn" id="btnPmAddDir" type="button">+ Add</button>
+    </div>
+    <div class="modal-acts" style="justify-content:space-between">
+      <button class="btn danger" id="btnPmDelete" type="button" style="display:none">Delete Project</button>
+      <div style="display:flex;gap:8px;margin-left:auto">
+        <button class="btn" id="btnPmCancel" type="button">Cancel</button>
+        <button class="btn pri" id="btnPmSave" type="button">Save Project</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- IMPORT PROJECTS MODAL (Claude Code / OpenAI Codex / Antigravity) -->
+<div class="modal-bg" id="impModalBg">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Import external projects" style="width:560px">
+    <div class="card-h" style="margin-bottom:0">
+      <h3>Import Projects</h3>
+      <button class="btn" id="btnImpRescan" type="button">Rescan</button>
+    </div>
+    <p>Discover existing workspaces read-only from Claude Code, OpenAI Codex, and Antigravity without modifying their config files.</p>
+    <div class="pop-row" style="justify-content:space-between">
+      <div class="flt-strip" id="impSrcTabs">
+        <button class="flt-pill act" type="button" data-s="all">All</button>
+        <button class="flt-pill" type="button" data-s="claude">Claude Code</button>
+        <button class="flt-pill" type="button" data-s="codex">Codex</button>
+        <button class="flt-pill" type="button" data-s="antigravity">Antigravity</button>
+      </div>
+      <div style="display:flex;gap:4px">
+        <button class="sec-hd-btn" id="btnImpSelAll" type="button">Select new</button>
+        <button class="sec-hd-btn" id="btnImpClear" type="button">Clear</button>
+      </div>
+    </div>
+    <input class="inp" id="impSearch" placeholder="Filter discovered projects...">
+    <div class="imp-list" id="impList"></div>
+    <div class="modal-acts">
+      <button class="btn" id="btnImpCancel" type="button">Cancel</button>
+      <button class="btn pri" id="btnImpRun" type="button">Import Selected</button>
+    </div>
+  </div>
+</div>
+
+<!-- ORGANIZE / MERGE CHATS MODAL -->
+<div class="modal-bg" id="orgModalBg">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Organize chats" style="width:480px">
+    <h3 id="orgTitle">Organize Chat</h3>
+    <p id="orgDesc">Group, tag, move, or archive chats inside your project.</p>
+    <div id="orgMergeRow" style="display:none;flex-direction:column;gap:6px">
+      <span class="pop-lbl">Merged Thread Title</span>
+      <input class="inp" id="orgMergeTitle" placeholder="Merged thread title">
+      <div class="muted mono" id="orgMergePreview" style="font-size:11.2px"></div>
+    </div>
+    <span class="pop-lbl">Group / Folder</span>
+    <input class="inp" id="orgGroupInp" placeholder="e.g. Backend, Release v1.12 (leave blank for ungrouped)">
+    <div class="chip-picks" id="orgGroupPicks"></div>
+    <span class="pop-lbl">Tags (comma or space separated, e.g. bug, api, priority)</span>
+    <input class="inp mono" id="orgTagsInp" placeholder="e.g. auth, perf, prod">
+    <div class="chip-picks" id="orgTagPicks"></div>
+    <div id="orgProjWrap" style="display:flex;flex-direction:column;gap:6px">
+      <span class="pop-lbl">Project</span>
+      <select class="sel" id="orgProjSel"></select>
+      <label class="muted" style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:2px"><input type="checkbox" id="orgArchChk"> Archive chat(s)</label>
+    </div>
+    <div class="modal-acts">
+      <button class="btn" id="btnOrgCancel" type="button">Cancel</button>
+      <button class="btn pri" id="btnOrgSave" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- REUSABLE OBSIDIAN PRECISION INLINE MODAL (replaces window.prompt / window.confirm) -->
 <div class="modal-bg" id="dlgBg">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
@@ -1208,13 +1503,19 @@ $("kbdNew").textContent=IS_MAC?"⌘N":"Ctrl N";
 $("btnCmdK").textContent=IS_MAC?"⌘K":"Ctrl K";
 
 const S={
-  state:null, chats:[], activeChat:"", messages:[], running:false,
+  state:null, projects:[], activeProjId:"", projShowAll:false,
+  chats:[], chatGroups:[], chatTags:[], activeChat:"", messages:[], running:false,
+  fltMode:"all", fltTag:"", selMode:false, selIds:new Set(), grpOpen:{},
+  pmMode:"create", pmEditId:"", pmColor:"sky", pmDraftDirs:[],
+  impItems:[], impSrc:"all", impSel:new Set(),
+  orgMode:"single", orgIds:[],
   liveText:"", liveLog:[], liveStartMs:0, liveTimer:null, liveOpenMap:{}, liveShowAll:false, liveSeen:0,
   pendingImg:"", inspTab:"odd",
   inspMem:null, inspRefs:null, inspLogs:[], cgNodes:[], cgEdges:[],
   oddData:null, stickBottom:true, cmdIdx:0, cmdItems:[], slashIdx:0, slashItems:[],
   swarmWorkers:[{role:"Explorer",prompt:"",ro:true},{role:"Verifier",prompt:"",ro:true}]
 };
+const PROJ_COLORS=["sky","emerald","amber","violet","rose","slate"];
 
 function esc(s){
   return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1580,8 +1881,114 @@ function renderTelemetry(){
   $("oddPillTxt").textContent=`ODD: ${st.odd_mode||"auto"}`;
   const repo=(st.cwd_short||st.cwd||".")+(st.git_branch?(" · "+st.git_branch):"");
   $("cwdPill").textContent=repo;
-  const wsName=$("wsSideName");
-  if(wsName)wsName.textContent=st.cwd_short||st.cwd||".";
+  const pn=$("topProjName"), pd=$("topProjDot");
+  if(pn)pn.textContent=st.active_project_name||st.cwd_short||"Workspace";
+  if(pd)pd.className="proj-dot c-"+(st.active_project_color||"sky");
+}
+
+async function loadProjects(){
+  try{
+    const res=await api("/api/projects");
+    S.projects=res.projects||[];
+    S.activeProjId=res.active_project_id||"";
+    renderProjects();
+  }catch(_){}
+}
+
+function renderProjects(){
+  const el=$("projList"), ds=$("dirStrip"), hd=$("projSecTitle");
+  if(!el)return;
+  if(hd)hd.textContent=S.projects.length?`Projects (${S.projects.length})`:"Projects";
+  if(!S.projects.length){
+    el.innerHTML=`<div class="proj-empty-card"><p>Organize multi-folder projects or import from Claude Code, Codex &amp; Antigravity.</p><div class="proj-empty-acts"><button class="btn pri" id="btnEmptyImp" type="button">Import…</button><button class="btn" id="btnEmptyNew" type="button">+ New</button></div></div>`;
+    const bi=$("btnEmptyImp"), bn=$("btnEmptyNew");
+    if(bi)bi.onclick=()=>openImpModal();
+    if(bn)bn.onclick=()=>openProjModal(null);
+    if(ds)ds.innerHTML="";
+    return;
+  }
+  const lim=S.projShowAll?S.projects.length:5;
+  const vis=S.projects.slice(0,lim);
+  el.innerHTML="";
+  for(const p of vis){
+    const d=document.createElement("div");
+    d.className="proj-item"+(p.id===S.activeProjId?" act":"");
+    const pin=p.pinned?"★ ":"";
+    const dirs=p.folders&&p.folders.length>1?`<span class="proj-dirs">${p.folders.length}d</span>`:"";
+    const cnt=p.chat_count?`<span>${p.chat_count}</span>`:"";
+    d.innerHTML=`<span class="proj-dot c-${esc(p.color||"sky")}"></span><span class="proj-name" title="${esc(p.name)}">${pin}${esc(p.name)}</span><span class="proj-meta">${dirs}${cnt}</span><div class="proj-edit"><button class="ico-btn" data-ed="1" type="button" title="Manage project &amp; folders"><svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg></button></div>`;
+    d.onclick=e=>{
+      if(e.target.closest("button[data-ed]")){e.stopPropagation();openProjModal(p);return;}
+      selectProject(p.id,undefined);
+    };
+    el.appendChild(d);
+  }
+  if(S.projects.length>5){
+    const more=document.createElement("button");
+    more.type="button";more.className="sec-hd-btn";more.style.alignSelf="flex-start";
+    more.textContent=S.projShowAll?"Show fewer":`+ ${S.projects.length-5} more projects`;
+    more.onclick=()=>{S.projShowAll=!S.projShowAll;renderProjects();};
+    el.appendChild(more);
+  }
+  const ap=S.projects.find(x=>x.id===S.activeProjId);
+  if(ds){
+    if(!ap){ds.innerHTML="";return;}
+    ds.innerHTML=ap.folders.map((f,idx)=>
+      `<button class="dir-chip${f.active?" act":""}" type="button" data-fi="${idx}" title="${esc(f.path+(f.git_branch?(" · "+f.git_branch):""))}"><span>${esc(f.label)}</span></button>`
+    ).join("")+`<button class="dir-chip add" type="button" data-add="1" title="Add folder to ${esc(ap.name)}">+</button>`;
+    ds.querySelectorAll("button[data-fi]").forEach(b=>b.onclick=()=>selectProject(ap.id,+b.dataset.fi));
+    const ab=ds.querySelector("button[data-add]");
+    if(ab)ab.onclick=()=>{openProjModal(ap);setTimeout(()=>$("pmFolderInp").focus(),60);};
+  }
+}
+
+async function selectProject(id,folderIdx){
+  try{
+    const body={id};
+    if(folderIdx!==undefined)body.folder_index=folderIdx;
+    const r=await api("/api/projects/select",{method:"POST",body:JSON.stringify(body)});
+    S.activeChat="";S.messages=[];S.fltTag="";S.selIds.clear();updateBatchBar();
+    S.inspMem=null;S.inspRefs=null;S.cgNodes=[];S.cgEdges=[];
+    $("topTitle").textContent="New Chat";
+    await loadState();
+    await loadProjects();
+    await loadChats();
+    await loadMessages(S.activeChat||"default");
+    await loadOdd();
+    if($("v-memory").classList.contains("act"))searchMem();
+    if($("v-graph").classList.contains("act"))loadGraph(false);
+    if($("v-ext").classList.contains("act"))loadExt();
+    toast("Project folder: "+(r.cwd_short||id));
+  }catch(e){toast(e.message);}
+}
+
+function updateBatchBar(){
+  const bar=$("batchBar"), cnt=$("batchCnt"), mb=$("btnBatchMerge"), tb=$("btnSelMode");
+  if(tb)tb.classList.toggle("act",S.selMode);
+  if(!bar)return;
+  const n=S.selIds.size;
+  bar.classList.toggle("open",S.selMode&&n>0);
+  if(cnt)cnt.textContent=`${n} selected`;
+  if(mb)mb.disabled=(n<2);
+}
+
+function renderFilterStrip(){
+  const el=$("fltStrip");if(!el)return;
+  const pills=[
+    {k:"m:all",lbl:"All",act:S.fltMode==="all"&&!S.fltTag},
+    {k:"m:pinned",lbl:"★ Pinned",act:S.fltMode==="pinned"&&!S.fltTag},
+    {k:"m:archived",lbl:"Archived",act:S.fltMode==="archived"&&!S.fltTag}
+  ];
+  for(const t of S.chatTags.slice(0,14)){
+    pills.push({k:"t:"+t,lbl:"#"+t,act:S.fltTag===t});
+  }
+  el.innerHTML=pills.map(p=>`<button class="flt-pill${p.act?" act":""}" type="button" data-k="${esc(p.k)}">${esc(p.lbl)}</button>`).join("");
+  el.querySelectorAll("button").forEach(b=>b.onclick=()=>{
+    const k=b.dataset.k;
+    if(k.startsWith("m:")){S.fltMode=k.slice(2);S.fltTag="";}
+    else{const t=k.slice(2);S.fltTag=(S.fltTag===t)?"":t;if(S.fltTag&&S.fltMode==="archived")S.fltMode="all";}
+    loadChats();
+  });
 }
 
 async function loadState(){
@@ -1592,6 +1999,7 @@ async function loadState(){
   $("modelInp").value=st.model||"";
   $("oddSel").value=st.odd_mode||"auto";
   S.running=!!st.running;
+  if(st.active_project_id)S.activeProjId=st.active_project_id;
   renderTelemetry();
   updateRunUI();
   if(!S.activeChat&&st.active_chat)S.activeChat=st.active_chat;
@@ -1600,42 +2008,102 @@ async function loadState(){
 
 async function loadChats(){
   const q=$("chatSearch").value.trim();
-  const res=await api("/api/chats"+(q?("?q="+encodeURIComponent(q)):""));
-  S.chats=res.chats||[];
-  if(!S.activeChat&&S.chats.length)S.activeChat=S.chats[0].id;
+  const qs=[];
+  if(q)qs.push("q="+encodeURIComponent(q));
+  if(S.fltTag)qs.push("tag="+encodeURIComponent(S.fltTag));
+  if(S.fltMode==="archived")qs.push("archived=1");
+  const res=await api("/api/chats"+(qs.length?("?"+qs.join("&")):""));
+  let list=res.chats||[];
+  if(S.fltMode==="pinned")list=list.filter(c=>c.pinned);
+  S.chats=list;
+  S.chatGroups=res.groups||[];
+  S.chatTags=res.tags||[];
+  const validIds=new Set(S.chats.map(c=>c.id));
+  for(const sid of [...S.selIds])if(!validIds.has(sid))S.selIds.delete(sid);
+  if(!S.activeChat&&S.chats.length&&S.fltMode!=="archived")S.activeChat=S.chats[0].id;
+  renderFilterStrip();
+  updateBatchBar();
   renderChats();
+}
+
+function makeChatRow(c){
+  const d=document.createElement("div");
+  const isSel=S.selIds.has(c.id);
+  d.className="chat-item"+(c.id===S.activeChat?" act":"")+(isSel?" sel-on":"");
+  const chkHtml=S.selMode?`<input class="chat-chk" type="checkbox" ${isSel?"checked":""} aria-label="Select chat">`:"";
+  const pinHtml=c.pinned?'<span class="chat-pin" title="Pinned">★</span>':"";
+  const tagsHtml=(c.tags&&c.tags.length)?`<div class="chat-tags">${c.tags.slice(0,3).map(t=>`<span class="ctag">#${esc(t)}</span>`).join("")}</div>`:"";
+  const actsHtml=S.selMode?"":`<div class="chat-acts"><button class="ico-btn" data-a="pin" type="button" title="Pin"><svg width="11" height="11" viewBox="0 0 16 16" fill="${c.pinned?"currentColor":"none"}" stroke="currentColor" stroke-width="1.5"><path d="M8 2l1.9 3.8 4.2.6-3 2.9.7 4.2L8 11.5 4.2 13.5l.7-4.2-3-2.9 4.2-.6z"/></svg></button><button class="ico-btn" data-a="org" type="button" title="Group, tag or move"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8.2V3.5a1 1 0 011-1h4.7l5.3 5.3a1 1 0 010 1.4l-4.3 4.3a1 1 0 01-1.4 0L2.5 8.2z"/><circle cx="5.8" cy="5.8" r="1"/></svg></button><button class="ico-btn" data-a="ren" type="button" title="Rename"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M11.3 2.7l2 2L5.5 12.5 3 13l.5-2.5z"/></svg></button><button class="ico-btn del" data-a="del" type="button" title="Delete"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg></button></div>`;
+  d.innerHTML=`<div class="chat-row-top">${chkHtml}${pinHtml}<span class="chat-title">${esc(c.title)}</span></div>${tagsHtml}${actsHtml}`;
+  d.onclick=async e=>{
+    try{
+      if(S.selMode){
+        if(S.selIds.has(c.id))S.selIds.delete(c.id);else S.selIds.add(c.id);
+        updateBatchBar();renderChats();return;
+      }
+      const btn=e.target.closest("button");
+      const act=btn&&btn.dataset.a;
+      if(act==="pin"){e.stopPropagation();await api("/api/chats/pin",{method:"POST",body:JSON.stringify({id:c.id,pinned:!c.pinned})});loadChats();return;}
+      if(act==="org"){e.stopPropagation();openOrgModal("single",[c.id]);return;}
+      if(act==="ren"){e.stopPropagation();const nt=await modalPrompt("Rename session","Enter a new title for this chat session.",c.title,"Session title");if(nt&&nt.trim()){const clean=nt.trim();await api("/api/chats/rename",{method:"POST",body:JSON.stringify({id:c.id,title:clean})});if(c.id===S.activeChat)$("topTitle").textContent=clean;loadChats();}return;}
+      if(act==="del"){e.stopPropagation();if(await modalConfirm("Delete session",`Delete "${c.title}" permanently? This cannot be undone.`,"Delete",true)){await api("/api/chats/delete",{method:"POST",body:JSON.stringify({id:c.id})});if(S.activeChat===c.id)S.activeChat="";await loadChats();loadProjects();if(S.activeChat){await loadMessages(S.activeChat);loadState();}else{S.messages=[];renderFeed(true);}}return;}
+      S.activeChat=c.id;
+      await api("/api/chats/select",{method:"POST",body:JSON.stringify({id:c.id})});
+      $("topTitle").textContent=c.title;
+      switchView("chat");
+      renderChats();
+      await loadMessages(c.id);
+      loadState();
+    }catch(err){toast(err.message);}
+  };
+  return d;
 }
 
 function renderChats(){
   const el=$("chatList");
   el.innerHTML="";
   if(!S.chats.length){
-    el.innerHTML='<div class="chat-empty">No sessions yet</div>';
+    el.innerHTML=`<div class="chat-empty">${S.fltMode==="archived"?"No archived chats":(S.fltTag?`No chats with #${esc(S.fltTag)}`:"No sessions yet")}</div>`;
     return;
   }
+  const byGrp=new Map();
+  const ungrouped=[];
   for(const c of S.chats){
-    const d=document.createElement("div");
-    d.className="chat-item"+(c.id===S.activeChat?" act":"");
-    const pinHtml=c.pinned?'<span class="chat-pin" title="Pinned">★</span>':"";
-    d.innerHTML=`${pinHtml}<span class="chat-title">${esc(c.title)}</span><div class="chat-acts"><button class="ico-btn" data-a="pin" type="button" title="Pin"><svg width="11" height="11" viewBox="0 0 16 16" fill="${c.pinned?"currentColor":"none"}" stroke="currentColor" stroke-width="1.5"><path d="M8 2l1.9 3.8 4.2.6-3 2.9.7 4.2L8 11.5 4.2 13.5l.7-4.2-3-2.9 4.2-.6z"/></svg></button><button class="ico-btn" data-a="ren" type="button" title="Rename"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M11.3 2.7l2 2L5.5 12.5 3 13l.5-2.5z"/></svg></button><button class="ico-btn del" data-a="del" type="button" title="Delete"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg></button></div>`;
-    d.onclick=async e=>{
+    const g=String(c.group||"").trim();
+    if(g){if(!byGrp.has(g))byGrp.set(g,[]);byGrp.get(g).push(c);}
+    else ungrouped.push(c);
+  }
+  const grpNames=[...byGrp.keys()].sort((a,b)=>a.localeCompare(b));
+  for(const gn of grpNames){
+    const list=byGrp.get(gn);
+    const det=document.createElement("details");
+    det.className="cgrp";
+    det.open=(S.grpOpen[gn]!==false);
+    det.addEventListener("toggle",()=>{S.grpOpen[gn]=det.open;});
+    const sum=document.createElement("summary");
+    sum.innerHTML=`<span class="cgrp-chev"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 2.5L8 6L4 9.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="cgrp-name">${esc(gn)}</span><span class="cgrp-cnt">${list.length}</span><button class="ico-btn cgrp-ren" type="button" title="Rename or ungroup"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M11.3 2.7l2 2L5.5 12.5 3 13l.5-2.5z"/></svg></button>`;
+    sum.querySelector(".cgrp-ren").onclick=async e=>{
+      e.preventDefault();e.stopPropagation();
+      const ng=await modalPrompt("Rename group",`Rename "${gn}" across this project (leave empty to ungroup chats).`,gn,"New group name");
+      if(ng===null)return;
       try{
-        const btn=e.target.closest("button");
-        const act=btn&&btn.dataset.a;
-        if(act==="pin"){e.stopPropagation();await api("/api/chats/pin",{method:"POST",body:JSON.stringify({id:c.id,pinned:!c.pinned})});loadChats();return;}
-        if(act==="ren"){e.stopPropagation();const nt=await modalPrompt("Rename session","Enter a new title for this chat session.",c.title,"Session title");if(nt&&nt.trim()){const clean=nt.trim();await api("/api/chats/rename",{method:"POST",body:JSON.stringify({id:c.id,title:clean})});if(c.id===S.activeChat)$("topTitle").textContent=clean;loadChats();}return;}
-        if(act==="del"){e.stopPropagation();if(await modalConfirm("Delete session",`Delete "${c.title}" permanently? This cannot be undone.`,"Delete",true)){await api("/api/chats/delete",{method:"POST",body:JSON.stringify({id:c.id})});if(S.activeChat===c.id)S.activeChat="";await loadChats();if(S.activeChat){await loadMessages(S.activeChat);loadState();}else{S.messages=[];renderFeed(true);}}return;}
-        S.activeChat=c.id;
-        await api("/api/chats/select",{method:"POST",body:JSON.stringify({id:c.id})});
-        $("topTitle").textContent=c.title;
-        switchView("chat");
-        renderChats();
-        await loadMessages(c.id);
-        loadState();
+        await api("/api/chats/group/rename",{method:"POST",body:JSON.stringify({old_group:gn,new_group:ng.trim()})});
+        await loadChats();
+        toast(ng.trim()?`Renamed group to ${ng.trim()}`:`Ungrouped "${gn}"`);
       }catch(err){toast(err.message);}
     };
-    el.appendChild(d);
+    const body=document.createElement("div");
+    body.className="cgrp-body";
+    for(const c of list)body.appendChild(makeChatRow(c));
+    det.append(sum,body);
+    el.appendChild(det);
   }
+  if(grpNames.length&&ungrouped.length){
+    const sep=document.createElement("div");
+    sep.className="chat-sep";sep.textContent="Threads";
+    el.appendChild(sep);
+  }
+  for(const c of ungrouped)el.appendChild(makeChatRow(c));
 }
 
 async function loadMessages(id){
@@ -1866,6 +2334,8 @@ function autosizeBox(){
 
 const SLASH_CMDS=[
   {cmd:"/new",desc:"Start a fresh chat session",run:()=>$("btnNewChat").click()},
+  {cmd:"/projects",desc:"Create or manage multi-folder project",run:()=>openProjModal(S.projects.find(p=>p.id===S.activeProjId)||null)},
+  {cmd:"/import",desc:"Import projects from Claude Code, Codex & Antigravity",run:()=>openImpModal()},
   {cmd:"/workspace",desc:"Switch workspace folder",run:()=>openWsModal()},
   {cmd:"/model",desc:"Configure provider, model & ODD policy",run:()=>openCfgPop(true)},
   {cmd:"/odd",desc:"Classify current git diff risk tier",run:async()=>{toggleInspector(true);setInspTab("odd");const r=await api("/api/odd/classify",{method:"POST",body:"{}"});toast("Risk: "+(r.risk||"none"));loadOdd();}},
@@ -2176,6 +2646,7 @@ async function selectWorkspace(path){
     S.activeChat="";S.messages=[];S.inspMem=null;S.inspRefs=null;S.cgNodes=[];S.cgEdges=[];
     $("topTitle").textContent="New Chat";
     await loadState();
+    await loadProjects();
     await loadChats();
     await loadMessages(S.activeChat||"default");
     await loadOdd();
@@ -2186,12 +2657,180 @@ async function selectWorkspace(path){
   }catch(e){toast(e.message);}
 }
 
+/* Project Manager Modal (Create / Edit Multi-Folder Project) */
+function renderPmColors(){
+  const el=$("pmColors");if(!el)return;
+  el.innerHTML=PROJ_COLORS.map(c=>`<button class="swatch c-${c}${S.pmColor===c?" act":""}" type="button" data-c="${c}" title="${c}" aria-label="${c}"></button>`).join("");
+  el.querySelectorAll("button").forEach(b=>b.onclick=()=>{S.pmColor=b.dataset.c;renderPmColors();});
+}
+function renderPmFolders(){
+  const el=$("pmFolders");if(!el)return;
+  const list=S.pmMode==="edit"
+    ? ((S.projects.find(p=>p.id===S.pmEditId)||{}).folders||[])
+    : S.pmDraftDirs.map(p=>({path:p,label:(p.split("/").filter(Boolean).pop()||p),git_branch:"",active:false}));
+  if(!list.length){el.innerHTML='<div class="chat-empty">Add one or more folder paths below.</div>';return;}
+  el.innerHTML=list.map((f,idx)=>`<div class="f-row"><div class="f-row-main"><div class="f-row-lbl"><span>${esc(f.label)}</span>${f.git_branch?`<span class="tag">${esc(f.git_branch)}</span>`:""}${f.active?'<span class="tag acc">active</span>':""}</div><div class="f-row-path">${esc(f.path)}</div></div>${S.pmMode==="edit"&&!f.active?`<button class="btn" type="button" data-act="use" data-idx="${idx}" style="height:24px;font-size:11px;padding:0 7px">Use</button>`:""}${list.length>1?`<button class="ico-btn del" type="button" data-act="rm" data-p="${esc(f.path)}" title="Remove folder">×</button>`:""}</div>`).join("");
+  el.querySelectorAll("button[data-act]").forEach(b=>b.onclick=async()=>{
+    try{
+      if(b.dataset.act==="use"){closeProjModal();await selectProject(S.pmEditId,+b.dataset.idx);return;}
+      if(b.dataset.act==="rm"){
+        if(S.pmMode==="create"){S.pmDraftDirs=S.pmDraftDirs.filter(x=>x!==b.dataset.p);renderPmFolders();return;}
+        await api("/api/projects/folder/remove",{method:"POST",body:JSON.stringify({id:S.pmEditId,path:b.dataset.p})});
+        await loadProjects();await loadState();renderPmFolders();
+        toast("Folder removed from project");
+      }
+    }catch(e){toast(e.message);}
+  });
+}
+function openProjModal(proj){
+  closeSlashMenu();openCfgPop(false);closeWsModal();closeImpModal();closeOrgModal();
+  if(proj){
+    S.pmMode="edit";S.pmEditId=proj.id;S.pmColor=proj.color||"sky";S.pmDraftDirs=[];
+    $("pmTitle").textContent="Manage Project";
+    $("pmName").value=proj.name||"";
+    $("pmPinned").checked=!!proj.pinned;
+    $("btnPmDelete").style.display="inline-flex";
+    $("btnPmSave").textContent="Save Changes";
+  }else{
+    S.pmMode="create";S.pmEditId="";S.pmColor=PROJ_COLORS[S.projects.length%PROJ_COLORS.length];
+    const curCwd=(S.state&&S.state.cwd)||"";
+    S.pmDraftDirs=(curCwd&&curCwd!=="/")?[curCwd]:[];
+    $("pmTitle").textContent="New Multi-Folder Project";
+    $("pmName").value="";
+    $("pmPinned").checked=false;
+    $("btnPmDelete").style.display="none";
+    $("btnPmSave").textContent="Create Project";
+  }
+  $("pmFolderInp").value="";
+  renderPmColors();renderPmFolders();
+  $("projModalBg").classList.add("open");
+  $("pmName").focus();
+}
+function closeProjModal(){$("projModalBg").classList.remove("open");}
+
+/* Import Projects Modal (Claude Code / Codex / Antigravity) */
+function renderImpList(){
+  const el=$("impList"), runBtn=$("btnImpRun");if(!el)return;
+  const q=$("impSearch").value.trim().toLowerCase();
+  const vis=S.impItems.filter(it=>{
+    if(S.impSrc!=="all"&&it.source!==S.impSrc)return false;
+    if(q&&!(it.name+" "+it.source+" "+(it.folders||[]).map(f=>f.path).join(" ")).toLowerCase().includes(q))return false;
+    return true;
+  });
+  if(!vis.length){
+    el.innerHTML='<div class="chat-empty">No matching projects discovered in this ecosystem.</div>';
+  }else{
+    el.innerHTML=vis.map(it=>{
+      const key=it.folders[0]?.path||it.name;
+      const done=!!it.already_imported;
+      const chk=!done&&S.impSel.has(key);
+      const dirs=it.folders.length>1?`<span class="tag acc">${it.folders.length} folders</span>`:"";
+      const br=it.git_branch?`<span class="tag">${esc(it.git_branch)}</span>`:"";
+      const st=done?'<span class="tag ok">imported</span>':"";
+      return `<label class="imp-row${done?" done":""}"><input type="checkbox" data-k="${esc(key)}" ${chk?"checked":""} ${done?"disabled":""}><div class="imp-main"><div class="imp-top"><strong>${esc(it.name)}</strong><span class="tag">${esc(it.source)}</span>${dirs}${br}${st}</div><div class="imp-path">${esc(it.folders.map(f=>f.path).join(" · "))}</div></div></label>`;
+    }).join("");
+    el.querySelectorAll("input[type=checkbox]").forEach(cb=>cb.onchange=()=>{
+      if(cb.checked)S.impSel.add(cb.dataset.k);else S.impSel.delete(cb.dataset.k);
+      updateImpRunBtn();
+    });
+  }
+  updateImpRunBtn();
+}
+function updateImpRunBtn(){
+  const b=$("btnImpRun");if(!b)return;
+  const n=S.impSel.size;
+  b.textContent=n?`Import Selected (${n})`:"Import Selected";
+  b.disabled=(n===0);
+}
+async function scanExternalProjects(){
+  const el=$("impList");
+  el.innerHTML='<div class="chat-empty">Scanning Claude Code, Codex &amp; Antigravity workspaces...</div>';
+  try{
+    const r=await api("/api/projects/discover");
+    S.impItems=r.items||[];
+    S.impSel.clear();
+    for(const it of S.impItems){
+      if(!it.already_imported&&it.folders&&it.folders.length)S.impSel.add(it.folders[0].path);
+    }
+    renderImpList();
+  }catch(e){el.innerHTML=`<div class="chat-empty">${esc(e.message)}</div>`;}
+}
+function openImpModal(){
+  closeSlashMenu();openCfgPop(false);closeWsModal();closeProjModal();closeOrgModal();
+  S.impSrc="all";$("impSearch").value="";
+  $("impSrcTabs").querySelectorAll("button").forEach(b=>b.classList.toggle("act",b.dataset.s==="all"));
+  $("impModalBg").classList.add("open");
+  scanExternalProjects();
+}
+function closeImpModal(){$("impModalBg").classList.remove("open");}
+
+/* Organize / Batch / Merge Chats Modal */
+function parseTagInput(raw){
+  return String(raw||"").split(/[\s,]+/).map(s=>s.replace(/^#+/,"").trim().toLowerCase()).filter(Boolean).slice(0,8);
+}
+function openOrgModal(mode,ids){
+  if(!ids||!ids.length)return;
+  closeSlashMenu();openCfgPop(false);closeWsModal();closeProjModal();closeImpModal();
+  S.orgMode=mode;S.orgIds=ids.slice();
+  const isSingle=(mode==="single"), isMerge=(mode==="merge");
+  $("orgTitle").textContent=isMerge?`Merge ${ids.length} Chats`:(isSingle?"Organize Chat":`Organize ${ids.length} Chats`);
+  $("orgDesc").textContent=isMerge
+    ? "Combines turns from the selected chats into one new thread. Original chats stay completely intact."
+    : "Assign a group, add #tags, move to another project, or archive.";
+  $("btnOrgSave").textContent=isMerge?"Merge Chats":"Save";
+  $("orgMergeRow").style.display=isMerge?"flex":"none";
+  $("orgProjWrap").style.display=isMerge?"none":"flex";
+
+  const firstChat=S.chats.find(c=>c.id===ids[0])||{};
+  if(isMerge){
+    const titles=ids.map(id=>(S.chats.find(c=>c.id===id)||{}).title||id);
+    $("orgMergeTitle").value=`Merged: ${titles[0].slice(0,44)} + ${ids.length-1} more`;
+    $("orgMergePreview").textContent="Sources: "+titles.join(" + ");
+    $("orgGroupInp").value=firstChat.group||"";
+    $("orgTagsInp").value="merged";
+  }else if(isSingle){
+    $("orgGroupInp").value=firstChat.group||"";
+    $("orgTagsInp").value=(firstChat.tags||[]).join(", ");
+    $("orgArchChk").checked=!!firstChat.archived;
+  }else{
+    $("orgGroupInp").value="";
+    $("orgTagsInp").value="";
+    $("orgArchChk").checked=false;
+  }
+  const sel=$("orgProjSel");
+  sel.innerHTML=(isSingle?"":'<option value="">(Keep current project)</option>')+
+    S.projects.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  if(isSingle)sel.value=firstChat.project_id||S.activeProjId||"";
+
+  const gp=$("orgGroupPicks");
+  gp.innerHTML=S.chatGroups.map(g=>`<button class="chip-pick" type="button" data-g="${esc(g)}">${esc(g)}</button>`).join("");
+  gp.querySelectorAll("button").forEach(b=>b.onclick=()=>{$("orgGroupInp").value=b.dataset.g;});
+
+  const tp=$("orgTagPicks");
+  tp.innerHTML=S.chatTags.map(t=>`<button class="chip-pick" type="button" data-t="${esc(t)}">#${esc(t)}</button>`).join("");
+  tp.querySelectorAll("button").forEach(b=>b.onclick=()=>{
+    const cur=parseTagInput($("orgTagsInp").value);
+    const t=b.dataset.t;
+    const idx=cur.indexOf(t);
+    if(idx>=0)cur.splice(idx,1);else cur.push(t);
+    $("orgTagsInp").value=cur.join(", ");
+  });
+
+  $("orgModalBg").classList.add("open");
+  (isMerge?$("orgMergeTitle"):$("orgGroupInp")).focus();
+}
+function closeOrgModal(){$("orgModalBg").classList.remove("open");}
+
 /* Command Palette (Cmd+K / Ctrl+K) */
 function buildCmdItems(q){
   const term=q.trim().toLowerCase();
   const base=[
+    {label:"Import projects (Claude Code / Codex / Antigravity)...",group:"Project",run:()=>openImpModal()},
+    {label:"New multi-folder project...",group:"Project",run:()=>openProjModal(null)},
+    {label:"Manage active project & folders...",group:"Project",run:()=>openProjModal(S.projects.find(p=>p.id===S.activeProjId)||null)},
     {label:"Switch workspace / Open folder...",group:"Workspace",run:()=>openWsModal()},
     {label:"New chat session",group:"Action",run:()=>$("btnNewChat").click()},
+    {label:"Toggle multi-select chats (group / tag / merge)",group:"Action",run:()=>{S.selMode=!S.selMode;if(!S.selMode)S.selIds.clear();updateBatchBar();renderChats();}},
     {label:"Toggle right inspector",group:"View",run:()=>toggleInspector()},
     {label:"Go to Chat",group:"View",run:()=>switchView("chat")},
     {label:"Go to Agents / Swarm",group:"View",run:()=>switchView("agents")},
@@ -2202,6 +2841,10 @@ function buildCmdItems(q){
     {label:"Configure Provider & Model",group:"Settings",run:()=>openCfgPop(true)},
     {label:"Classify Git Diff (ODD)",group:"ODD",run:async()=>{toggleInspector(true);setInspTab("odd");const r=await api("/api/odd/classify",{method:"POST",body:"{}"});toast("Risk: "+(r.risk||"none"));loadOdd();}},
     {label:"Rebuild CodeGraph Index",group:"CodeGraph",run:()=>{switchView("graph");loadGraph(true);}},
+    ...S.projects.slice(0,12).map(p=>({
+      label:"Switch project: "+p.name+(p.folders.length>1?` (${p.folders.length} folders)`:""),group:"Project",
+      run:()=>selectProject(p.id,undefined)
+    })),
     ...S.chats.slice(0,12).map(c=>({
       label:"Open chat: "+c.title,group:"Session",
       run:async()=>{S.activeChat=c.id;await api("/api/chats/select",{method:"POST",body:JSON.stringify({id:c.id})});switchView("chat");renderChats();await loadMessages(c.id);loadState();}
@@ -2339,6 +2982,134 @@ $("dlgInp").onkeydown=e=>{
 
 $("btnWsSwitch").onclick=openWsModal;
 $("cwdPill").onclick=openWsModal;
+$("topProjPill").onclick=()=>openProjModal(S.projects.find(p=>p.id===S.activeProjId)||null);
+$("btnNewProj").onclick=()=>openProjModal(null);
+$("btnOpenImport").onclick=openImpModal;
+$("btnExtImpProj").onclick=openImpModal;
+$("btnSelMode").onclick=()=>{S.selMode=!S.selMode;if(!S.selMode)S.selIds.clear();updateBatchBar();renderChats();};
+$("btnBatchClear").onclick=()=>{S.selMode=false;S.selIds.clear();updateBatchBar();renderChats();};
+$("btnBatchOrg").onclick=()=>openOrgModal("batch",[...S.selIds]);
+$("btnBatchMerge").onclick=()=>{if(S.selIds.size>=2)openOrgModal("merge",[...S.selIds]);};
+
+$("btnPmCancel").onclick=closeProjModal;
+$("projModalBg").onclick=e=>{if(e.target===$("projModalBg"))closeProjModal();};
+$("btnPmBrowse").onclick=async()=>{
+  try{
+    const r=await api("/api/workspace/pick",{method:"POST",body:"{}"});
+    if(!r.supported){toast("Enter a folder path directly (native picker unavailable)");$("pmFolderInp").focus();return;}
+    if(!r.cancelled&&r.path){$("pmFolderInp").value=r.path;$("btnPmAddDir").click();}
+  }catch(e){toast(e.message);}
+};
+$("btnPmAddDir").onclick=async()=>{
+  const fp=$("pmFolderInp").value.trim();
+  if(!fp)return;
+  if(S.pmMode==="create"){
+    if(!S.pmDraftDirs.includes(fp))S.pmDraftDirs.push(fp);
+    $("pmFolderInp").value="";renderPmFolders();return;
+  }
+  try{
+    await api("/api/projects/folder/add",{method:"POST",body:JSON.stringify({id:S.pmEditId,path:fp})});
+    $("pmFolderInp").value="";await loadProjects();renderPmFolders();toast("Folder added");
+  }catch(e){toast(e.message);}
+};
+$("pmFolderInp").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();$("btnPmAddDir").click();}};
+$("btnPmSave").onclick=async()=>{
+  try{
+    const name=$("pmName").value.trim();
+    const pinned=$("pmPinned").checked;
+    if(S.pmMode==="create"){
+      const pending=$("pmFolderInp").value.trim();
+      const dirs=S.pmDraftDirs.slice();
+      if(pending&&!dirs.includes(pending))dirs.push(pending);
+      if(!dirs.length){toast("Add at least one existing folder path");return;}
+      const r=await api("/api/projects/create",{method:"POST",body:JSON.stringify({name,color:S.pmColor,folders:dirs,select:true})});
+      if(pinned&&r.project&&r.project.id){
+        await api("/api/projects/update",{method:"POST",body:JSON.stringify({id:r.project.id,pinned:true})});
+      }
+      closeProjModal();
+      S.activeChat="";S.messages=[];$("topTitle").textContent="New Chat";
+      await loadState();await loadProjects();await loadChats();await loadMessages(S.activeChat||"default");await loadOdd();
+      toast("Project created: "+((r.project&&r.project.name)||name||"project"));
+    }else{
+      await api("/api/projects/update",{method:"POST",body:JSON.stringify({id:S.pmEditId,name,color:S.pmColor,pinned})});
+      closeProjModal();await loadState();await loadProjects();toast("Project updated");
+    }
+  }catch(e){toast(e.message);}
+};
+$("btnPmDelete").onclick=async()=>{
+  const p=S.projects.find(x=>x.id===S.pmEditId);
+  if(!p)return;
+  if(!await modalConfirm("Remove project",`Remove "${p.name}" from ZaiQ? Files on disk and chat transcripts are NOT deleted.`,"Remove",true))return;
+  try{
+    await api("/api/projects/delete",{method:"POST",body:JSON.stringify({id:p.id})});
+    closeProjModal();S.activeChat="";S.messages=[];
+    await loadState();await loadProjects();await loadChats();await loadMessages(S.activeChat||"default");
+    toast("Project removed");
+  }catch(e){toast(e.message);}
+};
+
+$("btnImpCancel").onclick=closeImpModal;
+$("impModalBg").onclick=e=>{if(e.target===$("impModalBg"))closeImpModal();};
+$("btnImpRescan").onclick=scanExternalProjects;
+$("impSearch").oninput=renderImpList;
+$("impSrcTabs").querySelectorAll("button").forEach(b=>b.onclick=()=>{
+  S.impSrc=b.dataset.s;
+  $("impSrcTabs").querySelectorAll("button").forEach(x=>x.classList.toggle("act",x===b));
+  renderImpList();
+});
+$("btnImpSelAll").onclick=()=>{
+  for(const it of S.impItems){
+    if(it.already_imported)continue;
+    if(S.impSrc!=="all"&&it.source!==S.impSrc)continue;
+    if(it.folders&&it.folders.length)S.impSel.add(it.folders[0].path);
+  }
+  renderImpList();
+};
+$("btnImpClear").onclick=()=>{S.impSel.clear();renderImpList();};
+$("btnImpRun").onclick=async()=>{
+  const chosen=S.impItems.filter(it=>!it.already_imported&&it.folders&&it.folders.length&&S.impSel.has(it.folders[0].path));
+  if(!chosen.length)return;
+  try{
+    const r=await api("/api/projects/import",{method:"POST",body:JSON.stringify({items:chosen})});
+    closeImpModal();
+    await loadState();await loadProjects();await loadChats();await loadMessages(S.activeChat||"default");
+    toast(`Imported ${r.imported||0} ${(r.imported===1)?"project":"projects"}`);
+  }catch(e){toast(e.message);}
+};
+
+$("btnOrgCancel").onclick=closeOrgModal;
+$("orgModalBg").onclick=e=>{if(e.target===$("orgModalBg"))closeOrgModal();};
+$("btnOrgSave").onclick=async()=>{
+  try{
+    const group=$("orgGroupInp").value.trim();
+    const tags=parseTagInput($("orgTagsInp").value);
+    if(S.orgMode==="merge"){
+      const title=$("orgMergeTitle").value.trim();
+      const r=await api("/api/chats/merge",{method:"POST",body:JSON.stringify({ids:S.orgIds,title,group,tags})});
+      closeOrgModal();S.selMode=false;S.selIds.clear();updateBatchBar();
+      S.activeChat=r.id;$("topTitle").textContent=r.title||"Merged Chat";
+      await loadChats();await loadMessages(r.id);await loadState();loadProjects();
+      toast(`Merged ${r.merged_chats||S.orgIds.length} chats (${r.merged_turns||0} turns)`);
+    }else if(S.orgMode==="single"){
+      const body={id:S.orgIds[0],group,tags,archived:$("orgArchChk").checked};
+      const pid=$("orgProjSel").value;
+      if(pid)body.project_id=pid;
+      await api("/api/chats/organize",{method:"POST",body:JSON.stringify(body)});
+      closeOrgModal();await loadChats();loadProjects();toast("Chat updated");
+    }else{
+      const body={ids:S.orgIds};
+      if(group)body.group=group;
+      if(tags.length)body.add_tags=tags;
+      const pid=$("orgProjSel").value;
+      if(pid)body.project_id=pid;
+      if($("orgArchChk").checked)body.archived=true;
+      await api("/api/chats/batch",{method:"POST",body:JSON.stringify(body)});
+      closeOrgModal();S.selMode=false;S.selIds.clear();updateBatchBar();
+      await loadChats();loadProjects();toast(`Updated ${S.orgIds.length} chats`);
+    }
+  }catch(e){toast(e.message);}
+};
+
 $("btnWsClose").onclick=closeWsModal;
 $("wsModalBg").onclick=e=>{if(e.target===$("wsModalBg"))closeWsModal();};
 $("btnWsOpenPath").onclick=()=>selectWorkspace($("wsPathInp").value);
@@ -2359,6 +3130,9 @@ document.addEventListener("keydown",e=>{
   if(e.key==="Escape"){
     if($("slashPop").classList.contains("open")){closeSlashMenu();return;}
     if($("dlgBg").classList.contains("open")){closeDlg($("dlgInp").style.display==="block"?null:false);return;}
+    if($("orgModalBg").classList.contains("open")){closeOrgModal();return;}
+    if($("projModalBg").classList.contains("open")){closeProjModal();return;}
+    if($("impModalBg").classList.contains("open")){closeImpModal();return;}
     if($("wsModalBg").classList.contains("open")){closeWsModal();return;}
     closeCmdK();openCfgPop(false);
   }
@@ -2411,6 +3185,7 @@ $("btnMigApply").onclick=async()=>{try{if(!await modalConfirm("Apply Migration",
     }
     if(TOKEN){try{sessionStorage.setItem("zaiq_tok",TOKEN);}catch(_){}}
     await loadState();
+    await loadProjects();
     await loadChats();
     await loadMessages(S.activeChat||"default");
     await loadOdd();

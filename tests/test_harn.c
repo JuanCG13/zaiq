@@ -14,6 +14,7 @@
 #include "codegraph.h"
 #include "desktop.h"
 #include "docs.h"
+#include "projects.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -6564,6 +6565,392 @@ static void test_s43_mem_trigram_index(void) {
     g_pass++;
 }
 
+static void test_s47_projects_and_chat_org(void) {
+    char tmp[] = "/tmp/zaiq_s47_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "S47: mkdtemp");
+    char home[300], d_fe[340], d_be[340], d_extra[340];
+    char d_cl[340], d_cx[340], d_ag1[340], d_ag2[340], d_agws[340], d_scratch[380];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    snprintf(d_fe, sizeof(d_fe), "%s/proj_fe", tmp);
+    snprintf(d_be, sizeof(d_be), "%s/proj_be", tmp);
+    snprintf(d_extra, sizeof(d_extra), "%s/proj_extra", tmp);
+    snprintf(d_cl, sizeof(d_cl), "%s/repos/ext_claude", home);
+    snprintf(d_cx, sizeof(d_cx), "%s/repos/ext_codex", home);
+    snprintf(d_ag1, sizeof(d_ag1), "%s/repos/ext_ag_fe", home);
+    snprintf(d_ag2, sizeof(d_ag2), "%s/repos/ext_ag_be", home);
+    snprintf(d_agws, sizeof(d_agws), "%s/repos/ext_ag_ws", home);
+    snprintf(d_scratch, sizeof(d_scratch), "%s/.config/Claude/scratch-workspaces/ephemeral1", home);
+    CHECK(mkdir_p(home) && mkdir_p(d_fe) && mkdir_p(d_be) && mkdir_p(d_extra) &&
+          mkdir_p(d_cl) && mkdir_p(d_cx) && mkdir_p(d_ag1) && mkdir_p(d_ag2) &&
+          mkdir_p(d_agws) && mkdir_p(d_scratch), "S47: mkdir test workspaces");
+
+    /* 1. Multi-folder Project CRUD + 0600 permissions + last-folder guard */
+    const char *init_dirs[2] = { d_fe, d_be };
+    ProjRec pr;
+    char perr[256] = {0};
+    CHECK(projects_create(home, "Core Platform", "emerald", "manual", init_dirs, 2u, true, &pr, perr, sizeof(perr)) &&
+          proj_valid_id(pr.id) && pr.n_folders == 2u && strcmp(pr.color, "emerald") == 0,
+          "S47: projects_create creates 2-folder project");
+
+    char pjson[380];
+    snprintf(pjson, sizeof(pjson), "%s/.zaiq/projects.json", home);
+    struct stat pst;
+    CHECK(lstat(pjson, &pst) == 0 && S_ISREG(pst.st_mode) && (pst.st_mode & 0777) == 0600,
+          "S47: projects.json created with strict 0600 permissions");
+
+    CHECK(projects_update(home, pr.id, "Core Platform v2", "violet", 1, &pr, perr, sizeof(perr)) &&
+          strcmp(pr.name, "Core Platform v2") == 0 && strcmp(pr.color, "violet") == 0 && pr.pinned,
+          "S47: projects_update updates name, color, and pinned");
+    CHECK(projects_add_folder(home, pr.id, d_extra, "ExtraSvc", &pr, perr, sizeof(perr)) && pr.n_folders == 3u,
+          "S47: projects_add_folder appends 3rd folder");
+    /* BLOCKER-5 regression: active_folder=1 (d_be); removing index 0 (d_fe) must keep active_folder on d_be (index 0), not shift to d_extra! */
+    CHECK(projects_select(home, pr.id, 1, &pr, perr, sizeof(perr)) && pr.active_folder == 1u &&
+          strcmp(pr.folders[pr.active_folder].path, d_be) == 0,
+          "S47-B5: select folder_index=1 (d_be)");
+    CHECK(projects_remove_folder(home, pr.id, d_fe, &pr, perr, sizeof(perr)) &&
+          pr.n_folders == 2u && pr.active_folder == 0u &&
+          strcmp(pr.folders[pr.active_folder].path, d_be) == 0,
+          "S47-B5: removing index < active_folder keeps active_folder pointing to same dir (d_be)");
+    CHECK(projects_add_folder(home, pr.id, d_fe, "proj_fe", &pr, perr, sizeof(perr)) &&
+          projects_remove_folder(home, pr.id, d_extra, &pr, perr, sizeof(perr)) &&
+          projects_select(home, pr.id, 1, &pr, perr, sizeof(perr)) && pr.n_folders == 2u &&
+          strcmp(pr.folders[pr.active_folder].path, d_fe) == 0,
+          "S47: restore 2-folder [d_be, d_fe] project with d_fe active");
+
+    /* BLOCKER-1 regression: malformed projects.json & chat_org.json must fail closed without overwriting! */
+    {
+        char cor_home[320], cor_zdir[360], cor_p[380], cor_c[380];
+        snprintf(cor_home, sizeof(cor_home), "%s/corrupt_home", tmp);
+        snprintf(cor_zdir, sizeof(cor_zdir), "%s/.zaiq", cor_home);
+        snprintf(cor_p, sizeof(cor_p), "%s/projects.json", cor_zdir);
+        snprintf(cor_c, sizeof(cor_c), "%s/chat_org.json", cor_zdir);
+        CHECK(mkdir_p(cor_zdir) &&
+              atomic_write_file_mode(cor_p, "{corrupt_json", 13u, 0600) &&
+              atomic_write_file_mode(cor_c, "{corrupt_org", 12u, 0600),
+              "S47-B1: seed malformed JSON files");
+        ProjRec dummy_c;
+        CHECK(!projects_create(cor_home, "Wipe", "sky", "manual", init_dirs, 1u, true, &dummy_c, perr, sizeof(perr)) &&
+              !projects_ensure_folder(cor_home, d_fe, "manual", true, &dummy_c) &&
+              !chat_org_set(cor_home, "c_a1b2c3d4", pr.id, "grp", NULL, -1, 0),
+              "S47-B1: mutators fail closed on corrupt projects.json / chat_org.json");
+        Buf cb1, cb2; buf_init(&cb1); buf_init(&cb2);
+        CHECK(read_file_all(cor_p, &cb1, 64u, NULL) && strcmp(cb1.data, "{corrupt_json") == 0 &&
+              read_file_all(cor_c, &cb2, 64u, NULL) && strcmp(cb2.data, "{corrupt_org") == 0,
+              "S47-B1: corrupt files preserved untouched (zero silent wipe)");
+        buf_free(&cb1); buf_free(&cb2);
+    }
+
+    /* BLOCKER-4 regression: deleting a project clears dangling project_id in chat_org.json while preserving group/tags! */
+    {
+        ProjRec del_pr;
+        const char *del_d[1] = { d_extra };
+        CHECK(projects_create(home, "TempDel", "amber", "manual", del_d, 1u, false, &del_pr, perr, sizeof(perr)),
+              "S47-B4: create temp project for deletion test");
+        const char *dtags[1] = { "keepme" };
+        CHECK(chat_org_set(home, "c_deadbeef01", del_pr.id, "Ops", dtags, 1, 0),
+              "S47-B4: attach chat org to temp project");
+        CHECK(projects_delete(home, del_pr.id, perr, sizeof(perr)), "S47-B4: delete temp project");
+        ChatOrgMap cm = {0};
+        CHECK(chat_org_load(home, &cm), "S47-B4: reload chat_org.json");
+        const ChatOrgRec *cr = chat_org_find(&cm, "c_deadbeef01");
+        CHECK(cr != NULL && cr->project_id[0] == '\0' && strcmp(cr->group, "Ops") == 0 &&
+              cr->n_tags == 1u && strcmp(cr->tags[0], "keepme") == 0,
+              "S47-B4: projects_delete clears dangling project_id while preserving group & tags");
+        chat_org_free(&cm);
+        (void)chat_org_delete(home, "c_deadbeef01");
+    }
+
+    /* Single-folder project must refuse removing its last folder */
+    ProjRec single_pr;
+    const char *one_d[1] = { d_extra };
+    CHECK(projects_create(home, "Solo", "sky", "manual", one_d, 1u, false, &single_pr, perr, sizeof(perr)),
+          "S47: create solo project");
+    CHECK(!projects_remove_folder(home, single_pr.id, d_extra, &single_pr, perr, sizeof(perr)) &&
+          strstr(perr, "at least one") != NULL,
+          "S47: projects_remove_folder refuses removing last remaining folder");
+    CHECK(projects_delete(home, single_pr.id, perr, sizeof(perr)), "S47: delete solo project");
+
+    /* 2. External Discovery (Claude Code + Codex + Antigravity multi-folder & workspaceStorage) */
+    {
+        char cl_f[380], cx_d[360], cx_f[380], ag_d[360], ag_db[400], ws_d[420], ws_f[460];
+        snprintf(cl_f, sizeof(cl_f), "%s/.claude.json", home);
+        snprintf(cx_d, sizeof(cx_d), "%s/.codex", home);
+        snprintf(cx_f, sizeof(cx_f), "%s/.codex/config.toml", home);
+        snprintf(ag_d, sizeof(ag_d), "%s/.gemini/antigravity", home);
+        snprintf(ag_db, sizeof(ag_db), "%s/conversation_summaries.db", ag_d);
+        snprintf(ws_d, sizeof(ws_d), "%s/.config/Antigravity/User/workspaceStorage/h123", home);
+        snprintf(ws_f, sizeof(ws_f), "%s/workspace.json", ws_d);
+        CHECK(mkdir_p(cx_d) && mkdir_p(ag_d) && mkdir_p(ws_d), "S47: mkdir external config dirs");
+
+        Buf jb; buf_init(&jb);
+        buf_append_str(&jb, "{\"projects\":{");
+        buf_append_json_str(&jb, d_cl, strlen(d_cl));
+        buf_append_str(&jb, ":{},");
+        buf_append_json_str(&jb, d_scratch, strlen(d_scratch));
+        buf_append_str(&jb, ":{},");
+        buf_append_json_str(&jb, home, strlen(home));
+        buf_append_str(&jb, ":{}}}");
+        CHECK(atomic_write_file(cl_f, jb.data, jb.len), "S47: seed .claude.json");
+
+        buf_clear(&jb);
+        buf_append_f(&jb, "[projects.\"%s\"]\ntrust_level = \"trusted\"\n", d_cx);
+        CHECK(atomic_write_file(cx_f, jb.data, jb.len), "S47: seed .codex/config.toml");
+
+        buf_clear(&jb);
+        buf_append(&jb, "SQLite format 3\0prefix ", 23u);
+        buf_append_f(&jb, "[\"file://%s\",\"file://%s\"]", d_ag1, d_ag2);
+        buf_append_str(&jb, " suffix");
+        CHECK(atomic_write_file(ag_db, jb.data, jb.len), "S47: seed antigravity summaries db");
+
+        buf_clear(&jb);
+        buf_append_f(&jb, "{\"folder\":\"file://%s\"}\n", d_agws);
+        CHECK(atomic_write_file(ws_f, jb.data, jb.len), "S47: seed antigravity workspace.json");
+        buf_free(&jb);
+
+        ProjDiscoverItem *disc = (ProjDiscoverItem *)calloc(PROJ_MAX_DISCOVER, sizeof(ProjDiscoverItem));
+        CHECK(disc != NULL, "S47: alloc discover");
+        size_t nd = projects_discover_external(home, disc, PROJ_MAX_DISCOVER);
+        bool saw_cl = false, saw_cx = false, saw_ag_multi = false, saw_ag_ws = false, saw_bad = false;
+        for (size_t i = 0; i < nd; i++) {
+            if (strcmp(disc[i].source, "claude") == 0 && strstr(disc[i].folders[0].path, "ext_claude")) saw_cl = true;
+            if (strcmp(disc[i].source, "codex") == 0 && strstr(disc[i].folders[0].path, "ext_codex")) saw_cx = true;
+            if (strcmp(disc[i].source, "antigravity") == 0 && disc[i].n_folders == 2u) saw_ag_multi = true;
+            if (strcmp(disc[i].source, "antigravity") == 0 && strstr(disc[i].folders[0].path, "ext_ag_ws")) saw_ag_ws = true;
+            if (strstr(disc[i].folders[0].path, "scratch-workspaces") || strcmp(disc[i].folders[0].path, home) == 0) saw_bad = true;
+        }
+        CHECK(nd == 4u && saw_cl && saw_cx && saw_ag_multi && saw_ag_ws && !saw_bad,
+              "S47: discovers Claude, Codex, Antigravity multi-folder & workspaceStorage while filtering scratch/$HOME");
+
+        CHECK(projects_import_batch(home, disc, nd) == 4u, "S47: projects_import_batch imports all 4 discovered projects");
+        CHECK(projects_import_batch(home, disc, nd) == 0u, "S47: second projects_import_batch is idempotent (0 dupes)");
+        size_t nd2 = projects_discover_external(home, disc, PROJ_MAX_DISCOVER);
+        bool all_imp = (nd2 == 4u);
+        for (size_t i = 0; i < nd2; i++) if (!disc[i].already_imported) all_imp = false;
+        CHECK(all_imp, "S47: re-discovery marks all imported projects already_imported=true");
+        free(disc);
+    }
+
+    /* 3. Symlink fail-closed guard on projects.json and chat_org.json */
+    {
+        char sym_home[320], sym_zdir[360], vic[360], sym_p[380], sym_c[380];
+        snprintf(sym_home, sizeof(sym_home), "%s/sym_home", tmp);
+        snprintf(sym_zdir, sizeof(sym_zdir), "%s/.zaiq", sym_home);
+        snprintf(vic, sizeof(vic), "%s/victim.txt", tmp);
+        snprintf(sym_p, sizeof(sym_p), "%s/projects.json", sym_zdir);
+        snprintf(sym_c, sizeof(sym_c), "%s/chat_org.json", sym_zdir);
+        CHECK(mkdir_p(sym_zdir) && atomic_write_file(vic, "KEEP", 4u), "S47: seed symlink trap");
+        CHECK(symlink(vic, sym_p) == 0 && symlink(vic, sym_c) == 0, "S47: create symlinks");
+        ProjRec dummy_r;
+        CHECK(!projects_create(sym_home, "Trap", "sky", "manual", init_dirs, 1u, true, &dummy_r, perr, sizeof(perr)),
+              "S47: projects_create refuses symlinked projects.json");
+        CHECK(!chat_org_set(sym_home, "c_a1b2c3d4", pr.id, "grp", NULL, -1, 0),
+              "S47: chat_org_set refuses symlinked chat_org.json");
+        Buf vbuf; buf_init(&vbuf);
+        CHECK(read_file_all(vic, &vbuf, 64u, NULL) && strcmp(vbuf.data, "KEEP") == 0,
+              "S47: symlink victim untouched");
+        buf_free(&vbuf);
+    }
+
+    /* 4. Desktop HTTP E2E: Global Desktop Icon Auto-Restore + Multi-Folder Chats + Group/Tag/Merge + RO 403 */
+    {
+        char orig_cwd[PATH_MAX] = {0};
+        CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL, "S47: save cwd");
+        CHECK(chdir(home) == 0, "S47: chdir(home) to simulate desktop icon launch");
+
+        DesktopCfg dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.home_dir = home;
+        dcfg.store_dir = ".zaiq";
+        dcfg.cwd = NULL; /* Global icon launch! Must auto-restore active project folder d_fe! */
+        char derr[256] = {0};
+        DesktopServer *srv = desktop_server_start(&dcfg, derr, sizeof(derr));
+        CHECK(chdir(orig_cwd) == 0, "S47: restore cwd");
+        CHECK(srv != NULL, "S47: desktop_server_start global icon launch");
+
+        uint16_t port = desktop_server_port(srv);
+        const char *tok = desktop_server_token(srv);
+        Buf req, resp;
+        buf_init(&req); buf_init(&resp);
+
+        /* Verify auto-restored active project in /api/state */
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, pr.id) != NULL && strstr(resp.data, "proj_fe") != NULL,
+              "S47: global icon launch auto-restores active project folder instead of $HOME");
+
+        /* Create Chat 1 in folder 0 (proj_fe), write a turn */
+        char b_new1[] = "{\"title\":\"FE Auth Thread\",\"group\":\"Auth\",\"tags\":[\"#Frontend\",\"API\"]}";
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_new1), b_new1);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S47: POST /api/chats/new in folder 0");
+        const char *jb1 = strstr(resp.data, "\r\n\r\n");
+        Arena ja; arena_init(&ja, 8192u);
+        const JsonVal *jv1 = jb1 ? json_parse(jb1 + 4, strlen(jb1 + 4), &ja, NULL) : NULL;
+        char cid1[64] = {0};
+        snprintf(cid1, sizeof(cid1), "%s", jv1 ? json_get_str(jv1, "id", "") : "");
+        CHECK(session_valid_id(cid1), "S47: valid cid1 created");
+        {
+            char sd_fe[380]; snprintf(sd_fe, sizeof(sd_fe), "%s/.zaiq", d_fe);
+            Session s1; CHECK(session_open_chat(&s1, sd_fe, cid1), "S47: open cid1");
+            TurnMsg t1 = { .turn_id = 1, .role = TURN_USER, .content = "FE_ALPHA_TURN_CONTENT" };
+            CHECK(session_append_turn(&s1, &t1), "S47: append turn to cid1");
+            session_close(&s1);
+        }
+
+        /* Switch active folder inside the SAME project to folder_index=0 (proj_be, since [d_be, d_fe]) */
+        char b_sel[128];
+        snprintf(b_sel, sizeof(b_sel), "{\"id\":\"%s\",\"folder_index\":0}", pr.id);
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/projects/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_sel), b_sel);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, "proj_be") != NULL,
+              "S47: POST /api/projects/select switches to folder_index=0 (proj_be)");
+
+        /* Create Chat 2 in folder 1 (proj_be), write a turn */
+        char b_new2[] = "{\"title\":\"BE Token Service\"}";
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_new2), b_new2);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S47: POST /api/chats/new in folder 1");
+        const char *jb2 = strstr(resp.data, "\r\n\r\n");
+        const JsonVal *jv2 = jb2 ? json_parse(jb2 + 4, strlen(jb2 + 4), &ja, NULL) : NULL;
+        char cid2[64] = {0};
+        snprintf(cid2, sizeof(cid2), "%s", jv2 ? json_get_str(jv2, "id", "") : "");
+        CHECK(session_valid_id(cid2), "S47: valid cid2 created");
+        {
+            char sd_be[380]; snprintf(sd_be, sizeof(sd_be), "%s/.zaiq", d_be);
+            Session s2; CHECK(session_open_chat(&s2, sd_be, cid2), "S47: open cid2");
+            TurnMsg t2 = { .turn_id = 1, .role = TURN_ASSISTANT, .content = "BE_OMEGA_TURN_CONTENT" };
+            CHECK(session_append_turn(&s2, &t2), "S47: append turn to cid2");
+            session_close(&s2);
+        }
+
+        /* Multi-folder GET /api/chats shows BOTH chats AND cross-folder GET /api/chats/messages reads cid1 from proj_fe while active dir is proj_be! */
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, cid1) != NULL && strstr(resp.data, cid2) != NULL &&
+              strstr(resp.data, "\"frontend\"") != NULL && strstr(resp.data, "\"Auth\"") != NULL,
+              "S47: GET /api/chats returns chats across all project folders with groups & normalized tags");
+
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats/messages?id=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     cid1, (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, "FE_ALPHA_TURN_CONTENT") != NULL,
+              "S47: cross-folder GET /api/chats/messages reads folder-0 chat while active folder is folder-1");
+
+        /* Filter by tag + batch organize + group rename */
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats?tag=frontend HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, cid1) != NULL && strstr(resp.data, cid2) == NULL,
+              "S47: GET /api/chats?tag=frontend filters accurately");
+
+        char b_batch[256];
+        snprintf(b_batch, sizeof(b_batch), "{\"ids\":[\"%s\",\"%s\"],\"group\":\"Auth\",\"add_tags\":[\"Priority\",\"Sprint1\"]}", cid1, cid2);
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/batch HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_batch), b_batch);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S47: POST /api/chats/batch multi-tag");
+
+        char b_gren[] = "{\"old_group\":\"Auth\",\"new_group\":\"Security\"}";
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/group/rename HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_gren), b_gren);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S47: POST /api/chats/group/rename");
+
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats?group=Security HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, cid1) != NULL && strstr(resp.data, cid2) != NULL &&
+              strstr(resp.data, "\"priority\"") != NULL && strstr(resp.data, "\"sprint1\"") != NULL,
+              "S47: batch multi-tag + group rename applied across both chats");
+
+        /* Non-destructive multi-chat merge across folders! */
+        char b_merge[256];
+        snprintf(b_merge, sizeof(b_merge), "{\"ids\":[\"%s\",\"%s\"],\"title\":\"Combined Auth\",\"group\":\"Security\",\"tags\":[\"merged\"]}", cid1, cid2);
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/merge HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_merge), b_merge);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S47: POST /api/chats/merge");
+        const char *jbm = strstr(resp.data, "\r\n\r\n");
+        const JsonVal *jvm = jbm ? json_parse(jbm + 4, strlen(jbm + 4), &ja, NULL) : NULL;
+        char cid_m[64] = {0};
+        snprintf(cid_m, sizeof(cid_m), "%s", jvm ? json_get_str(jvm, "id", "") : "");
+        CHECK(session_valid_id(cid_m) && strcmp(cid_m, cid1) != 0 && strcmp(cid_m, cid2) != 0,
+              "S47: merge created distinct new chat id");
+
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats/messages?id=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     cid_m, (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, "FE_ALPHA_TURN_CONTENT") != NULL &&
+              strstr(resp.data, "BE_OMEGA_TURN_CONTENT") != NULL,
+              "S47: merged chat contains turns from BOTH cross-folder source chats");
+
+        /* Confirm original chats preserved intact! */
+        buf_clear(&req);
+        buf_append_f(&req, "GET /api/chats/messages?id=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                     cid1, (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+              strstr(resp.data, "FE_ALPHA_TURN_CONTENT") != NULL,
+              "S47: merge is non-destructive (original source chat intact)");
+
+        /* Reject invalid project_id on /api/chats/organize */
+        char b_badp[128];
+        snprintf(b_badp, sizeof(b_badp), "{\"id\":\"%s\",\"project_id\":\"p_doesnotexist\"}", cid1);
+        buf_clear(&req);
+        buf_append_f(&req, "POST /api/chats/organize HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(b_badp), b_badp);
+        CHECK(raw_loopback_http(port, req.data, &resp, false) == 400,
+              "S47: /api/chats/organize rejects unknown project_id");
+
+        desktop_server_stop(srv);
+
+        /* 5. Read-Only mode strictly rejects ALL 11 new S47 mutating routes with 403 & GET with 405! */
+        dcfg.cwd = d_fe;
+        dcfg.read_only = true;
+        DesktopServer *rsrv = desktop_server_start(&dcfg, derr, sizeof(derr));
+        CHECK(rsrv != NULL, "S47: start RO server");
+        uint16_t rport = desktop_server_port(rsrv);
+        const char *rtok = desktop_server_token(rsrv);
+        static const char *const S47_MUT[] = {
+            "/api/projects/create", "/api/projects/update", "/api/projects/select",
+            "/api/projects/folder/add", "/api/projects/folder/remove",
+            "/api/projects/delete", "/api/projects/import",
+            "/api/chats/organize", "/api/chats/batch",
+            "/api/chats/group/rename", "/api/chats/merge", NULL
+        };
+        bool all_ro_ok = true;
+        for (int mi = 0; S47_MUT[mi]; mi++) {
+            buf_clear(&req);
+            buf_append_f(&req, "POST %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+                         S47_MUT[mi], (unsigned)rport, rtok);
+            if (raw_loopback_http(rport, req.data, &resp, false) != 403) all_ro_ok = false;
+            buf_clear(&req);
+            buf_append_f(&req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                         S47_MUT[mi], (unsigned)rport, rtok);
+            if (raw_loopback_http(rport, req.data, &resp, false) != 405) all_ro_ok = false;
+        }
+        CHECK(all_ro_ok, "S47: all 11 new mutating routes return 403 in --ro and 405 on GET");
+        desktop_server_stop(rsrv);
+        arena_free(&ja);
+        buf_free(&req);
+        buf_free(&resp);
+    }
+
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -6583,6 +6970,7 @@ int main(void) {
     test_s41_5yr_hardening();
     test_s42_trigram_index();
     test_s43_mem_trigram_index();
+    test_s47_projects_and_chat_org();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";
