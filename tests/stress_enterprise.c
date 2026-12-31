@@ -27,6 +27,9 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -93,6 +96,12 @@ static long current_rss_kb(void) {
             return (res * (ps > 0 ? ps : 4096L)) / 1024L;
         }
         fclose(f);
+    }
+#elif defined(__APPLE__)
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) {
+        return (long)(vi.phys_footprint / 1024ULL);
     }
 #endif
     struct rusage ru;

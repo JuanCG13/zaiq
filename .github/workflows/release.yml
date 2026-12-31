@@ -26,12 +26,9 @@ jobs:
           - target: linux-arm64
             os: ubuntu-24.04-arm
             kind: linux-musl
-          - target: darwin-arm64
+          - target: darwin-all
             os: macos-latest
-            kind: darwin-arm64
-          - target: darwin-x86_64
-            os: macos-latest
-            kind: darwin-x86_64
+            kind: darwin-all
     runs-on: ${{ matrix.os }}
     steps:
       - name: Resolve and validate release tag
@@ -61,8 +58,11 @@ jobs:
         with:
           ref: refs/tags/${{ steps.meta.outputs.tag }}
 
-      - name: Build and verify static Linux release binary (musl)
+      - name: Build, verify, and package static Linux release binary (musl)
         if: matrix.kind == 'linux-musl'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -75,9 +75,18 @@ jobs:
           strip build/zaiq
           ls -lh build/zaiq
           ./build/zaiq --version
+          STAGE="dist/stage-${TARGET}"
+          mkdir -p "$STAGE"
+          cp build/zaiq "$STAGE/zaiq"
+          chmod 755 "$STAGE/zaiq"
+          cp LICENSE README.md "$STAGE/"
+          tar -czf "dist/zaiq-${TAG}-${TARGET}.tar.gz" -C "$STAGE" zaiq LICENSE README.md
+          ls -lh "dist/zaiq-${TAG}-${TARGET}.tar.gz"
 
-      - name: Build and verify macOS arm64 release binary
-        if: matrix.kind == 'darwin-arm64'
+      - name: Build, verify, and package macOS arm64 + x86_64 release binaries
+        if: matrix.kind == 'darwin-all'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           make CC=clang OPT="-O3 -arch arm64 -mmacosx-version-min=12.0" all
@@ -88,33 +97,26 @@ jobs:
           otool -L build/zaiq
           ls -lh build/zaiq
           ./build/zaiq --version
+          mkdir -p dist/stage-darwin-arm64
+          cp build/zaiq dist/stage-darwin-arm64/zaiq
+          chmod 755 dist/stage-darwin-arm64/zaiq
+          cp LICENSE README.md dist/stage-darwin-arm64/
+          tar -czf "dist/zaiq-${TAG}-darwin-arm64.tar.gz" -C dist/stage-darwin-arm64 zaiq LICENSE README.md
 
-      - name: Build and verify macOS x86_64 release binary
-        if: matrix.kind == 'darwin-x86_64'
-        run: |
-          set -euo pipefail
+          make clean
           make CC=clang OPT="-O3 -arch x86_64 -mmacosx-version-min=12.0" all
           strip -x build/zaiq
           lipo -info build/zaiq | grep -w x86_64
           otool -L build/zaiq
           ls -lh build/zaiq
+          mkdir -p dist/stage-darwin-x86_64
+          cp build/zaiq dist/stage-darwin-x86_64/zaiq
+          chmod 755 dist/stage-darwin-x86_64/zaiq
+          cp LICENSE README.md dist/stage-darwin-x86_64/
+          tar -czf "dist/zaiq-${TAG}-darwin-x86_64.tar.gz" -C dist/stage-darwin-x86_64 zaiq LICENSE README.md
+          ls -lh dist/zaiq-*.tar.gz
 
-      - name: Package release archive
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          STAGE="dist/stage"
-          mkdir -p "$STAGE"
-          cp build/zaiq "$STAGE/zaiq"
-          chmod 755 "$STAGE/zaiq"
-          cp LICENSE README.md "$STAGE/"
-          ARCHIVE="dist/zaiq-${TAG}-${TARGET}.tar.gz"
-          tar -czf "$ARCHIVE" -C "$STAGE" zaiq LICENSE README.md
-          ls -lh "$ARCHIVE"
-
-      - name: Upload target archive
+      - name: Upload target archive(s)
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
