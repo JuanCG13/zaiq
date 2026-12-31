@@ -6566,8 +6566,12 @@ static void test_s43_mem_trigram_index(void) {
 }
 
 static void test_s47_projects_and_chat_org(void) {
-    char tmp[] = "/tmp/zaiq_s47_XXXXXX";
-    CHECK(mkdtemp(tmp) != NULL, "S47: mkdtemp");
+    char tmp_raw[] = "/tmp/zaiq_s47_XXXXXX";
+    CHECK(mkdtemp(tmp_raw) != NULL, "S47: mkdtemp");
+    char tmp[256] = {0};
+    char *rp_tmp = realpath(tmp_raw, NULL);
+    snprintf(tmp, sizeof(tmp), "%s", rp_tmp ? rp_tmp : tmp_raw);
+    free(rp_tmp);
     char home[300], d_fe[340], d_be[340], d_extra[340];
     char d_cl[340], d_cx[340], d_ag1[340], d_ag2[340], d_agws[340], d_scratch[380];
     snprintf(home, sizeof(home), "%s/home", tmp);
@@ -6753,7 +6757,7 @@ static void test_s47_projects_and_chat_org(void) {
 
     /* 4. Desktop HTTP E2E: Global Desktop Icon Auto-Restore + Multi-Folder Chats + Group/Tag/Merge + RO 403 */
     {
-        char orig_cwd[PATH_MAX] = {0};
+        char orig_cwd[4096] = {0};
         CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL, "S47: save cwd");
         CHECK(chdir(home) == 0, "S47: chdir(home) to simulate desktop icon launch");
 
