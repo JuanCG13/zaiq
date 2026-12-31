@@ -407,7 +407,11 @@ const char *json_get_str_len(const JsonVal *obj, const char *key, size_t *len_ou
 
 int64_t json_get_i64(const JsonVal *obj, const char *key, int64_t fallback) {
     const JsonVal *v = json_get(obj, key);
-    return (v && v->type == JSON_NUM) ? (int64_t)v->u.num : fallback;
+    if (!v || v->type != JSON_NUM) return fallback;
+    double d = v->u.num;
+    /* Reject NaN, Inf, and out-of-range doubles before casting to int64_t (prevents float-cast-overflow UB). */
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return fallback;
+    return (int64_t)d;
 }
 
 bool json_get_bool(const JsonVal *obj, const char *key, bool fallback) {

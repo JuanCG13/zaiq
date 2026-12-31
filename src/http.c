@@ -287,54 +287,89 @@ static bool header_is_chunked(const char *hdrs, size_t hdr_len) {
     return false;
 }
 
-static bool post_http_posix(const ParsedUrl *u, const char *api_key,
-                            const HttpHeader *headers, size_t n_headers,
-                            const char *body, size_t body_len,
-                            int timeout_sec, volatile sig_atomic_t *cancel_flag,
-                            HttpResp *resp,
-                            char *mcp_session_out, size_t mcp_session_cap) {
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_socktype = SOCK_STREAM;
-    int gai = getaddrinfo(u->host, u->port, &hints, &res);
-    if (gai != 0) {
-        snprintf(resp->err, sizeof(resp->err), "getaddrinfo failed: %s", gai_strerror(gai));
-        return false;
+static bool post_http_posix_pinned(const ParsedUrl *u,
+                                   const struct sockaddr_storage *pinned_sa, socklen_t pinned_len,
+                                   const char *api_key,
+                                   const HttpHeader *headers, size_t n_headers,
+                                   const char *body, size_t body_len,
+                                   int timeout_sec, volatile sig_atomic_t *cancel_flag,
+                                   HttpResp *resp,
+                                   char *mcp_session_out, size_t mcp_session_cap) {
+    struct addrinfo *res = NULL;
+    if (!pinned_sa) {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_socktype = SOCK_STREAM;
+        int gai = getaddrinfo(u->host, u->port, &hints, &res);
+        if (gai != 0) {
+            snprintf(resp->err, sizeof(resp->err), "getaddrinfo failed: %s", gai_strerror(gai));
+            return false;
+        }
     }
 
     uint64_t deadline = now_mono_ns() + (uint64_t)timeout_sec * 1000000000ULL;
     int fd = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        if (cancel_flag && *cancel_flag) break;
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-        if (rc == 0) break;
-        if (errno == EINPROGRESS) {
-            bool connected = false;
-            while (now_mono_ns() < deadline) {
-                if (cancel_flag && *cancel_flag) break;
-                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-                int pr = poll(&pfd, 1, 250);
-                if (pr > 0) {
-                    int err = 0;
-                    socklen_t elen = sizeof(err);
-                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-                        connected = true;
+    if (pinned_sa) {
+        fd = socket(pinned_sa->ss_family, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int rc = connect(fd, (const struct sockaddr *)pinned_sa, pinned_len);
+            if (rc != 0) {
+                bool connected = false;
+                if (errno == EINPROGRESS) {
+                    while (now_mono_ns() < deadline) {
+                        if (cancel_flag && *cancel_flag) break;
+                        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                        int pr = poll(&pfd, 1, 250);
+                        if (pr > 0) {
+                            int err = 0;
+                            socklen_t elen = sizeof(err);
+                            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                                connected = true;
+                            }
+                            break;
+                        }
+                        if (pr < 0 && errno != EINTR) break;
                     }
-                    break;
                 }
-                if (pr < 0 && errno != EINTR) break;
+                if (!connected) { close(fd); fd = -1; }
             }
-            if (connected) break;
         }
-        close(fd);
-        fd = -1;
+    } else {
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            if (cancel_flag && *cancel_flag) break;
+            fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (fd < 0) continue;
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+            if (rc == 0) break;
+            if (errno == EINPROGRESS) {
+                bool connected = false;
+                while (now_mono_ns() < deadline) {
+                    if (cancel_flag && *cancel_flag) break;
+                    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                    int pr = poll(&pfd, 1, 250);
+                    if (pr > 0) {
+                        int err = 0;
+                        socklen_t elen = sizeof(err);
+                        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                            connected = true;
+                        }
+                        break;
+                    }
+                    if (pr < 0 && errno != EINTR) break;
+                }
+                if (connected) break;
+            }
+            close(fd);
+            fd = -1;
+        }
+        freeaddrinfo(res);
     }
-    freeaddrinfo(res);
 
     if (cancel_flag && *cancel_flag) {
         if (fd >= 0) close(fd);
@@ -477,17 +512,36 @@ static bool post_http_posix(const ParsedUrl *u, const char *api_key,
     return true;
 }
 
-static bool post_https_curl(const char *url, const char *api_key,
-                            const HttpHeader *headers, size_t n_headers,
-                            const char *body, size_t body_len,
-                            int timeout_sec, volatile sig_atomic_t *cancel_flag,
-                            HttpResp *resp,
-                            char *mcp_session_out, size_t mcp_session_cap) {
+static bool post_https_curl_ex(const char *url, const char *api_key,
+                               const HttpHeader *headers, size_t n_headers,
+                               const char *body, size_t body_len,
+                               int timeout_sec,
+                               const char *pin_host, const char *pin_port, const char *pin_ip,
+                               bool block_proxy,
+                               volatile sig_atomic_t *cancel_flag,
+                               HttpResp *resp,
+                               char *mcp_session_out, size_t mcp_session_cap) {
     Buf cfg;
     buf_init(&cfg);
-    bool cok = buf_append_str(&cfg, "globoff\nurl = \"") &&
-               buf_append_curl_escaped(&cfg, url) &&
-               buf_append_str(&cfg, "\"\nheader = \"Content-Type: application/json\"\n");
+    /* Pre-reserve 16 KiB so secrets never leave unwiped copies on realloc. */
+    if (!buf_reserve(&cfg, 16384u)) {
+        snprintf(resp->err, sizeof(resp->err), "oom");
+        return false;
+    }
+    bool cok = buf_append_str(&cfg, "globoff\nno-location\nproto = \"=https\"\n");
+    if (cok && block_proxy) {
+        cok = buf_append_str(&cfg, "noproxy = \"*\"\n");
+    }
+    if (cok && pin_host && pin_host[0] && pin_port && pin_port[0] && pin_ip && pin_ip[0]) {
+        bool ipv6 = (strchr(pin_ip, ':') != NULL);
+        cok = buf_append_f(&cfg, ipv6 ? "resolve = \"%s:%s:[%s]\"\n" : "resolve = \"%s:%s:%s\"\n",
+                           pin_host, pin_port, pin_ip);
+    }
+    if (cok) {
+        cok = buf_append_str(&cfg, "url = \"") &&
+              buf_append_curl_escaped(&cfg, url) &&
+              buf_append_str(&cfg, "\"\nheader = \"Content-Type: application/json\"\n");
+    }
     if (cok && api_key && api_key[0]) {
         cok = buf_append_str(&cfg, "header = \"Authorization: Bearer ") &&
               buf_append_curl_escaped(&cfg, api_key) &&
@@ -533,6 +587,25 @@ static bool post_https_curl(const char *url, const char *api_key,
         return false;
     }
 
+    /* Lift child-used pipe FDs above stdio (0..2) so dup2 can never clobber them. */
+    int *lift_fds[3] = { &cfg_pipe[0], &in_pipe[0], &out_pipe[1] };
+    for (int li = 0; li < 3; li++) {
+        if (*lift_fds[li] <= 2) {
+            int nfd = fcntl(*lift_fds[li], F_DUPFD_CLOEXEC, 3);
+            close(*lift_fds[li]);
+            if (nfd < 0) {
+                if (li != 0) close(cfg_pipe[0]);
+                if (li != 1) close(in_pipe[0]);
+                close(in_pipe[1]);
+                close(out_pipe[0]);
+                if (li != 2) close(out_pipe[1]);
+                snprintf(resp->err, sizeof(resp->err), "pipe fd lift failed");
+                return false;
+            }
+            *lift_fds[li] = nfd;
+        }
+    }
+
     char to_buf[16];
     snprintf(to_buf, sizeof(to_buf), "%d", timeout_sec);
 
@@ -545,21 +618,28 @@ static bool post_https_curl(const char *url, const char *api_key,
         return false;
     }
     if (pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
+        (void)setpgid(0, 0);
+        if (in_pipe[0] != STDIN_FILENO) (void)dup2(in_pipe[0], STDIN_FILENO);
+        if (out_pipe[1] != STDOUT_FILENO) (void)dup2(out_pipe[1], STDOUT_FILENO);
         int dn = open("/dev/null", O_WRONLY);
         if (dn >= 0) {
-            dup2(dn, STDERR_FILENO);
-            if (dn > 2) close(dn);
+            if (dn != STDERR_FILENO) (void)dup2(dn, STDERR_FILENO);
+            if (dn > 2 && dn != cfg_pipe[0]) close(dn);
         }
-        /* Keep cfg_pipe[0] open across execvp for -K /dev/fd/<N>. */
+        (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+        (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+        (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+        /* Keep cfg_pipe[0] open across execvp for -K /dev/fd/<N>; close all other inherited FDs. */
         (void)fcntl(cfg_pipe[0], F_SETFD, 0);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) {
+            if (fd != cfg_pipe[0]) close(fd);
+        }
         char cfg_fd_path[32];
         snprintf(cfg_fd_path, sizeof(cfg_fd_path), "/dev/fd/%d", cfg_pipe[0]);
         char *argv[] = {
-            "curl", "-s", "--max-time", to_buf,
+            "curl", "-q", "-s", "--max-time", to_buf,
             "-X", "POST", "-K", cfg_fd_path,
             "--data-binary", "@-",
             "-w", "\n__ZAIQ_HTTP_META:%{http_code}|%header{retry-after}|%header{mcp-session-id}",
@@ -569,6 +649,7 @@ static bool post_https_curl(const char *url, const char *api_key,
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(cfg_pipe[0]);
     close(in_pipe[0]);
     close(out_pipe[1]);
@@ -586,13 +667,13 @@ static bool post_https_curl(const char *url, const char *api_key,
     while (wopen || ropen) {
         if (cancel_flag && *cancel_flag) {
             cancelled = true;
-            kill(pid, SIGKILL);
+            (void)kill(-pid, SIGKILL);
             break;
         }
         uint64_t now = now_mono_ns();
         if (now >= deadline) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            (void)kill(-pid, SIGKILL);
             break;
         }
         int rem_ms = (int)((deadline - now) / 1000000ULL);
@@ -616,7 +697,7 @@ static bool post_https_curl(const char *url, const char *api_key,
         if (pr < 0) {
             if (errno == EINTR) continue;
             timed_out = true;
-            kill(pid, SIGKILL);
+            (void)kill(-pid, SIGKILL);
             break;
         }
         if (pr == 0) continue;
@@ -662,9 +743,10 @@ static bool post_https_curl(const char *url, const char *api_key,
         wr = waitpid(pid, &status, 0);
         if (wr < 0 && errno == EINTR && cancel_flag && *cancel_flag) {
             cancelled = true;
-            kill(pid, SIGKILL);
+            (void)kill(-pid, SIGKILL);
         }
     } while (wr < 0 && errno == EINTR);
+    (void)kill(-pid, SIGKILL);
 
     if (cancelled) {
         snprintf(resp->err, sizeof(resp->err), "cancelled");
@@ -756,10 +838,11 @@ bool http_post_json_ex(const char *url, const char *api_key,
     http_resp_free(resp);
     http_resp_init(resp);
     return u.is_https
-        ? post_https_curl(url, api_key, headers, n_headers, body, body_len,
-                          timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap)
-        : post_http_posix(&u, api_key, headers, n_headers, body, body_len,
-                          timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap);
+        ? post_https_curl_ex(url, api_key, headers, n_headers, body, body_len,
+                             timeout_sec, NULL, NULL, NULL, false,
+                             cancel_flag, resp, mcp_session_out, mcp_session_cap)
+        : post_http_posix_pinned(&u, NULL, 0, api_key, headers, n_headers, body, body_len,
+                                 timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap);
 }
 
 bool http_post_json_retry(const char *url, const char *api_key,
@@ -787,8 +870,10 @@ bool http_post_json_retry(const char *url, const char *api_key,
         http_resp_free(resp);
         http_resp_init(resp);
         bool ok = u.is_https
-            ? post_https_curl(url, api_key, NULL, 0, body, body_len, timeout_sec, cancel_flag, resp, NULL, 0)
-            : post_http_posix(&u, api_key, NULL, 0, body, body_len, timeout_sec, cancel_flag, resp, NULL, 0);
+            ? post_https_curl_ex(url, api_key, NULL, 0, body, body_len, timeout_sec,
+                                 NULL, NULL, NULL, false, cancel_flag, resp, NULL, 0)
+            : post_http_posix_pinned(&u, NULL, 0, api_key, NULL, 0, body, body_len,
+                                     timeout_sec, cancel_flag, resp, NULL, 0);
 
         if (cancel_flag && *cancel_flag) return false;
         if (ok && !is_retryable_status(resp->status)) return true;
@@ -1903,4 +1988,66 @@ bool http_get_ex(const char *url, const HttpGetOpts *opts_in,
     buf_clear(&resp->body);
     snprintf(resp->err, sizeof(resp->err), "too many redirects");
     return false;
+}
+
+bool http_post_json_safe(const char *url, const char *api_key,
+                         const HttpHeader *headers, size_t n_headers,
+                         const char *body, size_t body_len,
+                         int timeout_sec, bool allow_private_net,
+                         volatile sig_atomic_t *cancel_flag,
+                         HttpResp *resp,
+                         char *mcp_session_out, size_t mcp_session_cap) {
+    if (mcp_session_out && mcp_session_cap > 0) mcp_session_out[0] = '\0';
+    if (!url || !resp) return false;
+    if (timeout_sec <= 0) timeout_sec = 30;
+    if (timeout_sec > 3600) timeout_sec = 3600;
+    if (has_bad_header_chars(api_key)) {
+        snprintf(resp->err, sizeof(resp->err), "invalid control character or whitespace in api key");
+        return false;
+    }
+    if (n_headers > 0 && !headers) {
+        snprintf(resp->err, sizeof(resp->err), "null headers array");
+        return false;
+    }
+    for (size_t i = 0; i < n_headers; i++) {
+        if (!is_valid_header_name(headers[i].name) || !is_valid_header_value(headers[i].value)) {
+            snprintf(resp->err, sizeof(resp->err), "invalid or forbidden HTTP header");
+            return false;
+        }
+    }
+    WebParsedUrl wu;
+    if (!parse_web_url(url, &wu)) {
+        snprintf(resp->err, sizeof(resp->err), "unsupported or invalid url: %.128s", url);
+        return false;
+    }
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+    char pinned_ip[INET6_ADDRSTRLEN];
+    bool blocked = false;
+    if (!resolve_and_validate_host(&wu, allow_private_net, &sa, &sa_len,
+                                   pinned_ip, sizeof(pinned_ip),
+                                   &blocked, resp->err, sizeof(resp->err))) {
+        return false;
+    }
+    http_resp_free(resp);
+    http_resp_init(resp);
+    if (wu.is_https) {
+        return post_https_curl_ex(url, api_key, headers, n_headers, body, body_len, timeout_sec,
+                                  wu.is_ip_literal ? NULL : wu.host, wu.port, pinned_ip,
+                                  !allow_private_net,
+                                  cancel_flag, resp, mcp_session_out, mcp_session_cap);
+    }
+    ParsedUrl pu;
+    memset(&pu, 0, sizeof(pu));
+    pu.is_https = wu.is_https;
+    size_t hlen = strlen(wu.host), ptlen = strlen(wu.port), palen = strlen(wu.path);
+    if (hlen >= sizeof(pu.host) || ptlen >= sizeof(pu.port) || palen >= sizeof(pu.path)) {
+        snprintf(resp->err, sizeof(resp->err), "url component too long");
+        return false;
+    }
+    memcpy(pu.host, wu.host, hlen + 1u);
+    memcpy(pu.port, wu.port, ptlen + 1u);
+    memcpy(pu.path, wu.path, palen + 1u);
+    return post_http_posix_pinned(&pu, &sa, sa_len, api_key, headers, n_headers, body, body_len,
+                                  timeout_sec, cancel_flag, resp, mcp_session_out, mcp_session_cap);
 }

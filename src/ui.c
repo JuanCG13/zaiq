@@ -45,6 +45,8 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/odd",      "/odd [mode|cmd]",   "Native ODD FSM (fast|auto|strict|status|init|<path>)", false },
     { "/verify",   "/verify",           "Classify diff risk & run --ro independent verifier", false },
     { "/cron",     "/cron [cmd]",       "Manage zero-idle scheduled automations (list|add|run|logs|sync)", false },
+    { "/graph",    "/graph [cmd]",      "Native CodeGraph index & queries (build|find|refs|map)", false },
+    { "/docs",     "/docs <lib> <q>",   "Resilient Context7 + /llms.txt library documentation lookup", true  },
     { "/skills",   "/skills [query]",   "List or search installed SKILL.md skills",   false },
     { "/plugins",  "/plugins [cmd]",    "List, enable, disable, or install plugins",  false },
     { "/plan",     "/plan <request>",   "Start ODD explore+spec plan before implementing", true  },
@@ -1597,6 +1599,17 @@ void ui_tool_arg_preview(const UiState *ui, const char *tool_name,
         if (rf[0] && tx[0]) snprintf(raw, sizeof(raw), "%s %s \"%s\"", ac, rf, tx);
         else if (rf[0]) snprintf(raw, sizeof(raw), "%s %s", ac, rf);
         else snprintf(raw, sizeof(raw), "%s", ac);
+    } else if (strcmp(tool_name, "graph_find") == 0 || strcmp(tool_name, "graph_refs") == 0) {
+        snprintf(raw, sizeof(raw), "%s", json_get_str(v, "symbol", ""));
+    } else if (strcmp(tool_name, "graph_map") == 0) {
+        const char *d = json_get_str(v, "dir", "");
+        snprintf(raw, sizeof(raw), "%s", d[0] ? d : ".");
+    } else if (strcmp(tool_name, "docs_lookup") == 0) {
+        const char *lb = json_get_str(v, "library", "");
+        const char *q  = json_get_str(v, "query", "");
+        snprintf(raw, sizeof(raw), "%s \"%s\"", lb, q);
+    } else if (strcmp(tool_name, "odd_state") == 0) {
+        snprintf(raw, sizeof(raw), "%s", json_get_str(v, "action", "status"));
     }
 
     size_t n = copy_single_line_utf8(dst, dst_cap, raw, strlen(raw));

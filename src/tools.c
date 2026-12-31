@@ -135,7 +135,8 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"url\":{\"type\":\"string\"},"
         "\"wait_ms\":{\"type\":\"integer\"}"
         "},\"required\":[\"url\"]}}},"
-
+    );
+    buf_append_str(out,
         "{\"type\":\"function\",\"function\":{\"name\":\"odd_state\","
         "\"description\":\"Inspect or advance the native ODD FSM (IDLE->EXPLORE->SPEC->IMPLEMENT->VERIFY->DONE), classify git diff risk, or update S#/T# in odd/tasks/<slug>.md.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -146,7 +147,38 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "\"text\":{\"type\":\"string\"},"
         "\"task_num\":{\"type\":\"integer\"},"
         "\"ref\":{\"type\":\"string\"}"
-        "},\"required\":[\"action\"]}}}"
+        "},\"required\":[\"action\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"graph_find\","
+        "\"description\":\"Search the native C11 CodeGraph mmap CSR index (.zaiq/graph.idx) for symbol definitions (path:L1-L2, fan-in, outgoing calls).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"symbol\":{\"type\":\"string\"},"
+        "\"kind\":{\"type\":\"string\",\"enum\":[\"fn\",\"class\",\"struct\",\"type\",\"method\",\"const\",\"import\"]},"
+        "\"limit\":{\"type\":\"integer\"}"
+        "},\"required\":[\"symbol\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"graph_refs\","
+        "\"description\":\"Find callers, callees, and blast radius (depth 1 or 2) for a symbol in the native CodeGraph.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"symbol\":{\"type\":\"string\"},"
+        "\"depth\":{\"type\":\"integer\"}"
+        "},\"required\":[\"symbol\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"graph_map\","
+        "\"description\":\"Return a centrality-ranked architectural map of top hub symbols within a token budget.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"dir\":{\"type\":\"string\"},"
+        "\"budget_tokens\":{\"type\":\"integer\"}"
+        "}}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"docs_lookup\","
+        "\"description\":\"Look up up-to-date library/framework docs (24h cache -> Context7 API/MCP -> automatic zero-key /llms.txt & GitHub docs fallback).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"library\":{\"type\":\"string\"},"
+        "\"query\":{\"type\":\"string\"},"
+        "\"version\":{\"type\":\"string\"},"
+        "\"no_cache\":{\"type\":\"boolean\"}"
+        "},\"required\":[\"library\",\"query\"]}}}"
     );
     if (!read_only) {
         buf_append_str(out,

@@ -11,6 +11,8 @@
 #include "migrate.h"
 #include "odd.h"
 #include "cron.h"
+#include "codegraph.h"
+#include "docs.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -739,6 +741,8 @@ static void print_usage(void) {
         "  zaiq migrate <all|engram|claude|codex|antigravity|list|rollback> [--dry-run|--apply]\n"
         "  zaiq odd [status|mode M|init SLUG TITLE|phase P|classify|verify] [--json]\n"
         "  zaiq cron <add|list|run|pause|resume|logs|rm|sync|tick> [opts]\n"
+        "  zaiq graph [build|find SYM|refs SYM|map [DIR]] [--repo R] [--dir D] [--ro] [--json]\n"
+        "  zaiq docs <library> <query> [--version V] [--no-cache] [--ro] [--json]\n"
         "  zaiq mem put --title T --body B [--global] [--project P] [--scope S]\n"
         "  zaiq mem get <id|M#|G#> [--global] [--dir D]   O(1) pread lookup of M#/G#\n"
         "  zaiq mem find <query> [--global] [--project P|--all-projects] [--limit N] [--all]\n"
@@ -749,7 +753,8 @@ static void print_usage(void) {
         "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
         "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
         "  zaiq --version | -V                    Print ZaiQ version\n"
-        "\n"
+    );
+    puts(
         "Chat / goal options:\n"
         "  -p, --prompt <text>     Run one prompt and exit (chat mode)\n"
         "  --provider <name>       openai|openrouter|custom|codex|agy (env: ZAIQ_PROVIDER)\n"
@@ -2849,6 +2854,33 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                     rt->cfg.odd_path = rt->odd_buf;
                 }
                 ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "graph_find") == 0 ||
+                       strcmp(tname, "graph_refs") == 0 ||
+                       strcmp(tname, "graph_map") == 0) {
+                codegraph_tool_execute(rt->ui.cwd, opts->dir, opts->read_only,
+                                       tname, args, alen, &rt->store, &rt->cfg,
+                                       &g_cancel, &tout, &bid, &is_err);
+                ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "docs_lookup") == 0) {
+                Arena da;
+                arena_init(&da, 8192u);
+                const JsonVal *dv = json_parse(args && alen ? args : "{}",
+                                               args && alen ? alen : 2u, &da, NULL);
+                const char *lib = dv ? json_get_str(dv, "library", "") : "";
+                const char *dq  = dv ? json_get_str(dv, "query", "") : "";
+                const char *ver = dv ? json_get_str(dv, "version", NULL) : NULL;
+                bool nc = dv ? json_get_bool(dv, "no_cache", false) : false;
+                DocsCfg dcfg;
+                docs_cfg_init(&dcfg, opts->dir, rt->ext.home_dir);
+                dcfg.read_only = opts->read_only;
+                WebRuntimeSecrets wsec;
+                WebCfg wcfg;
+                web_cfg_populate(rt->ext.home_dir, opts->dir, &wsec, &wcfg);
+                docs_tool_lookup(&dcfg, &wcfg, lib, dq, ver, nc, false,
+                                 &rt->store, &rt->cfg, &g_cancel, &tout, &bid, &is_err);
+                web_secrets_wipe(&wsec);
+                arena_free(&da);
+                ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                                  &step_sig, &sbuf, &g_cancel);
@@ -3489,9 +3521,21 @@ static void print_auth_status(const char *home_dir, ProviderKind active_prov,
                (sx_val && sx_val[0]) ? "configured" : "(not set)",
                (esx && esx[0]) ? "env:SEARXNG_URL" : (prefs.searxng_url[0] ? "~/.zaiq/config.json" : "optional search"),
                (sx_val && sx_val[0]) ? sx_val : "zaiq auth search searxng <url>");
+
+        const char *ec7 = getenv("CONTEXT7_API_KEY");
+        bool has_c7 = (ec7 && ec7[0]);
+        if (has_c7) ext_secret_mask(ec7, smask, sizeof(smask));
+        else if (ext_secret_get(home_dir, "context7", skey, sizeof(skey))) {
+            has_c7 = true;
+            ext_secret_mask(skey, smask, sizeof(smask));
+            zero_secret_buf(skey, sizeof(skey));
+        } else strcpy(smask, "(not set)");
+        printf("  %-11s %-12s %-22s %s\n", "context7", smask,
+               (ec7 && ec7[0]) ? "env:CONTEXT7_API_KEY" : (has_c7 ? "~/.zaiq/secrets.json" : "optional docs"),
+               "zaiq auth search context7");
     }
     printf("Presets: groq, deepseek, together, fireworks, xai, mistral, ollama\n");
-    printf("Search:  zero-key native federation enabled by default (/auth search <brave|tavily|searxng>)\n");
+    printf("Search:  zero-key native federation enabled by default (/auth search <brave|tavily|context7|searxng>)\n");
 }
 
 static int cmd_chat(int argc, char **argv) {
@@ -3943,43 +3987,47 @@ static int cmd_chat(int argc, char **argv) {
                                 ui_err(&rt.ui, perr[0] ? perr : "failed saving searxng_url");
                             }
                         }
-                    } else if (strcasecmp(stype, "brave") == 0 || strcasecmp(stype, "tavily") == 0) {
-                        const char *sk = (strcasecmp(stype, "brave") == 0) ? "brave" : "tavily";
+                    } else if (strcasecmp(stype, "brave") == 0 || strcasecmp(stype, "tavily") == 0 ||
+                               strcasecmp(stype, "context7") == 0) {
+                        const char *sk = (strcasecmp(stype, "brave") == 0) ? "brave"
+                                       : (strcasecmp(stype, "tavily") == 0 ? "tavily" : "context7");
                         char secret[1024], prompt[96], serr[256];
                         secret[0] = '\0'; serr[0] = '\0';
-                        snprintf(prompt, sizeof(prompt), "%s search API key", sk);
+                        snprintf(prompt, sizeof(prompt), "%s API key", sk);
                         if (ui_read_secret(&rt.ui, prompt, secret, sizeof(secret), &g_cancel)) {
                             if (ext_secret_set(rt.ext.home_dir, sk, secret, serr, sizeof(serr))) {
                                 char mask[32], msg[160];
                                 ext_secret_mask(secret, mask, sizeof(mask));
-                                snprintf(msg, sizeof(msg), "saved %s search key (%s) in ~/.zaiq/secrets.json (0600)", sk, mask);
+                                snprintf(msg, sizeof(msg), "saved %s key (%s) in ~/.zaiq/secrets.json (0600)", sk, mask);
                                 ui_info(&rt.ui, msg);
                             } else {
-                                ui_err(&rt.ui, serr[0] ? serr : "failed saving search key");
+                                ui_err(&rt.ui, serr[0] ? serr : "failed saving API key");
                             }
                         } else {
                             ui_info(&rt.ui, "cancelled");
                         }
                         zero_secret_buf(secret, sizeof(secret));
                     } else {
-                        ui_info(&rt.ui, "usage: /auth search <brave | tavily | searxng <url|clear>>");
+                        ui_info(&rt.ui, "usage: /auth search <brave | tavily | context7 | searxng <url|clear>>");
                     }
                 } else if (strncmp(arg, "clear ", 6) == 0) {
                     const char *t = arg + 6;
                     while (*t == ' ' || *t == '\t') t++;
                     ProviderKind tp;
-                    if (strcasecmp(t, "brave") == 0 || strcasecmp(t, "tavily") == 0) {
-                        const char *sk = (strcasecmp(t, "brave") == 0) ? "brave" : "tavily";
+                    if (strcasecmp(t, "brave") == 0 || strcasecmp(t, "tavily") == 0 ||
+                        strcasecmp(t, "context7") == 0) {
+                        const char *sk = (strcasecmp(t, "brave") == 0) ? "brave"
+                                       : (strcasecmp(t, "tavily") == 0 ? "tavily" : "context7");
                         char serr[256];
                         if (ext_secret_clear(rt.ext.home_dir, sk, serr, sizeof(serr))) {
                             char msg[128];
-                            snprintf(msg, sizeof(msg), "cleared saved search API key for %s", sk);
+                            snprintf(msg, sizeof(msg), "cleared saved API key for %s", sk);
                             ui_info(&rt.ui, msg);
                         } else {
                             ui_err(&rt.ui, serr[0] ? serr : "failed clearing secret");
                         }
                     } else if (!parse_provider(t, &tp) || !provider_is_http(tp)) {
-                        ui_err(&rt.ui, "usage: /auth clear <openai|openrouter|custom|brave|tavily>");
+                        ui_err(&rt.ui, "usage: /auth clear <openai|openrouter|custom|brave|tavily|context7>");
                     } else {
                         char serr[256];
                         if (ext_secret_clear(rt.ext.home_dir, provider_name(tp), serr, sizeof(serr))) {
@@ -4457,6 +4505,89 @@ static int cmd_chat(int argc, char **argv) {
                 } else {
                     ui_info(&rt.ui, "usage: /cron [list | run <id> | pause <id> | resume <id> | logs <id> | rm <id> | sync] (use 'zaiq cron add' to create)");
                 }
+                continue;
+            }
+            if (strcmp(line, "/graph") == 0 || strncmp(line, "/graph ", 7) == 0) {
+                const char *arg = (line[6] == ' ') ? (line + 7) : "map";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                CodeGraph cg;
+                codegraph_init(&cg);
+                char gerr[256];
+                gerr[0] = '\0';
+                if (strcmp(arg, "build") == 0) {
+                    CgBuildStats st;
+                    if (codegraph_build(&cg, rt.ui.cwd, opts.dir, opts.read_only, &g_cancel, &st, gerr, sizeof(gerr))) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg),
+                                 "codegraph %s (%llums): %u files (%u reused, %u parsed) · %u symbols · %u edges",
+                                 st.incremental ? "updated" : "built", (unsigned long long)st.dt_ms,
+                                 st.files_scanned, st.files_reused, st.files_parsed,
+                                 st.sym_count, st.edge_count);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, gerr[0] ? gerr : "codegraph build failed");
+                    }
+                } else if (!codegraph_ensure(&cg, rt.ui.cwd, opts.dir, opts.read_only, &g_cancel, gerr, sizeof(gerr))) {
+                    ui_err(&rt.ui, gerr[0] ? gerr : "codegraph unavailable");
+                } else if (strncmp(arg, "find ", 5) == 0) {
+                    const char *q = arg + 5; while (*q == ' ') q++;
+                    Buf gb; buf_init(&gb);
+                    (void)codegraph_find(&cg, q, NULL, 25u, false, &gb);
+                    if (gb.data) fputs(gb.data, stdout);
+                    buf_free(&gb);
+                } else if (strncmp(arg, "refs ", 5) == 0) {
+                    const char *q = arg + 5; while (*q == ' ') q++;
+                    Buf gb; buf_init(&gb);
+                    (void)codegraph_refs(&cg, q, 2, false, &gb);
+                    if (gb.data) fputs(gb.data, stdout);
+                    buf_free(&gb);
+                } else {
+                    const char *dirf = (strncmp(arg, "map ", 4) == 0) ? (arg + 4) : "";
+                    while (*dirf == ' ') dirf++;
+                    Buf gb; buf_init(&gb);
+                    (void)codegraph_map(&cg, dirf, 1500u, false, &gb);
+                    if (gb.data) fputs(gb.data, stdout);
+                    buf_free(&gb);
+                }
+                codegraph_close(&cg);
+                continue;
+            }
+            if (strcmp(line, "/docs") == 0) {
+                ui_info(&rt.ui, "usage: /docs <library> <query>");
+                continue;
+            }
+            if (strncmp(line, "/docs ", 6) == 0) {
+                const char *p = line + 6;
+                while (*p == ' ' || *p == '\t') p++;
+                char lib[128];
+                size_t ll = 0;
+                while (p[ll] && p[ll] != ' ' && p[ll] != '\t' && ll + 1u < sizeof(lib)) {
+                    lib[ll] = p[ll]; ll++;
+                }
+                lib[ll] = '\0';
+                const char *q = p + ll;
+                while (*q == ' ' || *q == '\t') q++;
+                if (!lib[0] || !q[0]) {
+                    ui_info(&rt.ui, "usage: /docs <library> <query>");
+                    continue;
+                }
+                DocsCfg dcfg;
+                docs_cfg_init(&dcfg, opts.dir, rt.ext.home_dir);
+                dcfg.read_only = opts.read_only;
+                WebRuntimeSecrets wsec;
+                WebCfg wcfg;
+                web_cfg_populate(rt.ext.home_dir, opts.dir, &wsec, &wcfg);
+                Buf dout; buf_init(&dout);
+                uint64_t bid = 0; bool derr = false;
+                UiSpinner dsp;
+                ui_spinner_start(&dsp, &rt.ui, NULL, true, "docs_lookup", lib, 0, 0, NULL);
+                docs_tool_lookup(&dcfg, &wcfg, lib, q, NULL, false, false,
+                                 &rt.store, &rt.cfg, &g_cancel, &dout, &bid, &derr);
+                ui_spinner_stop(&dsp);
+                web_secrets_wipe(&wsec);
+                if (derr) ui_err(&rt.ui, dout.data ? dout.data : "docs lookup failed");
+                else ui_print_assistant(&rt.ui, dout.data ? dout.data : "");
+                buf_free(&dout);
                 continue;
             }
             if (strcmp(line, "/agents") == 0 || strcmp(line, "/sub") == 0 || strcmp(line, "/swarm") == 0) {
@@ -5666,7 +5797,7 @@ static int cmd_auth(int argc, char **argv) {
 
     if (strcmp(sub, "search") == 0) {
         if (argc < 2) {
-            fprintf(stderr, "usage: zaiq auth search <brave|tavily|searxng> [url|clear|--api-key-stdin]\n");
+            fprintf(stderr, "usage: zaiq auth search <brave|tavily|context7|searxng> [url|clear|--api-key-stdin]\n");
             return 2;
         }
         const char *st = argv[1];
@@ -5692,18 +5823,20 @@ static int cmd_auth(int argc, char **argv) {
             printf("saved searxng_url = %s\n", prefs.searxng_url);
             return 0;
         }
-        if (strcasecmp(st, "brave") != 0 && strcasecmp(st, "tavily") != 0) {
-            fprintf(stderr, "error: search target must be brave, tavily, or searxng\n");
+        if (strcasecmp(st, "brave") != 0 && strcasecmp(st, "tavily") != 0 &&
+            strcasecmp(st, "context7") != 0) {
+            fprintf(stderr, "error: target must be brave, tavily, context7, or searxng\n");
             return 2;
         }
-        const char *sk = (strcasecmp(st, "brave") == 0) ? "brave" : "tavily";
+        const char *sk = (strcasecmp(st, "brave") == 0) ? "brave"
+                       : (strcasecmp(st, "tavily") == 0 ? "tavily" : "context7");
         bool read_stdin = (argc >= 3 && strcmp(argv[2], "--api-key-stdin") == 0);
         UiState ui;
         ui_init(&ui);
         if (read_stdin) ui.tty_in = false;
         char secret[1024], prompt[96], serr[256];
         secret[0] = '\0'; serr[0] = '\0';
-        snprintf(prompt, sizeof(prompt), "%s search API key", sk);
+        snprintf(prompt, sizeof(prompt), "%s API key", sk);
         if (!ui_read_secret(&ui, prompt, secret, sizeof(secret), &g_cancel)) {
             zero_secret_buf(secret, sizeof(secret));
             fprintf(stderr, "error: empty or cancelled API key\n");
@@ -5717,28 +5850,30 @@ static int cmd_auth(int argc, char **argv) {
         char mask[32];
         ext_secret_mask(secret, mask, sizeof(mask));
         zero_secret_buf(secret, sizeof(secret));
-        printf("saved %s search key (%s) in ~/.zaiq/secrets.json (0600)\n", sk, mask);
+        printf("saved %s key (%s) in ~/.zaiq/secrets.json (0600)\n", sk, mask);
         return 0;
     }
 
     if (strcmp(sub, "clear") == 0) {
         if (argc < 2) {
-            fprintf(stderr, "usage: zaiq auth clear <openai|openrouter|custom|brave|tavily>\n");
+            fprintf(stderr, "usage: zaiq auth clear <openai|openrouter|custom|brave|tavily|context7>\n");
             return 2;
         }
-        if (strcasecmp(argv[1], "brave") == 0 || strcasecmp(argv[1], "tavily") == 0) {
-            const char *sk = (strcasecmp(argv[1], "brave") == 0) ? "brave" : "tavily";
+        if (strcasecmp(argv[1], "brave") == 0 || strcasecmp(argv[1], "tavily") == 0 ||
+            strcasecmp(argv[1], "context7") == 0) {
+            const char *sk = (strcasecmp(argv[1], "brave") == 0) ? "brave"
+                           : (strcasecmp(argv[1], "tavily") == 0 ? "tavily" : "context7");
             char err[256];
             if (!ext_secret_clear(home, sk, err, sizeof(err))) {
                 fprintf(stderr, "error: %s\n", err[0] ? err : "failed clearing secret");
                 return 1;
             }
-            printf("cleared saved search API key for %s\n", sk);
+            printf("cleared saved API key for %s\n", sk);
             return 0;
         }
         ProviderKind pk;
         if (!parse_provider(argv[1], &pk) || !provider_is_http(pk)) {
-            fprintf(stderr, "error: provider must be openai, openrouter, custom, brave, or tavily\n");
+            fprintf(stderr, "error: provider must be openai, openrouter, custom, brave, tavily, or context7\n");
             return 2;
         }
         char err[256];
@@ -5752,10 +5887,33 @@ static int cmd_auth(int argc, char **argv) {
 
     if (strcmp(sub, "set") == 0) {
         if (argc < 2) {
-            fprintf(stderr, "usage: zaiq auth set <openai|openrouter|custom|preset> [--url URL] [--model M] [--key-env VAR] [--api-key-stdin|--no-key]\n");
+            fprintf(stderr, "usage: zaiq auth set <openai|openrouter|custom|context7|preset> [--url URL] [--model M] [--key-env VAR] [--api-key-stdin|--no-key]\n");
             return 2;
         }
         const char *target = argv[1];
+        if (strcasecmp(target, "context7") == 0) {
+            bool read_stdin = (argc >= 3 && strcmp(argv[2], "--api-key-stdin") == 0);
+            UiState ui;
+            ui_init(&ui);
+            if (read_stdin) ui.tty_in = false;
+            char secret[1024], serr[256];
+            secret[0] = '\0'; serr[0] = '\0';
+            if (!ui_read_secret(&ui, "context7 API key", secret, sizeof(secret), &g_cancel)) {
+                zero_secret_buf(secret, sizeof(secret));
+                fprintf(stderr, "error: empty or cancelled API key\n");
+                return 1;
+            }
+            if (!ext_secret_set(home, "context7", secret, serr, sizeof(serr))) {
+                zero_secret_buf(secret, sizeof(secret));
+                fprintf(stderr, "error: %s\n", serr[0] ? serr : "failed saving key");
+                return 1;
+            }
+            char mask[32];
+            ext_secret_mask(secret, mask, sizeof(mask));
+            zero_secret_buf(secret, sizeof(secret));
+            printf("saved context7 key (%s) in ~/.zaiq/secrets.json (0600)\n", mask);
+            return 0;
+        }
         const OpenAiPreset *pre = find_openai_preset(target);
         ProviderKind pk = PROVIDER_CUSTOM;
         if (!pre && (!parse_provider(target, &pk) || !provider_is_http(pk))) {
@@ -6507,6 +6665,171 @@ static int cmd_cron(int argc, char **argv) {
     return 2;
 }
 
+static int cmd_graph(int argc, char **argv) {
+    const char *dir = ".zaiq";
+    const char *repo_arg = NULL;
+    const char *sub = (argc > 0 && argv[0][0] != '-') ? argv[0] : "map";
+    bool as_json = false, read_only = false;
+    int depth = 1;
+    size_t limit = 25u, budget = 1500u;
+    const char *kind = NULL;
+    int start_i = (argc > 0 && argv[0][0] != '-') ? 1 : 0;
+    if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 ||
+        (argc > 0 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0))) {
+        puts("usage:\n"
+             "  zaiq graph build [--repo R] [--dir D] [--ro] [--json]\n"
+             "  zaiq graph find <symbol> [--kind K] [--limit N] [--repo R] [--dir D] [--ro] [--json]\n"
+             "  zaiq graph refs <symbol> [--depth 1|2] [--repo R] [--dir D] [--ro] [--json]\n"
+             "  zaiq graph map [dir-prefix] [--budget N] [--repo R] [--dir D] [--ro] [--json]");
+        return 0;
+    }
+    const char *pos = NULL;
+    for (int i = start_i; i < argc; i++) {
+        if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); return 2; }
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--repo") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --repo requires a value\n"); return 2; }
+            repo_arg = argv[++i];
+        } else if (strcmp(argv[i], "--kind") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --kind requires a value\n"); return 2; }
+            kind = argv[++i];
+        } else if (strcmp(argv[i], "--depth") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --depth requires a value\n"); return 2; }
+            depth = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--limit") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --limit requires a value\n"); return 2; }
+            limit = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--budget") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --budget requires a value\n"); return 2; }
+            budget = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ro") == 0 || strcmp(argv[i], "--read-only") == 0) {
+            read_only = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "error: unknown flag '%s' (try zaiq graph --help)\n", argv[i]);
+            return 2;
+        } else if (!pos) {
+            pos = argv[i];
+        }
+    }
+
+    char cwd[4096];
+    if (repo_arg && repo_arg[0]) snprintf(cwd, sizeof(cwd), "%s", repo_arg);
+    else if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), ".");
+
+    CodeGraph cg;
+    codegraph_init(&cg);
+    char err[256];
+    err[0] = '\0';
+    int rc = 0;
+
+    if (strcmp(sub, "build") == 0) {
+        CgBuildStats st;
+        if (!codegraph_build(&cg, cwd, dir, read_only, &g_cancel, &st, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "codegraph build failed");
+            rc = 1;
+        } else if (as_json) {
+            printf("{\"files\":%u,\"reused\":%u,\"parsed\":%u,\"skipped\":%u,\"symbols\":%u,\"edges\":%u,\"dt_ms\":%llu,\"incremental\":%s}\n",
+                   st.files_scanned, st.files_reused, st.files_parsed, st.files_skipped,
+                   st.sym_count, st.edge_count, (unsigned long long)st.dt_ms,
+                   st.incremental ? "true" : "false");
+        } else {
+            printf("codegraph %s in %llums: %u files (%u reused, %u parsed, %u skipped) · %u symbols · %u edges\n",
+                   st.incremental ? "updated" : "built", (unsigned long long)st.dt_ms,
+                   st.files_scanned, st.files_reused, st.files_parsed, st.files_skipped,
+                   st.sym_count, st.edge_count);
+        }
+    } else if (!codegraph_ensure(&cg, cwd, dir, read_only, &g_cancel, err, sizeof(err))) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "codegraph ensure failed");
+        rc = 1;
+    } else if (strcmp(sub, "find") == 0) {
+        if (!pos) { fprintf(stderr, "usage: zaiq graph find <symbol>\n"); rc = 2; }
+        else {
+            Buf out; buf_init(&out);
+            (void)codegraph_find(&cg, pos, kind, limit, as_json, &out);
+            if (out.data) { fputs(out.data, stdout); if (as_json) putchar('\n'); }
+            buf_free(&out);
+        }
+    } else if (strcmp(sub, "refs") == 0) {
+        if (!pos) { fprintf(stderr, "usage: zaiq graph refs <symbol> [--depth 1|2]\n"); rc = 2; }
+        else {
+            Buf out; buf_init(&out);
+            (void)codegraph_refs(&cg, pos, depth, as_json, &out);
+            if (out.data) { fputs(out.data, stdout); if (as_json) putchar('\n'); }
+            buf_free(&out);
+        }
+    } else if (strcmp(sub, "map") == 0 || strcmp(sub, "stats") == 0) {
+        Buf out; buf_init(&out);
+        (void)codegraph_map(&cg, pos ? pos : "", budget, as_json, &out);
+        if (out.data) { fputs(out.data, stdout); if (as_json) putchar('\n'); }
+        buf_free(&out);
+    } else {
+        fprintf(stderr, "error: unknown graph subcommand '%s' (try zaiq graph --help)\n", sub);
+        rc = 2;
+    }
+    codegraph_close(&cg);
+    return rc;
+}
+
+static int cmd_docs(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
+        puts("usage: zaiq docs <library> <query...> [--version V] [--no-cache] [--ro] [--dir D] [--json]");
+        return (argc >= 1 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0)) ? 0 : 2;
+    }
+    const char *dir = ".zaiq";
+    const char *lib = NULL, *ver = NULL;
+    bool no_cache = false, as_json = false, read_only = false;
+    Buf qbuf;
+    buf_init(&qbuf);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); buf_free(&qbuf); return 2; }
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--version") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --version requires a value\n"); buf_free(&qbuf); return 2; }
+            ver = argv[++i];
+        } else if (strcmp(argv[i], "--no-cache") == 0) {
+            no_cache = true;
+        } else if (strcmp(argv[i], "--ro") == 0 || strcmp(argv[i], "--read-only") == 0) {
+            read_only = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "error: unknown flag '%s' (try zaiq docs --help)\n", argv[i]);
+            buf_free(&qbuf);
+            return 2;
+        } else if (!lib) {
+            lib = argv[i];
+        } else {
+            if (qbuf.len > 0) buf_append_ch(&qbuf, ' ');
+            buf_append_str(&qbuf, argv[i]);
+        }
+    }
+    if (!lib || qbuf.len == 0) {
+        fprintf(stderr, "usage: zaiq docs <library> <query...>\n");
+        buf_free(&qbuf);
+        return 2;
+    }
+    DocsCfg dcfg;
+    docs_cfg_init(&dcfg, dir, NULL);
+    dcfg.read_only = read_only;
+    WebRuntimeSecrets wsec;
+    WebCfg wcfg;
+    web_cfg_populate(NULL, read_only ? NULL : dir, &wsec, &wcfg);
+    Buf out; buf_init(&out);
+    bool derr = false;
+    docs_tool_lookup(&dcfg, &wcfg, lib, qbuf.data, ver, no_cache, as_json,
+                     NULL, NULL, &g_cancel, &out, NULL, &derr);
+    web_secrets_wipe(&wsec);
+    if (derr) fprintf(stderr, "%s\n", out.data ? out.data : "docs lookup failed");
+    else { fputs(out.data ? out.data : "", stdout); putchar('\n'); }
+    buf_free(&out);
+    buf_free(&qbuf);
+    return derr ? 1 : 0;
+}
+
 static int cmd_sources(int argc, char **argv) {
     const char *dir = ".zaiq";
     const char *sub = "list";
@@ -6565,6 +6888,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "migrate") == 0)  return cmd_migrate(argc - 2, argv + 2);
     if (strcmp(cmd, "odd") == 0)      return cmd_odd(argc - 2, argv + 2);
     if (strcmp(cmd, "cron") == 0)     return cmd_cron(argc - 2, argv + 2);
+    if (strcmp(cmd, "graph") == 0)    return cmd_graph(argc - 2, argv + 2);
+    if (strcmp(cmd, "docs") == 0)     return cmd_docs(argc - 2, argv + 2);
     if (strcmp(cmd, "sources") == 0)  return cmd_sources(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);

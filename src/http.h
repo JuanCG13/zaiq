@@ -33,6 +33,15 @@ bool http_post_json_ex(const char *url, const char *api_key,
                        HttpResp *resp,
                        char *mcp_session_out, size_t mcp_session_cap);
 
+/* SSRF-hardened POST for external services: DNS IP pinning, curl -q, no-location, proto =https, noproxy. */
+bool http_post_json_safe(const char *url, const char *api_key,
+                         const HttpHeader *headers, size_t n_headers,
+                         const char *body, size_t body_len,
+                         int timeout_sec, bool allow_private_net,
+                         volatile sig_atomic_t *cancel_flag,
+                         HttpResp *resp,
+                         char *mcp_session_out, size_t mcp_session_cap);
+
 /* Same transport with Retry-After / exponential-backoff retries on 429, 5xx, and transient errors. */
 bool http_post_json_retry(const char *url, const char *api_key,
                           const char *body, size_t body_len,
