@@ -1904,7 +1904,7 @@ static void test_mcp_stdio_http_and_security(void) {
     hs.port = ntohs(addr.sin_port);
     CHECK(listen(hs.listen_fd, 4) == 0, "mcp http listen");
     pthread_t http_tid;
-    CHECK(pthread_create(&http_tid, NULL, mock_mcp_http_thread, &hs) == 0, "spawn mcp http thread");
+    CHECK(core_thread_create(&http_tid, mock_mcp_http_thread, &hs) == 0, "spawn mcp http thread");
 
     /* Write project .mcp.json (untrusted by default!) and global ~/.zaiq/mcp_config.json (trusted). */
     char proj_mcp[1024];
@@ -2664,7 +2664,7 @@ static void test_web_search_scrape_and_security(void) {
 
     MockWebSrv srv = { .listen_fd = lfd, .port = port, .reqs_expected = 19, .served = 0 };
     pthread_t tid;
-    CHECK(pthread_create(&tid, NULL, mock_web_server_thread, &srv) == 0, "start mock web server");
+    CHECK(core_thread_create(&tid, mock_web_server_thread, &srv) == 0, "start mock web server");
 
     char tmp[] = "/tmp/zaiq_web_XXXXXX";
     CHECK(mkdtemp(tmp) != NULL, "mkdtemp web");
@@ -3229,7 +3229,7 @@ static void test_micro_browser_and_federated_search(void) {
         .saw_img_blocked = 0, .saw_guard_script = 0, .saw_popup_closed = 0, .saw_pong = 0, .saw_click = 0
     };
     pthread_t ctid;
-    CHECK(pthread_create(&ctid, NULL, mock_cdp_ws_thread, &csrv) == 0, "start mock CDP server");
+    CHECK(core_thread_create(&ctid, mock_cdp_ws_thread, &csrv) == 0, "start mock CDP server");
 
     char tmp[] = "/tmp/zaiq_v15_XXXXXX";
     CHECK(mkdtemp(tmp) != NULL, "mkdtemp v15");
@@ -3302,7 +3302,7 @@ static void test_micro_browser_and_federated_search(void) {
         .saw_ssrf_denied = 0, .saw_userinfo_denied = 0, .saw_oopif_guard = 0, .saw_oopif_fetch_sid = 0,
         .saw_img_blocked = 0, .saw_guard_script = 0, .saw_popup_closed = 0, .saw_pong = 0, .saw_click = 0
     };
-    CHECK(pthread_create(&ctid, NULL, mock_cdp_ws_thread, &csrv_fail) == 0, "start fail-closed mock CDP");
+    CHECK(core_thread_create(&ctid, mock_cdp_ws_thread, &csrv_fail) == 0, "start fail-closed mock CDP");
     browser_session_init(&bs);
     CHECK(!browser_connect_ws_for_test(&bs, cdp_port, "/devtools/browser/fail", false, verr, sizeof(verr)) &&
           strstr(verr, "Fetch.enable") != NULL,
@@ -3326,7 +3326,7 @@ static void test_micro_browser_and_federated_search(void) {
     /* 1st search = 4 reqs (gh, so->429, hn, wiki); 2nd no-cache search = 3 reqs (so skipped by CB!); site: = 1 req (/llms.txt) -> total 8. */
     MockFedSrv fsrv = { .listen_fd = fed_fd, .port = fed_port, .reqs_expected = 8, .so_hits = 0 };
     pthread_t ftid;
-    CHECK(pthread_create(&ftid, NULL, mock_fed_server_thread, &fsrv) == 0, "start mock Fed server");
+    CHECK(core_thread_create(&ftid, mock_fed_server_thread, &fsrv) == 0, "start mock Fed server");
 
     char u_gh[128], u_so[128], u_hn[128], u_wk[128], u_site[128];
     snprintf(u_gh, sizeof(u_gh), "http://127.0.0.1:%d/gh", fed_port);
@@ -4578,7 +4578,7 @@ static void test_codegraph_and_docs(void) {
     CHECK(getsockname(ms.listen_fd, (struct sockaddr *)&addr, &alen) == 0, "docs mock getsockname");
     ms.port = ntohs(addr.sin_port);
     pthread_t dtid;
-    CHECK(pthread_create(&dtid, NULL, mock_docs_server_thread, &ms) == 0, "spawn mock docs thread");
+    CHECK(core_thread_create(&dtid, mock_docs_server_thread, &ms) == 0, "spawn mock docs thread");
 
     char base_url[128];
     snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%d", ms.port);

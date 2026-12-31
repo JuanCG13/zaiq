@@ -3,6 +3,7 @@
 
 #define ZAIQ_VERSION "1.9.0"
 
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -98,5 +99,8 @@ bool    read_file_range(const char *path, int start_line, int end_line, Buf *out
 
 /* Resolve an executable regular file (S_ISREG + X_OK) pre-fork() so multi-threaded children call execv/execve. */
 bool    core_resolve_exec(const char *cmd, char *out, size_t cap);
+
+/* Portable thread creation with an explicit 2 MiB stack (safe on musl 128 KiB and macOS 512 KiB defaults). */
+int     core_thread_create(pthread_t *tid, void *(*fn)(void *), void *arg);
 
 #endif

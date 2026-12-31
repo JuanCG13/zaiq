@@ -16,6 +16,8 @@ endif
 
 CFLAGS       := -std=c11 $(OS_DEFS) $(OPT) -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread
 DEBUG_CFLAGS := -std=c11 $(OS_DEFS) -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer
+TSAN_CFLAGS  := -std=c11 $(OS_DEFS) -O1 -g -Wall -Wextra -Werror -Wshadow -Wpedantic -pthread -fsanitize=thread -fno-omit-frame-pointer
+TSAN_ENV     := TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
 
 PREFIX  ?= $(HOME)/.local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
@@ -28,7 +30,7 @@ STR_SRC := tests/stress_enterprise.c
 
 LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h src/odd.h src/cron.h src/codegraph.h src/docs.h src/desktop.h src/desktop_assets.h
 
-.PHONY: all install uninstall test asan stress stress-asan bench clean
+.PHONY: all install uninstall test asan stress stress-asan stress-tsan bench clean
 
 all: $(BUILD)/zaiq
 
@@ -50,6 +52,9 @@ $(BUILD)/stress_enterprise: $(LIB_SRC) $(STR_SRC) $(LIB_HDR) | $(BUILD)
 $(BUILD)/stress_enterprise_asan: $(LIB_SRC) $(STR_SRC) $(LIB_HDR) | $(BUILD)
 	$(CC) $(DEBUG_CFLAGS) -Isrc $(LIB_SRC) $(STR_SRC) -o $@
 
+$(BUILD)/stress_enterprise_tsan: $(LIB_SRC) $(STR_SRC) $(LIB_HDR) | $(BUILD)
+	$(CC) $(TSAN_CFLAGS) -Isrc $(LIB_SRC) $(STR_SRC) -o $@
+
 test: $(BUILD)/test_harn
 	./$(BUILD)/test_harn
 
@@ -61,6 +66,9 @@ stress: $(BUILD)/stress_enterprise
 
 stress-asan: $(BUILD)/stress_enterprise_asan
 	$(ASAN_ENV) ./$(BUILD)/stress_enterprise_asan --quick
+
+stress-tsan: $(BUILD)/stress_enterprise_tsan
+	$(TSAN_ENV) ./$(BUILD)/stress_enterprise_tsan --quick
 
 bench: $(BUILD)/zaiq
 	./$(BUILD)/zaiq bench --n 10000

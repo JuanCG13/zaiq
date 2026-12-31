@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -672,4 +673,33 @@ bool core_resolve_exec(const char *cmd, char *out, size_t cap) {
         p = col + 1;
     }
     return false;
+}
+
+int core_thread_create(pthread_t *tid, void *(*fn)(void *), void *arg) {
+    if (!tid || !fn) return EINVAL;
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) return rc;
+    size_t want = 2u * 1024u * 1024u;
+#ifdef PTHREAD_STACK_MIN
+    long pmin = (long)PTHREAD_STACK_MIN;
+    if (pmin > 0 && want < (size_t)pmin) want = (size_t)pmin;
+#endif
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps > 0) {
+        size_t psz = (size_t)ps;
+        size_t rem = want % psz;
+        if (rem != 0) {
+            size_t add = psz - rem;
+            if (want <= SIZE_MAX - add) want += add;
+        }
+    }
+    rc = pthread_attr_setstacksize(&attr, want);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr);
+        return rc;
+    }
+    rc = pthread_create(tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
 }

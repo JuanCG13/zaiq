@@ -4,13 +4,23 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -20,15 +30,43 @@ jobs:
         run: make OPT="-O3"
 
       - name: Run unit and E2E test suite
-        run: make test
+        run: make OPT="-O3" test
 
       - name: Run ASan + UBSan suite
         run: make asan
 
-      - name: Smoke check CLI, benchmark, and install targets
+      - name: Run enterprise stress suite under ASan + UBSan
+        run: make stress-asan
+
+      - name: Smoke check CLI, installer, benchmark, and install targets
         run: |
           sh -n install.sh
           ./build/zaiq --version
           ./build/zaiq bench --n 2000
-          make install PREFIX=/tmp/zaiq-ci
+          make OPT="-O3" install PREFIX=/tmp/zaiq-ci
           /tmp/zaiq-ci/bin/zaiq --version
+
+  enterprise-stress-tsan-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run full 7-workload enterprise stress suite (-O3)
+        run: make OPT="-O3" stress
+
+      - name: Run enterprise stress suite under ThreadSanitizer
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          make stress-tsan
+
+      - name: Verify static musl portability build and unit suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          make clean
+          make CC=musl-gcc OPT="-O3 -static" all
+          file build/zaiq
+          file build/zaiq | grep -qi "statically linked"
+          make CC=musl-gcc OPT="-O3 -static" test
+          ./build/zaiq --version

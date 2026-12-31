@@ -32,6 +32,15 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#    define ZAIQ_UNDER_SANITIZER 1
+#  endif
+#endif
+#if !defined(ZAIQ_UNDER_SANITIZER) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+#  define ZAIQ_UNDER_SANITIZER 1
+#endif
+
 static int g_pass = 0;
 static int g_fail = 0;
 static bool g_quick = false;
@@ -98,7 +107,9 @@ static long current_rss_kb(void) {
 }
 
 static void rm_tree_safe(const char *path) {
-    if (!path || strncmp(path, "/tmp/zaiq_stress_", 17u) != 0) return;
+    if (!path ||
+        (strncmp(path, "/tmp/zaiq_stress_", 17u) != 0 &&
+         strncmp(path, "/private/tmp/zaiq_stress_", 25u) != 0)) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) { (void)unlink(path); return; }
@@ -329,7 +340,7 @@ static void stress_w1_long_running_endurance(const char *root) {
     int fd1 = count_open_fds();
     long rss_delta = rss_end - rss_after_warmup;
     S_ASSERT(fd1 == fd0, "zero FD leaks after marathon");
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if !defined(ZAIQ_UNDER_SANITIZER)
     S_ASSERT(rss_delta < 16384L, "bounded RSS drift (<16 MB) across marathon");
 #endif
     printf("  W1 %s: %zu turns, %zu rolls, %zu crash-reloads in %llums | compact p50=%lluus p95=%lluus p99=%lluus max=%lluus\n"
@@ -1032,6 +1043,8 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
 
     _Atomic int ok_200 = 0, bp_503 = 0, unexp = 0, ch_blk = 0, sse_ok = 0, rc_200 = 0, rc_409 = 0;
     pthread_t tids[40];
+    bool started[40];
+    memset(started, 0, sizeof(started));
     StormCtx ctxs[40];
     int nt = 0;
 
@@ -1042,7 +1055,8 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
             .ok_200 = &ok_200, .backpressure_503 = &bp_503, .unexpected_err = &unexp,
             .lat_buf = (uint64_t *)calloc((size_t)API_IT, sizeof(uint64_t)), .lat_cap = (size_t)API_IT, .lat_n = 0
         };
-        pthread_create(&tids[nt], NULL, w5_api_load_thread, &ctxs[nt]);
+        started[nt] = (core_thread_create(&tids[nt], w5_api_load_thread, &ctxs[nt]) == 0);
+        if (!started[nt]) atomic_fetch_add(&unexp, 1);
         nt++;
     }
     for (int i = 0; i < N_SSE_T; i++) {
@@ -1050,7 +1064,8 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
             .port = port, .tok = tok, .iters = SSE_IT,
             .backpressure_503 = &bp_503, .unexpected_err = &unexp, .sse_ok = &sse_ok
         };
-        pthread_create(&tids[nt], NULL, w5_sse_churn_thread, &ctxs[nt]);
+        started[nt] = (core_thread_create(&tids[nt], w5_sse_churn_thread, &ctxs[nt]) == 0);
+        if (!started[nt]) atomic_fetch_add(&unexp, 1);
         nt++;
     }
     for (int i = 0; i < N_CH_T; i++) {
@@ -1058,7 +1073,8 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
             .port = port, .tok = tok, .iters = CH_IT,
             .backpressure_503 = &bp_503, .unexpected_err = &unexp, .chaos_blocked = &ch_blk
         };
-        pthread_create(&tids[nt], NULL, w5_chaos_thread, &ctxs[nt]);
+        started[nt] = (core_thread_create(&tids[nt], w5_chaos_thread, &ctxs[nt]) == 0);
+        if (!started[nt]) atomic_fetch_add(&unexp, 1);
         nt++;
     }
     for (int i = 0; i < N_RC_T; i++) {
@@ -1066,7 +1082,8 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
             .port = port, .tok = tok, .iters = RC_IT,
             .backpressure_503 = &bp_503, .unexpected_err = &unexp, .race_200 = &rc_200, .race_409 = &rc_409
         };
-        pthread_create(&tids[nt], NULL, w5_send_cancel_race_thread, &ctxs[nt]);
+        started[nt] = (core_thread_create(&tids[nt], w5_send_cancel_race_thread, &ctxs[nt]) == 0);
+        if (!started[nt]) atomic_fetch_add(&unexp, 1);
         nt++;
     }
     for (int i = 0; i < N_SL_T; i++) {
@@ -1074,11 +1091,14 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
             .port = port, .tok = tok, .iters = 1,
             .backpressure_503 = &bp_503, .unexpected_err = &unexp, .chaos_blocked = &ch_blk
         };
-        pthread_create(&tids[nt], NULL, w5_slowloris_thread, &ctxs[nt]);
+        started[nt] = (core_thread_create(&tids[nt], w5_slowloris_thread, &ctxs[nt]) == 0);
+        if (!started[nt]) atomic_fetch_add(&unexp, 1);
         nt++;
     }
 
-    for (int i = 0; i < nt; i++) pthread_join(tids[i], NULL);
+    for (int i = 0; i < nt; i++) {
+        if (started[i]) pthread_join(tids[i], NULL);
+    }
     uint64_t dt_ms = (now_mono_ns() - t0) / 1000000ULL;
 
     /* Aggregate API latencies */
@@ -1366,10 +1386,18 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--quick") == 0) g_quick = true;
     }
 
-    char root[] = "/tmp/zaiq_stress_XXXXXX";
-    if (!mkdtemp(root)) {
+    char root_tpl[] = "/tmp/zaiq_stress_XXXXXX";
+    if (!mkdtemp(root_tpl)) {
         fprintf(stderr, "mkdtemp failed: %s\n", strerror(errno));
         return 1;
+    }
+    char root_real[4096];
+    char root[256];
+    const char *rp = realpath(root_tpl, root_real);
+    if (rp && strlen(rp) < sizeof(root)) {
+        memcpy(root, rp, strlen(rp) + 1u);
+    } else {
+        memcpy(root, root_tpl, sizeof(root_tpl));
     }
 
     printf("=======================================================================\n");

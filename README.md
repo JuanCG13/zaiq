@@ -91,28 +91,25 @@ Switch backends anytime with `--provider`, `/provider`, or `zaiq auth` — your 
 
 ## Install (Linux, macOS, Windows)
 
-ZaiQ compiles natively in **< 1 second** with zero external libraries.
+The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% static musl on Linux x86_64/arm64, native Apple Silicon & Intel binaries on macOS — **no compiler required**) in under 2 seconds, and falls back transparently to compiling from source if needed (pass `--from-source` or `--version v1.9.0` to customize).
 
-### Linux (Ubuntu / Debian / Fedora / Arch)
+### Linux (Ubuntu / Debian / Fedora / Arch / Alpine)
 
 ```bash
-# One-line install into ~/.local/bin/zaiq (requires gcc/clang + make)
+# One-line install into ~/.local/bin/zaiq (prebuilt static binary + SHA-256 verify; auto source fallback)
 curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
-*(If `gcc`/`make` are not installed yet: `sudo apt install -y build-essential curl git` on Debian/Ubuntu, or `sudo dnf install -y gcc make curl git` on Fedora. Optional for `Ctrl+V` clipboard images: `wl-clipboard` on Wayland or `xclip` on X11.)*
+*(No compiler needed for Linux x86_64 / arm64 releases. For `--from-source` builds: `sudo apt install -y build-essential curl git` on Debian/Ubuntu, or `sudo dnf install -y gcc make curl git` on Fedora. Optional for `Ctrl+V` clipboard images: `wl-clipboard` on Wayland or `xclip` on X11.)*
 
 ### macOS (Apple Silicon & Intel)
 
 ```bash
-# Ensure Xcode Command Line Tools are installed (skip if you already have clang + make)
-xcode-select --install
-
-# One-line install into ~/.local/bin/zaiq
+# One-line install into ~/.local/bin/zaiq (prebuilt arm64 / x86_64 binary + SHA-256 verify)
 curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
-*(macOS clipboard images work out of the box via `osascript` / `pbpaste`; install `brew install pngpaste` for fastest `Ctrl+V` image paste.)*
+*(No Xcode required for prebuilt macOS releases. For `--from-source`, run `xcode-select --install` first. macOS clipboard images work out of the box via `osascript` / `pbpaste`; install `brew install pngpaste` for fastest `Ctrl+V` image paste.)*
 
 ### Windows (via WSL2)
 
@@ -125,7 +122,6 @@ wsl --install -d Ubuntu
 
 ```bash
 # 2. Inside your Ubuntu / WSL2 terminal
-sudo apt update && sudo apt install -y build-essential curl git
 curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
@@ -137,6 +133,7 @@ cd zaiq
 make && make install                 # installs to ~/.local/bin/zaiq (override with PREFIX=/usr/local)
 make test && make asan               # runs 21 unit + loopback E2E + ASan/UBSan/LSan tests
 make stress && make stress-asan      # runs 7-workload enterprise stress + ASan/LSan torture suite
+make stress-tsan                     # runs 7-workload enterprise stress under ThreadSanitizer
 ```
 
 ### Quick Start (Pick Any Provider)

@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v1.9.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            kind: linux-musl
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            kind: linux-musl
+          - target: darwin-arm64
+            os: macos-latest
+            kind: darwin-arm64
+          - target: darwin-x86_64
+            os: macos-latest
+            kind: darwin-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* || "$TAG" == *..* ]] || \
+             [[ ! "$TAG" =~ $RE ]]; then
+            echo "Invalid SemVer release tag" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+
+      - name: Build and verify static Linux release binary (musl)
+        if: matrix.kind == 'linux-musl'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          make CC=musl-gcc OPT="-O3 -static" all
+          file build/zaiq
+          file build/zaiq | grep -qi "statically linked"
+          make CC=musl-gcc OPT="-O3 -static" test
+          make CC=musl-gcc OPT="-O3 -static" stress
+          strip build/zaiq
+          ls -lh build/zaiq
+          ./build/zaiq --version
+
+      - name: Build and verify macOS arm64 release binary
+        if: matrix.kind == 'darwin-arm64'
+        run: |
+          set -euo pipefail
+          make CC=clang OPT="-O3 -arch arm64 -mmacosx-version-min=12.0" all
+          make CC=clang OPT="-O3 -arch arm64 -mmacosx-version-min=12.0" test
+          make CC=clang OPT="-O3 -arch arm64 -mmacosx-version-min=12.0" stress
+          strip -x build/zaiq
+          lipo -info build/zaiq | grep -w arm64
+          otool -L build/zaiq
+          ls -lh build/zaiq
+          ./build/zaiq --version
+
+      - name: Build and verify macOS x86_64 release binary
+        if: matrix.kind == 'darwin-x86_64'
+        run: |
+          set -euo pipefail
+          make CC=clang OPT="-O3 -arch x86_64 -mmacosx-version-min=12.0" all
+          strip -x build/zaiq
+          lipo -info build/zaiq | grep -w x86_64
+          otool -L build/zaiq
+          ls -lh build/zaiq
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/stage"
+          mkdir -p "$STAGE"
+          cp build/zaiq "$STAGE/zaiq"
+          chmod 755 "$STAGE/zaiq"
+          cp LICENSE README.md "$STAGE/"
+          ARCHIVE="dist/zaiq-${TAG}-${TARGET}.tar.gz"
+          tar -czf "$ARCHIVE" -C "$STAGE" zaiq LICENSE README.md
+          ls -lh "$ARCHIVE"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/zaiq-*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* || "$TAG" == *..* ]] || \
+             [[ ! "$TAG" =~ $RE ]]; then
+            echo "Invalid SemVer release tag" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          FILES=(
+            "zaiq-${TAG}-linux-x86_64.tar.gz"
+            "zaiq-${TAG}-linux-arm64.tar.gz"
+            "zaiq-${TAG}-darwin-arm64.tar.gz"
+            "zaiq-${TAG}-darwin-x86_64.tar.gz"
+          )
+          for f in "${FILES[@]}"; do
+            if [[ ! -f "$f" ]]; then
+              echo "Missing expected archive: $f" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${FILES[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/zaiq-${TAG}-linux-x86_64.tar.gz"
+            "dist/zaiq-${TAG}-linux-arm64.tar.gz"
+            "dist/zaiq-${TAG}-darwin-arm64.tar.gz"
+            "dist/zaiq-${TAG}-darwin-x86_64.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$GH_REPO" --clobber
+          else
+            REL_FLAGS=(--latest)
+            if [[ "$TAG" == *-* ]]; then
+              REL_FLAGS=(--prerelease)
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "$GH_REPO" \
+              --title "ZaiQ ${TAG}" \
+              --generate-notes \
+              "${REL_FLAGS[@]}"
+          fi

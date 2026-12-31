@@ -2583,7 +2583,7 @@ static bool search_native_federated(const WebCfg *cfg, const char *query, size_t
     pthread_t thrs[4];
     bool started[4] = { false, false, false, false };
     for (size_t i = 0; i < nj; i++) {
-        if (pthread_create(&thrs[i], NULL, fed_search_worker, &jobs[i]) == 0) {
+        if (core_thread_create(&thrs[i], fed_search_worker, &jobs[i]) == 0) {
             started[i] = true;
         } else {
             fed_search_worker(&jobs[i]);
@@ -3597,7 +3597,7 @@ bool web_tool_research(const WebCfg *cfg, const char *query, const char *engine,
         bool started[WEB_MAX_CONCURRENCY];
         memset(started, 0, sizeof(started));
         for (size_t w = 0; w < wave; w++) {
-            if (pthread_create(&thrs[w], NULL, parallel_scrape_worker, &jobs[launched + w]) == 0) {
+            if (core_thread_create(&thrs[w], parallel_scrape_worker, &jobs[launched + w]) == 0) {
                 started[w] = true;
             } else {
                 parallel_scrape_worker(&jobs[launched + w]);

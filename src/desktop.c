@@ -1813,7 +1813,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                             if (saved_img[0]) snprintf(ca->image_path, sizeof(ca->image_path), "%s", saved_img);
                             srv->running = true;
                             atomic_store(&srv->run_cancel, 0);
-                            if (pthread_create(&srv->worker_tid, NULL, chat_worker_thread, ca) == 0) {
+                            if (core_thread_create(&srv->worker_tid, chat_worker_thread, ca) == 0) {
                                 srv->worker_started = true;
                                 pthread_mutex_unlock(&srv->mu);
                                 send_json_resp(fd, 200, "OK", "{\"started\":true}", 16u);
@@ -2253,7 +2253,7 @@ static void *accept_thread_fn(void *arg) {
             close(cfd);
             continue;
         }
-        if (pthread_create(&srv->conns[free_i].tid, NULL, conn_thread_fn, &srv->conns[free_i]) != 0) {
+        if (core_thread_create(&srv->conns[free_i].tid, conn_thread_fn, &srv->conns[free_i]) != 0) {
             pthread_mutex_lock(&srv->mu);
             srv->conns[free_i].active = false;
             srv->conns[free_i].fd = -1;
@@ -2398,7 +2398,7 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
     pthread_mutex_init(&srv->mu, NULL);
     pthread_mutex_init(&srv->proc_mu, NULL);
 
-    if (pthread_create(&srv->accept_tid, NULL, accept_thread_fn, srv) != 0) {
+    if (core_thread_create(&srv->accept_tid, accept_thread_fn, srv) != 0) {
         pthread_mutex_destroy(&srv->proc_mu);
         pthread_mutex_destroy(&srv->mu);
         close(lfd);

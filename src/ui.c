@@ -656,7 +656,7 @@ void ui_spinner_start(UiSpinner *sp, const UiState *ui, UiSteer *steer, bool is_
     fputs("\x1b[?25l", stderr);
     fflush(stderr);
     g_cursor_hidden = true;
-    if (pthread_create(&sp->thr, NULL, spinner_thread, sp) == 0) {
+    if (core_thread_create(&sp->thr, spinner_thread, sp) == 0) {
         sp->active = true;
     } else {
         fputs("\x1b[?25h", stderr);
