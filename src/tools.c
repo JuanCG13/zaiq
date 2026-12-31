@@ -56,9 +56,10 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
     }
     buf_append_str(out,
         "{\"type\":\"function\",\"function\":{\"name\":\"mem_put\","
-        "\"description\":\"Save a durable memory entry and update the mmap pointer index.\","
+        "\"description\":\"Save a durable memory entry into project (.zaiq) or global (~/.zaiq/global_mem) mmap pointer index.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"kind\":{\"type\":\"string\",\"enum\":[\"decision\",\"bugfix\",\"discovery\",\"spec\",\"note\",\"fact\"]},"
+        "\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"personal\",\"global\"]},"
         "\"key\":{\"type\":\"string\"},"
         "\"title\":{\"type\":\"string\"},"
         "\"body\":{\"type\":\"string\"},"
@@ -67,15 +68,25 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         "},\"required\":[\"title\",\"body\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"mem_get\","
-        "\"description\":\"Read one full memory record by pointer ID via O(1) pread.\","
+        "\"description\":\"Read one full memory record by pointer ID (integer or 'M#' for project, 'G#' or scope='global' for global vault) via O(1) pread.\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"id\":{\"type\":\"integer\"}"
+        "\"id\":{\"type\":\"string\"},"
+        "\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"global\"]}"
         "},\"required\":[\"id\"]}}},"
 
         "{\"type\":\"function\",\"function\":{\"name\":\"mem_find\","
-        "\"description\":\"Search the mmap memory pointer index by substring (key, title, or kind).\","
+        "\"description\":\"Search the current project mmap memory pointer index (isolated to active project by default).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"query\":{\"type\":\"string\"},"
+        "\"limit\":{\"type\":\"integer\"}"
+        "},\"required\":[\"query\"]}}},"
+
+        "{\"type\":\"function\",\"function\":{\"name\":\"mem_find_global\","
+        "\"description\":\"Explicitly search ZaiQ's global cross-project mmap memory vault (~/.zaiq/global_mem, incl. migrated Engram memories).\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"project\":{\"type\":\"string\"},"
+        "\"scope\":{\"type\":\"string\",\"enum\":[\"all\",\"project\",\"personal\",\"global\"]},"
         "\"limit\":{\"type\":\"integer\"}"
         "},\"required\":[\"query\"]}}},"
 
@@ -531,6 +542,16 @@ bool tools_execute_ex(Store *s, const CompactCfg *cfg,
         }
     } else if (strcmp(name, "mem_get") == 0) {
         int64_t id = json_get_i64(args, "id", 0);
+        if (id <= 0) {
+            const char *ids = json_get_str(args, "id", "");
+            if (ids[0] == 'M' || ids[0] == 'm' || ids[0] == 'G' || ids[0] == 'g') ids++;
+            if (ids[0] >= '0' && ids[0] <= '9') {
+                char *ep = NULL;
+                errno = 0;
+                long long parsed = strtoll(ids, &ep, 10);
+                if (errno == 0 && ep && *ep == '\0' && parsed > 0) id = parsed;
+            }
+        }
         Buf raw;
         buf_init(&raw);
         if (id <= 0 || !store_mem_get_raw(s, (uint64_t)id, &raw)) {

@@ -8,6 +8,7 @@
 #include "image.h"
 #include "json.h"
 #include "mcp.h"
+#include "migrate.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -423,6 +424,9 @@ typedef struct {
 
 typedef struct {
     Store        store;
+    Store        gstore;
+    bool         has_gstore;
+    char         project_id[48];
     Session      sess;
     AgySession   agy;
     CodexSession codex;
@@ -729,12 +733,13 @@ static void print_usage(void) {
         "  zaiq skills [list|find Q|read NAME]    Inspect installed SKILL.md skills\n"
         "  zaiq plugin [list|enable|disable|install URL]  Manage compatible plugins\n"
         "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
-        "  zaiq mem put --title T --body B [opts] Save a pointer-indexed memory\n"
-        "  zaiq mem get <id|M#> [--dir D]         O(1) pread lookup of M<id>\n"
-        "  zaiq mem find <query> [--limit N] [--all] [--dir D]\n"
-        "  zaiq mem list [--dir D]                List active memory pointers\n"
-        "  zaiq mem catalog [--max-tokens N] [--pinned] [--dir D]\n"
-        "  zaiq mem rebuild [--dir D]             Rebuild mem.idx and blobs.idx\n"
+        "  zaiq migrate <all|engram|claude|codex|antigravity|list|rollback> [--dry-run|--apply]\n"
+        "  zaiq mem put --title T --body B [--global] [--project P] [--scope S]\n"
+        "  zaiq mem get <id|M#|G#> [--global] [--dir D]   O(1) pread lookup of M#/G#\n"
+        "  zaiq mem find <query> [--global] [--project P|--all-projects] [--limit N] [--all]\n"
+        "  zaiq mem list [--global] [--project P|--all-projects] [--dir D]\n"
+        "  zaiq mem catalog [--global] [--project P|--all-projects] [--max-tokens N] [--pinned]\n"
+        "  zaiq mem projects | review <G#> | rebuild [--global] [--dir D]\n"
         "  zaiq blob get <id|B#> [--offset N] [--len N] [--dir D]\n"
         "  zaiq compact [--dir D] [--odd F] [--objective T] [--max-workmem N]\n"
         "  zaiq bench [--n 10000]                 Measure store/index/compact latency\n"
@@ -812,6 +817,8 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
         ui_steer_destroy(&rt->steer);
         return false;
     }
+    rt->has_gstore = store_open_global(&rt->gstore, rt->ext.home_dir);
+    (void)store_detect_project_id(rt->ui.cwd, rt->project_id, sizeof(rt->project_id));
     if (!session_open(&rt->sess, opts->dir)) {
         fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
         store_close(&rt->store);
@@ -865,6 +872,7 @@ static void rt_close(RuntimeState *rt) {
     turns_free(&rt->turns);
     ui_steer_destroy(&rt->steer);
     session_close(&rt->sess);
+    if (rt->has_gstore) { store_close(&rt->gstore); rt->has_gstore = false; }
     store_close(&rt->store);
 }
 
@@ -2694,6 +2702,129 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                 }
                 arena_free(&wa);
                 ui_spinner_stop(&tool_sp);
+            } else if (strcmp(tname, "mem_find_global") == 0 ||
+                       strcmp(tname, "mem_put") == 0 ||
+                       strcmp(tname, "mem_get") == 0) {
+                Arena ma;
+                arena_init(&ma, 8192u);
+                const JsonVal *mv = json_parse(args && alen ? args : "{}",
+                                               args && alen ? alen : 2u, &ma, NULL);
+                bool handled = false;
+                if (strcmp(tname, "mem_find_global") == 0) {
+                    handled = true;
+                    if (!rt->has_gstore) {
+                        buf_append_str(&tout, "error: global memory vault (~/.zaiq/global_mem) unavailable");
+                        is_err = true;
+                    } else {
+                        const char *q = mv ? json_get_str(mv, "query", "") : "";
+                        const char *pf = mv ? json_get_str(mv, "project", NULL) : NULL;
+                        const char *sf = mv ? json_get_str(mv, "scope", "all") : "all";
+                        int lim = mv ? (int)json_get_i64(mv, "limit", 12) : 12;
+                        if (lim < 1) lim = 12;
+                        if (lim > 64) lim = 64;
+                        if (pf && (!pf[0] || strcmp(pf, "*") == 0)) pf = NULL;
+                        int scope_f = (sf && strcasecmp(sf, "all") != 0 && sf[0])
+                                      ? (int)mem_scope_from_str(sf) : -1;
+                        uint64_t ids[64];
+                        size_t n = store_mem_find_ex(&rt->gstore, q, pf, scope_f, false, ids, (size_t)lim);
+                        if (n == 0) {
+                            buf_append_str(&tout, "(no matching global memories)");
+                        } else {
+                            for (size_t mi = 0; mi < n; mi++) {
+                                MemIdxEntry e;
+                                if (!store_mem_read_entry(&rt->gstore, ids[mi], &e)) continue;
+                                buf_append_f(&tout, "[G%llu%s] %s | %s | %s | %ut%s — %s\n",
+                                             (unsigned long long)e.id,
+                                             (e.flags & MEM_FLAG_PINNED) ? "*" : "",
+                                             e.project[0] ? e.project : "-",
+                                             mem_kind_to_str(e.kind),
+                                             e.key[0] ? e.key : "-",
+                                             e.body_tokens,
+                                             (e.flags & MEM_FLAG_NEEDS_REVIEW) ? " [needs_review]" : "",
+                                             e.title[0] ? e.title : "(untitled)");
+                            }
+                        }
+                    }
+                } else if (strcmp(tname, "mem_put") == 0 && mv) {
+                    const char *sc = json_get_str(mv, "scope", "project");
+                    if (strcasecmp(sc, "global") == 0 || strcasecmp(sc, "personal") == 0) {
+                        handled = true;
+                        const char *kind_s = json_get_str(mv, "kind", "note");
+                        const char *key    = json_get_str(mv, "key", "");
+                        const char *title  = json_get_str(mv, "title", NULL);
+                        const char *body   = json_get_str(mv, "body", NULL);
+                        const char *ref    = json_get_str(mv, "ref", "");
+                        bool pinned        = json_get_bool(mv, "pinned", false);
+                        if (opts->read_only) {
+                            buf_append_str(&tout, "error: global/personal mem_put is disabled in read-only mode (--ro)");
+                            is_err = true;
+                        } else if (!rt->has_gstore) {
+                            buf_append_str(&tout, "error: global memory vault unavailable");
+                            is_err = true;
+                        } else if (!title || !body) {
+                            buf_append_str(&tout, "error: missing title or body");
+                            is_err = true;
+                        } else {
+                            uint64_t gid = store_mem_put_ex(&rt->gstore, mem_kind_from_str(kind_s),
+                                                            key, title, body, ref, rt->project_id,
+                                                            mem_scope_from_str(sc),
+                                                            pinned ? MEM_FLAG_PINNED : 0u, 0u);
+                            if (gid == 0) {
+                                buf_append_str(&tout, "error: global mem_put failed");
+                                is_err = true;
+                            } else {
+                                buf_append_f(&tout, "ok: stored [G%llu%s] (%s/%s) %s | %s",
+                                             (unsigned long long)gid, pinned ? "*" : "",
+                                             rt->project_id[0] ? rt->project_id : "global", sc,
+                                             kind_s, key[0] ? key : title);
+                            }
+                        }
+                    }
+                } else if (strcmp(tname, "mem_get") == 0 && mv) {
+                    const char *sc = json_get_str(mv, "scope", "");
+                    const char *id_s = json_get_str(mv, "id", "");
+                    bool want_global = (strcasecmp(sc, "global") == 0) ||
+                                       (id_s[0] == 'G' || id_s[0] == 'g');
+                    if (want_global) {
+                        handled = true;
+                        int64_t gid = json_get_i64(mv, "id", 0);
+                        if (gid <= 0 && id_s[0]) {
+                            const char *p = (id_s[0] == 'G' || id_s[0] == 'g') ? (id_s + 1) : id_s;
+                            char *ep = NULL;
+                            long long v = strtoll(p, &ep, 10);
+                            if (ep && ep != p && *ep == '\0' && v > 0) gid = (int64_t)v;
+                        }
+                        if (!rt->has_gstore || gid <= 0) {
+                            buf_append_f(&tout, "error: global memory G%lld not found", (long long)gid);
+                            is_err = true;
+                        } else {
+                            MemIdxEntry ge;
+                            Buf raw;
+                            buf_init(&raw);
+                            if (!store_mem_get_raw_safe(&rt->gstore, (uint64_t)gid, &ge, &raw)) {
+                                buf_append_f(&tout, "error: global memory G%lld not found", (long long)gid);
+                                is_err = true;
+                            } else {
+                                Buf pref;
+                                buf_init(&pref);
+                                if (ge.flags & MEM_FLAG_NEEDS_REVIEW) {
+                                    buf_append_str(&pref, "[STALE / NEEDS REVIEW — verify against current code]\n");
+                                }
+                                buf_append(&pref, raw.data, raw.len);
+                                compact_externalize(&rt->store, rt->cfg.blob_threshold_bytes,
+                                                    "mem_get_global", pref.data, pref.len, &bid, &tout);
+                                buf_free(&pref);
+                            }
+                            buf_free(&raw);
+                        }
+                    }
+                }
+                arena_free(&ma);
+                if (!handled) {
+                    tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
+                                     &step_sig, &sbuf, &g_cancel);
+                }
+                ui_spinner_stop(&tool_sp);
             } else {
                 tools_execute_ex(&rt->store, &rt->cfg, tname, args, alen, &tout, &bid, &is_err,
                                  &step_sig, &sbuf, &g_cancel);
@@ -3805,7 +3936,87 @@ static int cmd_chat(int argc, char **argv) {
                 }
                 continue;
             }
-            if (strcmp(line, "/mem") == 0) { ui_info(&rt.ui, "usage: /mem <query>"); continue; }
+            if (strcmp(line, "/mem") == 0) {
+                ui_info(&rt.ui, "usage: /mem <query> | /mem global <query> | /mem projects | /mem get <M#|G#>");
+                continue;
+            }
+            if (strcmp(line, "/migrate") == 0 || strncmp(line, "/migrate ", 9) == 0) {
+                const char *arg = (line[8] == ' ') ? (line + 9) : "all";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (strcmp(arg, "list") == 0) {
+                    Buf mb;
+                    buf_init(&mb);
+                    (void)migrate_list(rt.ext.home_dir, &mb);
+                    printf("%s", mb.data ? mb.data : "");
+                    buf_free(&mb);
+                    continue;
+                }
+                if (strncmp(arg, "rollback", 8) == 0 &&
+                    (arg[8] == '\0' || arg[8] == ' ' || arg[8] == '\t')) {
+                    const char *mid = arg + 8;
+                    while (*mid == ' ' || *mid == '\t') mid++;
+                    Buf rb;
+                    buf_init(&rb);
+                    char rerr[256];
+                    if (migrate_rollback(rt.ext.home_dir, mid[0] ? mid : "latest", &rb, rerr, sizeof(rerr))) {
+                        ui_info(&rt.ui, rb.data ? rb.data : "rollback complete");
+                    } else {
+                        ui_err(&rt.ui, rerr[0] ? rerr : "rollback failed");
+                    }
+                    buf_free(&rb);
+                    continue;
+                }
+                char src_tok[32] = "all";
+                MigrateOpts mo;
+                migrate_opts_init(&mo);
+                mo.home_dir = rt.ext.home_dir;
+                mo.dry_run = true;
+                const char *p = arg;
+                bool got_src = false;
+                while (*p) {
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (!*p) break;
+                    const char *s = p;
+                    while (*p && *p != ' ' && *p != '\t') p++;
+                    size_t tl = (size_t)(p - s);
+                    if (tl == 7u && strncmp(s, "--apply", 7u) == 0) mo.dry_run = false;
+                    else if (tl == 9u && strncmp(s, "--dry-run", 9u) == 0) mo.dry_run = true;
+                    else if (tl == 7u && strncmp(s, "--force", 7u) == 0) mo.force = true;
+                    else if (!got_src && tl < sizeof(src_tok)) {
+                        memcpy(src_tok, s, tl); src_tok[tl] = '\0'; got_src = true;
+                    }
+                }
+                MigrateSource msrc;
+                if (!migrate_parse_source(src_tok, &msrc)) {
+                    ui_err(&rt.ui, "usage: /migrate [all|engram|claude|codex|antigravity|list|rollback] [--apply] [--force]");
+                    continue;
+                }
+                MigrateReport rep;
+                Buf mlog;
+                buf_init(&mlog);
+                bool mok = migrate_run(msrc, &mo, &g_cancel, &rep, &mlog);
+                if (mlog.data && mlog.len > 0) fputs(mlog.data, stdout);
+                if (mok) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "%s (%llums): skills=%zu rules=%zu mcps=%zu secrets=%zu engram=%zu%s%s",
+                             mo.dry_run ? "dry-run preview" : "migrated",
+                             (unsigned long long)rep.dt_ms,
+                             rep.skills_imported, rep.rules_imported, rep.mcps_imported,
+                             rep.secrets_isolated, rep.engram_imported,
+                             mo.dry_run ? " — re-run with --apply" : "",
+                             rep.manifest_id[0] ? " (rollback ready)" : "");
+                    ui_info(&rt.ui, msg);
+                    if (!mo.dry_run) {
+                        (void)ext_discover(&rt.ext, rt.ui.cwd);
+                        (void)mcp_load_from_ext(&rt.mcp, &rt.ext, opts.dir);
+                    }
+                } else {
+                    ui_err(&rt.ui, rep.err[0] ? rep.err : "migration failed");
+                }
+                buf_free(&mlog);
+                continue;
+            }
             if (strcmp(line, "/search") == 0) { ui_info(&rt.ui, "usage: /search <query>"); continue; }
             if (strcmp(line, "/scrape") == 0) { ui_info(&rt.ui, "usage: /scrape <url> [selector]"); continue; }
             if (strcmp(line, "/research") == 0) { ui_info(&rt.ui, "usage: /research <query>"); continue; }
@@ -4100,8 +4311,62 @@ static int cmd_chat(int argc, char **argv) {
                 continue;
             }
             if (strncmp(line, "/mem ", 5) == 0) {
+                const char *marg = line + 5;
+                while (*marg == ' ' || *marg == '\t') marg++;
+                if (strcmp(marg, "projects") == 0) {
+                    if (!rt.has_gstore) { ui_err(&rt.ui, "global memory vault unavailable"); continue; }
+                    Buf pb;
+                    buf_init(&pb);
+                    if (store_mem_list_projects(&rt.gstore, &pb) && pb.data) fputs(pb.data, stdout);
+                    buf_free(&pb);
+                    continue;
+                }
+                if (strncmp(marg, "global", 6) == 0 && (marg[6] == '\0' || marg[6] == ' ')) {
+                    if (!rt.has_gstore) { ui_err(&rt.ui, "global memory vault unavailable"); continue; }
+                    const char *gq = marg + 6;
+                    while (*gq == ' ' || *gq == '\t') gq++;
+                    uint64_t ids[20];
+                    size_t found = store_mem_find_ex(&rt.gstore, gq, NULL, -1, false, ids, 20);
+                    for (size_t i = 0; i < found; i++) {
+                        MemIdxEntry e;
+                        if (store_mem_read_entry(&rt.gstore, ids[i], &e)) {
+                            printf("[G%llu%s] %s | %s | %s | %ut%s — %s\n",
+                                   (unsigned long long)e.id,
+                                   (e.flags & MEM_FLAG_PINNED) ? "*" : "",
+                                   e.project[0] ? e.project : "-",
+                                   mem_kind_to_str(e.kind),
+                                   e.key[0] ? e.key : "-",
+                                   e.body_tokens,
+                                   (e.flags & MEM_FLAG_NEEDS_REVIEW) ? " [needs_review]" : "",
+                                   e.title);
+                        }
+                    }
+                    if (found == 0) ui_info(&rt.ui, "no matching global memories");
+                    continue;
+                }
+                if (strncmp(marg, "get ", 4) == 0) {
+                    const char *idtok = marg + 4;
+                    while (*idtok == ' ' || *idtok == '\t') idtok++;
+                    bool is_g = (idtok[0] == 'G' || idtok[0] == 'g');
+                    uint64_t mid = parse_prefixed_id(idtok, is_g ? 'G' : 'M');
+                    Store *target = is_g ? (rt.has_gstore ? &rt.gstore : NULL) : &rt.store;
+                    Buf raw;
+                    buf_init(&raw);
+                    bool got_ok = false;
+                    if (target && mid > 0) {
+                        got_ok = is_g ? store_mem_get_raw_safe(target, mid, NULL, &raw)
+                                      : store_mem_get_raw(target, mid, &raw);
+                    }
+                    if (!got_ok) {
+                        ui_err(&rt.ui, "memory entry not found");
+                    } else {
+                        puts(raw.data ? raw.data : "");
+                    }
+                    buf_free(&raw);
+                    continue;
+                }
                 uint64_t ids[16];
-                size_t found = store_mem_find(&rt.store, line + 5, false, ids, 16);
+                size_t found = store_mem_find(&rt.store, marg, false, ids, 16);
                 for (size_t i = 0; i < found; i++) {
                     const MemIdxEntry *e = store_mem_entry(&rt.store, ids[i]);
                     if (e) {
@@ -4113,7 +4378,7 @@ static int cmd_chat(int argc, char **argv) {
                                e->body_tokens, e->title);
                     }
                 }
-                if (found == 0) ui_info(&rt.ui, "no matching memories");
+                if (found == 0) ui_info(&rt.ui, "no matching memories (try /mem global <query>)");
                 continue;
             }
             if (strncmp(line, "/pin ", 5) == 0) {
@@ -4354,20 +4619,29 @@ static int cmd_chat(int argc, char **argv) {
 
 static int cmd_mem(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "error: missing mem subcommand (put|get|find|list|catalog|rebuild)\n");
+        fprintf(stderr, "error: missing mem subcommand (put|get|find|list|catalog|projects|review|rebuild)\n");
         return 2;
     }
     const char *sub = argv[0];
     const char *dir = ".zaiq";
     const char *kind_s = "note", *key = "", *title = "", *body = "", *ref = "";
+    const char *proj_opt = NULL;
+    const char *scope_opt = "project";
+    bool use_global = false, all_projects = false;
     bool pinned = false, include_stale = false, pinned_only = false;
     size_t limit = 20, max_tok = 2000;
     uint64_t id = 0;
     const char *query = "";
 
+    if (strcmp(sub, "projects") == 0) use_global = true;
+
     int pos_arg = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--global") == 0 || strcmp(argv[i], "-g") == 0) use_global = true;
+        else if (strcmp(argv[i], "--all-projects") == 0) { use_global = true; all_projects = true; }
+        else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) { proj_opt = argv[++i]; use_global = true; }
+        else if (strcmp(argv[i], "--scope") == 0 && i + 1 < argc) scope_opt = argv[++i];
         else if (strcmp(argv[i], "--kind") == 0 && i + 1 < argc) kind_s = argv[++i];
         else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) key = argv[++i];
         else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) title = argv[++i];
@@ -4378,8 +4652,16 @@ static int cmd_mem(int argc, char **argv) {
         else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) limit = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tok = (size_t)strtoull(argv[++i], NULL, 10);
         else if (pos_arg == 0) {
-            if (strcmp(sub, "get") == 0) id = parse_prefixed_id(argv[i], 'M');
-            else query = argv[i];
+            if (strcmp(sub, "get") == 0 || strcmp(sub, "review") == 0) {
+                if (argv[i][0] == 'G' || argv[i][0] == 'g') {
+                    use_global = true;
+                    id = parse_prefixed_id(argv[i], 'G');
+                } else {
+                    id = parse_prefixed_id(argv[i], 'M');
+                }
+            } else {
+                query = argv[i];
+            }
             pos_arg++;
         } else {
             fprintf(stderr, "error: unexpected arg '%s'\n", argv[i]);
@@ -4388,54 +4670,122 @@ static int cmd_mem(int argc, char **argv) {
     }
 
     Store s;
-    if (!store_open(&s, dir)) {
-        fprintf(stderr, "error: cannot open store '%s'\n", dir);
+    bool opened = use_global ? store_open_global(&s, NULL) : store_open(&s, dir);
+    if (!opened) {
+        fprintf(stderr, "error: cannot open %s store\n", use_global ? "global (~/.zaiq/global_mem)" : dir);
         return 1;
     }
 
+    char cur_proj[48];
+    cur_proj[0] = '\0';
+    if (use_global) {
+        if (proj_opt && proj_opt[0]) copy_single_line_utf8(cur_proj, sizeof(cur_proj), proj_opt, strlen(proj_opt));
+        else (void)store_detect_project_id(NULL, cur_proj, sizeof(cur_proj));
+    }
+
+    const char *pfx = use_global ? "G" : "M";
     int rc = 0;
     if (strcmp(sub, "put") == 0) {
         if (!title[0] || !body[0]) {
             fprintf(stderr, "error: --title and --body are required\n");
             rc = 2;
         } else {
-            uint64_t nid = store_mem_put(&s, mem_kind_from_str(kind_s), key, title, body, ref, pinned);
+            uint64_t nid = use_global
+                ? store_mem_put_ex(&s, mem_kind_from_str(kind_s), key, title, body, ref,
+                                   cur_proj, mem_scope_from_str(scope_opt),
+                                   pinned ? MEM_FLAG_PINNED : 0u, 0u)
+                : store_mem_put(&s, mem_kind_from_str(kind_s), key, title, body, ref, pinned);
             if (nid == 0) rc = 1;
-            else printf("M%llu\n", (unsigned long long)nid);
+            else printf("%s%llu\n", pfx, (unsigned long long)nid);
         }
     } else if (strcmp(sub, "get") == 0) {
         Buf raw;
         buf_init(&raw);
-        if (id == 0 || !store_mem_get_raw(&s, id, &raw)) {
-            fprintf(stderr, "error: M%llu not found\n", (unsigned long long)id);
+        bool got_ok = false;
+        if (id > 0) {
+            got_ok = use_global ? store_mem_get_raw_safe(&s, id, NULL, &raw)
+                                : store_mem_get_raw(&s, id, &raw);
+        }
+        if (!got_ok) {
+            fprintf(stderr, "error: %s%llu not found\n", pfx, (unsigned long long)id);
             rc = 1;
         } else {
             puts(raw.data);
         }
         buf_free(&raw);
-    } else if (strcmp(sub, "find") == 0 || strcmp(sub, "list") == 0) {
-        uint64_t *ids = (uint64_t *)malloc((limit ? limit : 1u) * sizeof(uint64_t));
-        size_t n = store_mem_find(&s, strcmp(sub, "list") == 0 ? "" : query,
-                                  include_stale, ids, limit ? limit : 1u);
-        for (size_t i = 0; i < n; i++) {
-            const MemIdxEntry *e = store_mem_entry(&s, ids[i]);
-            if (!e) continue;
-            printf("[M%llu%s%s] %s | %s | %ut — %s\n",
-                   (unsigned long long)e->id,
-                   (e->flags & MEM_FLAG_PINNED) ? "*" : "",
-                   (e->flags & MEM_FLAG_STALE) ? ":stale" : "",
-                   mem_kind_to_str(e->kind),
-                   e->key[0] ? e->key : "-",
-                   e->body_tokens,
-                   e->title);
+    } else if (strcmp(sub, "review") == 0) {
+        if (id == 0 || !store_mem_mark_reviewed(&s, id)) {
+            fprintf(stderr, "error: %s%llu not found\n", pfx, (unsigned long long)id);
+            rc = 1;
+        } else {
+            printf("marked %s%llu as reviewed\n", pfx, (unsigned long long)id);
         }
-        free(ids);
+    } else if (strcmp(sub, "projects") == 0) {
+        Buf pb;
+        buf_init(&pb);
+        if (store_mem_list_projects(&s, &pb) && pb.data) fputs(pb.data, stdout);
+        buf_free(&pb);
+    } else if (strcmp(sub, "find") == 0 || strcmp(sub, "list") == 0) {
+        if (use_global && !all_projects && !cur_proj[0]) {
+            fprintf(stderr, "error: cannot detect current project; pass --project <name> or --all-projects\n");
+            rc = 2;
+        } else {
+            size_t lim = limit ? limit : 1u;
+            if (lim > 64u) lim = 64u;
+            uint64_t ids[64];
+            const char *q = (strcmp(sub, "list") == 0) ? "" : query;
+            const char *pfilter = use_global ? (all_projects ? NULL : cur_proj) : NULL;
+            size_t n = use_global
+                ? store_mem_find_ex(&s, q, pfilter, -1, include_stale, ids, lim)
+                : store_mem_find(&s, q, include_stale, ids, lim);
+            for (size_t i = 0; i < n; i++) {
+                MemIdxEntry e;
+                if (use_global) {
+                    if (!store_mem_read_entry(&s, ids[i], &e)) continue;
+                } else {
+                    const MemIdxEntry *ep = store_mem_entry(&s, ids[i]);
+                    if (!ep) continue;
+                    e = *ep;
+                }
+                if (use_global) {
+                    printf("[G%llu%s%s] %s | %s | %s | %ut%s — %s\n",
+                           (unsigned long long)e.id,
+                           (e.flags & MEM_FLAG_PINNED) ? "*" : "",
+                           (e.flags & MEM_FLAG_STALE) ? ":stale" : "",
+                           e.project[0] ? e.project : "-",
+                           mem_kind_to_str(e.kind),
+                           e.key[0] ? e.key : "-",
+                           e.body_tokens,
+                           (e.flags & MEM_FLAG_NEEDS_REVIEW) ? " [needs_review]" : "",
+                           e.title);
+                } else {
+                    printf("[M%llu%s%s] %s | %s | %ut — %s\n",
+                           (unsigned long long)e.id,
+                           (e.flags & MEM_FLAG_PINNED) ? "*" : "",
+                           (e.flags & MEM_FLAG_STALE) ? ":stale" : "",
+                           mem_kind_to_str(e.kind),
+                           e.key[0] ? e.key : "-",
+                           e.body_tokens,
+                           e.title);
+                }
+            }
+        }
     } else if (strcmp(sub, "catalog") == 0) {
-        Buf cat;
-        buf_init(&cat);
-        store_mem_catalog(&s, &cat, max_tok, pinned_only);
-        if (cat.data) fputs(cat.data, stdout);
-        buf_free(&cat);
+        if (use_global && !all_projects && !cur_proj[0]) {
+            fprintf(stderr, "error: cannot detect current project; pass --project <name> or --all-projects\n");
+            rc = 2;
+        } else {
+            Buf cat;
+            buf_init(&cat);
+            if (use_global) {
+                store_mem_catalog_ex(&s, all_projects ? NULL : cur_proj,
+                                     -1, "G", &cat, max_tok, pinned_only);
+            } else {
+                store_mem_catalog(&s, &cat, max_tok, pinned_only);
+            }
+            if (cat.data) fputs(cat.data, stdout);
+            buf_free(&cat);
+        }
     } else if (strcmp(sub, "rebuild") == 0) {
         if (!store_mem_rebuild(&s) || !store_blob_rebuild(&s)) {
             fprintf(stderr, "error: rebuild failed\n");
@@ -5525,6 +5875,77 @@ static int cmd_browser(int argc, char **argv) {
     return 2;
 }
 
+static int cmd_migrate(int argc, char **argv) {
+    if (argc < 1 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
+        puts("usage:\n"
+             "  zaiq migrate <all|engram|claude|codex|antigravity> [--dry-run|--apply] [--force] [--engram-db PATH]\n"
+             "  zaiq migrate list\n"
+             "  zaiq migrate rollback [<id>|latest]");
+        return (argc >= 1) ? 0 : 2;
+    }
+    if (strcmp(argv[0], "list") == 0) {
+        Buf out;
+        buf_init(&out);
+        (void)migrate_list(NULL, &out);
+        if (out.data) fputs(out.data, stdout);
+        buf_free(&out);
+        return 0;
+    }
+    if (strcmp(argv[0], "rollback") == 0) {
+        const char *mid = (argc >= 2) ? argv[1] : "latest";
+        Buf out;
+        buf_init(&out);
+        char err[256];
+        bool ok = migrate_rollback(NULL, mid, &out, err, sizeof(err));
+        if (ok && out.data) fputs(out.data, stdout);
+        if (!ok) fprintf(stderr, "error: %s\n", err[0] ? err : "rollback failed");
+        buf_free(&out);
+        return ok ? 0 : 1;
+    }
+    MigrateSource src;
+    if (!migrate_parse_source(argv[0], &src)) {
+        fprintf(stderr, "error: unknown migrate source '%s' (use all|engram|claude|codex|antigravity|list|rollback)\n", argv[0]);
+        return 2;
+    }
+    MigrateOpts opts;
+    migrate_opts_init(&opts);
+    opts.dry_run = true;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--apply") == 0) opts.dry_run = false;
+        else if (strcmp(argv[i], "--dry-run") == 0) opts.dry_run = true;
+        else if (strcmp(argv[i], "--force") == 0) opts.force = true;
+        else if (strcmp(argv[i], "--engram-db") == 0 && i + 1 < argc) opts.engram_db = argv[++i];
+        else if (strcmp(argv[i], "--source-home") == 0 && i + 1 < argc) opts.source_home = argv[++i];
+        else {
+            fprintf(stderr, "error: unknown migrate option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    MigrateReport rep;
+    Buf log;
+    buf_init(&log);
+    bool ok = migrate_run(src, &opts, &g_cancel, &rep, &log);
+    if (log.data && log.len > 0) fputs(log.data, stdout);
+    if (!ok) {
+        fprintf(stderr, "error: %s\n", rep.err[0] ? rep.err : "migration failed");
+        buf_free(&log);
+        return 1;
+    }
+    printf("summary (%s, %llums): skills=+%zu/%zu skip/%zu conflict · rules=+%zu/%zu skip · mcps=+%zu/%zu skip · secrets_isolated=%zu · engram=+%zu/%zu skip (%zu projects)\n",
+           opts.dry_run ? "dry-run" : "applied", (unsigned long long)rep.dt_ms,
+           rep.skills_imported, rep.skills_skipped, rep.skills_conflicts,
+           rep.rules_imported, rep.rules_skipped,
+           rep.mcps_imported, rep.mcps_skipped, rep.secrets_isolated,
+           rep.engram_imported, rep.engram_skipped, rep.engram_projects);
+    if (opts.dry_run) {
+        puts("hint: re-run with --apply to commit changes (non-destructive, rollback manifest created)");
+    } else if (rep.manifest_id[0]) {
+        printf("manifest: %s (undo with: zaiq migrate rollback %s)\n", rep.manifest_id, rep.manifest_id);
+    }
+    buf_free(&log);
+    return 0;
+}
+
 static int cmd_sources(int argc, char **argv) {
     const char *dir = ".zaiq";
     const char *sub = "list";
@@ -5580,6 +6001,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "scrape") == 0)   return cmd_scrape(argc - 2, argv + 2);
     if (strcmp(cmd, "research") == 0) return cmd_research(argc - 2, argv + 2);
     if (strcmp(cmd, "browser") == 0)  return cmd_browser(argc - 2, argv + 2);
+    if (strcmp(cmd, "migrate") == 0)  return cmd_migrate(argc - 2, argv + 2);
     if (strcmp(cmd, "sources") == 0)  return cmd_sources(argc - 2, argv + 2);
     if (strcmp(cmd, "skills") == 0 || strcmp(cmd, "skill") == 0) return cmd_skills(argc - 2, argv + 2);
     if (strcmp(cmd, "plugin") == 0 || strcmp(cmd, "plugins") == 0) return cmd_plugin(argc - 2, argv + 2);

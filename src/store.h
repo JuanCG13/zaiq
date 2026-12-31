@@ -5,10 +5,11 @@
 
 #define HARN_MEM_IDX_MAGIC  0x315844494D454D48ULL /* "HMEMIDX1" LE */
 #define HARN_BLOB_IDX_MAGIC 0x31584449424C4248ULL /* "HBLBIDX1" LE */
-#define HARN_IDX_VERSION    1u
+#define HARN_IDX_VERSION    2u
 
-#define MEM_FLAG_PINNED     (1u << 0)
-#define MEM_FLAG_STALE      (1u << 1)
+#define MEM_FLAG_PINNED       (1u << 0)
+#define MEM_FLAG_STALE        (1u << 1)
+#define MEM_FLAG_NEEDS_REVIEW (1u << 2)
 
 enum {
     MEM_KIND_DECISION  = 1,
@@ -17,6 +18,12 @@ enum {
     MEM_KIND_SPEC      = 4,
     MEM_KIND_NOTE      = 5,
     MEM_KIND_FACT      = 6
+};
+
+enum {
+    MEM_SCOPE_PROJECT  = 0,
+    MEM_SCOPE_PERSONAL = 1,
+    MEM_SCOPE_GLOBAL   = 2
 };
 
 typedef struct {
@@ -36,13 +43,16 @@ typedef struct {
     uint32_t flags;
     uint64_t key_hash;
     uint64_t ts;
+    uint64_t project_hash;
     uint8_t  kind;
-    uint8_t  pad[3];
+    uint8_t  scope;
+    uint8_t  pad[2];
     uint32_t body_tokens;
-    char     key[48];
+    char     project[48];
+    char     key[56];
     char     title[96];
 } MemIdxEntry;
-_Static_assert(sizeof(MemIdxEntry) == 192, "MemIdxEntry must be 192 bytes");
+_Static_assert(sizeof(MemIdxEntry) == 256, "MemIdxEntry must be 256 bytes");
 
 typedef struct {
     uint64_t magic;
@@ -71,7 +81,9 @@ typedef struct {
     char     mem_idx_path[4096];
     char     blob_log_path[4096];
     char     blob_idx_path[4096];
+    char     lock_path[4096];
 
+    int      lock_fd;
     int      mem_log_fd;
     int      mem_idx_fd;
     void    *mem_map;
@@ -85,24 +97,57 @@ typedef struct {
     size_t   blob_map_bytes;
     uint32_t blob_map_cap;
     uint64_t blob_log_size;
+
+    bool     is_global;
+    bool     batch_locked;
 } Store;
 
 uint8_t     mem_kind_from_str(const char *s);
 const char *mem_kind_to_str(uint8_t kind);
+uint8_t     mem_scope_from_str(const char *s);
+const char *mem_scope_to_str(uint8_t scope);
+
+/* Detect canonical project key for cwd (git origin owner/repo -> repo root basename -> cwd basename). */
+bool store_detect_project_id(const char *cwd, char *out, size_t cap);
 
 bool store_open(Store *s, const char *dir);
+/* Open private 0700/0600 global vault at <home_dir>/.zaiq/global_mem. */
+bool store_open_global(Store *s, const char *home_dir);
 void store_close(Store *s);
+
+/* Synchronize mmap view against concurrent writers in other ZaiQ processes. */
+bool store_mem_sync_now(Store *s);
+
+/* Batch lock helpers for bulk imports (e.g. Engram migration). */
+bool store_mem_batch_begin(Store *s);
+void store_mem_batch_end(Store *s);
 
 /* Memory operations */
 uint64_t store_mem_put(Store *s, uint8_t kind, const char *key, const char *title,
                        const char *body, const char *ref, bool pinned);
+uint64_t store_mem_put_ex(Store *s, uint8_t kind, const char *key, const char *title,
+                          const char *body, const char *ref,
+                          const char *project, uint8_t scope, uint32_t flags,
+                          uint64_t ts_override);
+/* Lock-safe value-copy helpers (never expose unlocked MAP_SHARED pointers across processes). */
+bool     store_mem_read_entry(Store *s, uint64_t id, MemIdxEntry *out_copy);
+bool     store_mem_get_raw_safe(Store *s, uint64_t id, MemIdxEntry *meta_out, Buf *out);
 const MemIdxEntry *store_mem_entry(const Store *s, uint64_t id);
 uint32_t store_mem_count(const Store *s);
 const MemIdxEntry *store_mem_at(const Store *s, uint32_t idx);
 bool     store_mem_get_raw(const Store *s, uint64_t id, Buf *out);
 size_t   store_mem_find(const Store *s, const char *query, bool include_stale,
                         uint64_t *out_ids, size_t max_out);
+/* Multi-token ranked search with explicit project/scope filtering (project_filter=NULL searches all). */
+size_t   store_mem_find_ex(Store *s, const char *query,
+                           const char *project_filter, int scope_filter,
+                           bool include_stale, uint64_t *out_ids, size_t max_out);
 bool     store_mem_catalog(const Store *s, Buf *out, size_t max_tokens, bool pinned_only);
+bool     store_mem_catalog_ex(Store *s, const char *project_filter, int scope_filter,
+                              const char *prefix, Buf *out, size_t max_tokens, bool pinned_only);
+bool     store_mem_mark_reviewed(Store *s, uint64_t id);
+bool     store_mem_has_key(const Store *s, const char *project, const char *key);
+bool     store_mem_list_projects(Store *s, Buf *out);
 bool     store_mem_rebuild(Store *s);
 
 /* Blob operations */

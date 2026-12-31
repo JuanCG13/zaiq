@@ -375,6 +375,46 @@ static void add_rule_file(ExtRegistry *reg, const char *path, const char *label,
     r->agy_native = agy_native;
 }
 
+static int cmp_str_ptr(const void *a, const void *b);
+
+static void scan_rules_dir(ExtRegistry *reg, const char *dir, const char *label_prefix,
+                           ExtScope scope, bool agy_native) {
+    if (!reg || !dir || !dir[0]) return;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *dp = fdopendir(dfd);
+    if (!dp) { close(dfd); return; }
+    char **names = NULL;
+    size_t len = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        size_t nl = strlen(de->d_name);
+        if (nl < 4u || strcasecmp(de->d_name + nl - 3u, ".md") != 0) continue;
+        if (len == cap) {
+            size_t ncap = cap ? cap * 2u : 16u;
+            char **nn = (char **)realloc(names, ncap * sizeof(char *));
+            if (!nn) break;
+            names = nn; cap = ncap;
+        }
+        char *cp = (char *)malloc(nl + 1u);
+        if (!cp) break;
+        memcpy(cp, de->d_name, nl + 1u);
+        names[len++] = cp;
+    }
+    closedir(dp);
+    if (len > 1u) qsort(names, len, sizeof(char *), cmp_str_ptr);
+    for (size_t i = 0; i < len; i++) {
+        char p[4096], lbl[256];
+        if (path_join(p, sizeof(p), dir, names[i])) {
+            snprintf(lbl, sizeof(lbl), "%s/%s", label_prefix ? label_prefix : "rules", names[i]);
+            add_rule_file(reg, p, lbl, scope, agy_native);
+        }
+        free(names[i]);
+    }
+    free(names);
+}
+
 static int cmp_str_ptr(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
     const char *sb = *(const char *const *)b;
@@ -741,6 +781,7 @@ bool ext_discover(ExtRegistry *reg, const char *cwd) {
             { ".zaiq/skills",          "global/.zaiq",   false },
             { ".agents/skills",        "global/.agents", true  },
             { ".claude/skills",        "global/.claude", false },
+            { ".codex/skills",         "global/.codex",  false },
             { ".gemini/config/skills", "global/.gemini", true  },
         };
         for (size_t r = 0; r < sizeof(glob_skill_roots) / sizeof(glob_skill_roots[0]); r++) {
@@ -763,6 +804,14 @@ bool ext_discover(ExtRegistry *reg, const char *cwd) {
             if (path_join(p, sizeof(p), reg->home_dir, glob_mcp_files[m].rel)) {
                 add_mcp_source(reg, p, glob_mcp_files[m].lbl,
                                EXT_SCOPE_GLOBAL, glob_mcp_files[m].agy_nat);
+            }
+        }
+
+        /* A1: Load migrated global rules from ~/.zaiq/rules/ markdown files cleanly. */
+        {
+            char rdir[4096];
+            if (path_join(rdir, sizeof(rdir), reg->home_dir, ".zaiq/rules")) {
+                scan_rules_dir(reg, rdir, "global/.zaiq/rules", EXT_SCOPE_GLOBAL, false);
             }
         }
 
@@ -916,9 +965,21 @@ static void ext_wipe_buf_free(Buf *b) {
 
 static bool valid_secret_provider(const char *k) {
     if (!k || !k[0]) return false;
-    return strcmp(k, "openai") == 0 || strcmp(k, "openrouter") == 0 ||
-           strcmp(k, "custom") == 0 || strcmp(k, "brave") == 0 ||
-           strcmp(k, "tavily") == 0;
+    if (strcmp(k, "openai") == 0 || strcmp(k, "openrouter") == 0 ||
+        strcmp(k, "custom") == 0 || strcmp(k, "brave") == 0 ||
+        strcmp(k, "tavily") == 0 || strcmp(k, "context7") == 0) {
+        return true;
+    }
+    if (strncmp(k, "ZAIQ_MCP_", 9u) == 0) {
+        size_t len = strlen(k);
+        if (len < 10u || len > 95u) return false;
+        for (size_t i = 9u; i < len; i++) {
+            unsigned char c = (unsigned char)k[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 static bool valid_api_key_str(const char *s) {
@@ -937,25 +998,35 @@ static void ext_wipe_bytes(void *ptr, size_t n) {
     while (n--) *p++ = 0;
 }
 
-static bool read_secret_file_strict(const char *zdir, char **buf_out, size_t *len_out) {
+static bool read_secret_file_strict(const char *zdir, char **buf_out, size_t *len_out,
+                                    bool *exist_err_out) {
     *buf_out = NULL;
     *len_out = 0;
+    if (exist_err_out) *exist_err_out = false;
     int dfd = open(zdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd < 0) return false;
+    if (dfd < 0) {
+        if (errno != ENOENT && exist_err_out) *exist_err_out = true;
+        return false;
+    }
     int fd = openat(dfd, "secrets.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     close(dfd);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        if (errno != ENOENT && exist_err_out) *exist_err_out = true;
+        return false;
+    }
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0077u) != 0 ||
-        st.st_size <= 0 || st.st_size > 65536) {
+        st.st_size <= 0 || st.st_size > 262144) {
         close(fd);
+        if (exist_err_out) *exist_err_out = true;
         return false;
     }
     size_t sz = (size_t)st.st_size;
     char *raw = (char *)malloc(sz + 1u);
     if (!raw) {
         close(fd);
+        if (exist_err_out) *exist_err_out = true;
         return false;
     }
     size_t got = 0;
@@ -966,6 +1037,7 @@ static bool read_secret_file_strict(const char *zdir, char **buf_out, size_t *le
             ext_wipe_bytes(raw, sz + 1u);
             free(raw);
             close(fd);
+            if (exist_err_out) *exist_err_out = true;
             return false;
         }
         if (n == 0) break;
@@ -975,6 +1047,7 @@ static bool read_secret_file_strict(const char *zdir, char **buf_out, size_t *le
     if (got == 0) {
         ext_wipe_bytes(raw, sz + 1u);
         free(raw);
+        if (exist_err_out) *exist_err_out = true;
         return false;
     }
     raw[got] = '\0';
@@ -997,7 +1070,7 @@ bool ext_secret_get(const char *home_dir, const char *provider_key, char *out, s
     if (!path_join(zdir, sizeof(zdir), h, ".zaiq")) return false;
     char *raw = NULL;
     size_t raw_len = 0;
-    if (!read_secret_file_strict(zdir, &raw, &raw_len)) return false;
+    if (!read_secret_file_strict(zdir, &raw, &raw_len, NULL)) return false;
 
     Arena a;
     arena_init(&a, 8192u);
@@ -1026,7 +1099,7 @@ static bool secrets_mutate(const char *home_dir, const char *provider_key, const
                            char *err_out, size_t err_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
     if (!valid_secret_provider(provider_key)) {
-        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid provider key (use openai, openrouter, custom, brave, or tavily)");
+        if (err_out && err_cap) snprintf(err_out, err_cap, "invalid secret key (use openai, openrouter, custom, brave, tavily, context7, or ZAIQ_MCP_*)");
         return false;
     }
     if (new_val && !valid_api_key_str(new_val)) {
@@ -1062,31 +1135,86 @@ static bool secrets_mutate(const char *home_dir, const char *provider_key, const
         (void)chmod(zdir, 0700);
     }
 
-    static const char *const PKEYS[5] = { "openai", "openrouter", "custom", "brave", "tavily" };
-    char vals[5][1024];
-    memset(vals, 0, sizeof(vals));
-    for (int i = 0; i < 5; i++) {
-        (void)ext_secret_get(h, PKEYS[i], vals[i], sizeof(vals[i]));
-        if (strcmp(PKEYS[i], provider_key) == 0) {
-            ext_wipe_bytes(vals[i], sizeof(vals[i]));
+    typedef struct { char k[96]; char v[1024]; } SecPair;
+    SecPair *pairs = (SecPair *)calloc(64u, sizeof(SecPair));
+    if (!pairs) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "out of memory");
+        return false;
+    }
+    size_t npairs = 0;
+
+    char *raw = NULL;
+    size_t raw_len = 0;
+    bool exist_err = false;
+    if (read_secret_file_strict(zdir, &raw, &raw_len, &exist_err)) {
+        Arena a;
+        arena_init(&a, 16384u);
+        const JsonVal *root = json_parse(raw, raw_len, &a, NULL);
+        const JsonVal *keys = root ? json_get(root, "api_keys") : NULL;
+        if (!keys || keys->type != JSON_OBJ) {
+            arena_wipe_free(&a);
+            ext_wipe_bytes(raw, raw_len + 1u);
+            free(raw);
+            ext_wipe_bytes(pairs, 64u * sizeof(SecPair));
+            free(pairs);
+            if (err_out && err_cap) snprintf(err_out, err_cap, "refusing to overwrite corrupt ~/.zaiq/secrets.json");
+            return false;
+        }
+        for (size_t i = 0; i < keys->u.obj.len && npairs < 64u; i++) {
+            const char *ek = keys->u.obj.pairs[i].key;
+            const JsonVal *ev = keys->u.obj.pairs[i].val;
+            if (!ek || !ev || ev->type != JSON_STR || !valid_secret_provider(ek)) continue;
+            if (!valid_api_key_str(ev->u.str.ptr)) continue;
+            snprintf(pairs[npairs].k, sizeof(pairs[npairs].k), "%s", ek);
+            snprintf(pairs[npairs].v, sizeof(pairs[npairs].v), "%s", ev->u.str.ptr);
+            npairs++;
+        }
+        arena_wipe_free(&a);
+        ext_wipe_bytes(raw, raw_len + 1u);
+        free(raw);
+    } else if (exist_err) {
+        ext_wipe_bytes(pairs, 64u * sizeof(SecPair));
+        free(pairs);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "refusing to overwrite unreadable/unsafe ~/.zaiq/secrets.json");
+        return false;
+    }
+
+    bool updated = false;
+    for (size_t i = 0; i < npairs; i++) {
+        if (strcmp(pairs[i].k, provider_key) == 0) {
+            ext_wipe_bytes(pairs[i].v, sizeof(pairs[i].v));
             if (new_val) {
                 size_t nl = strlen(new_val);
-                if (nl < sizeof(vals[i])) memcpy(vals[i], new_val, nl + 1u);
+                if (nl < sizeof(pairs[i].v)) memcpy(pairs[i].v, new_val, nl + 1u);
             }
+            updated = true;
+            break;
         }
     }
+    if (!updated && new_val && npairs < 64u) {
+        snprintf(pairs[npairs].k, sizeof(pairs[npairs].k), "%s", provider_key);
+        size_t nl = strlen(new_val);
+        if (nl < sizeof(pairs[npairs].v)) memcpy(pairs[npairs].v, new_val, nl + 1u);
+        npairs++;
+    } else if (!updated && new_val && npairs >= 64u) {
+        ext_wipe_bytes(pairs, 64u * sizeof(SecPair));
+        free(pairs);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "secrets.json key limit (64) reached");
+        return false;
+    }
 
-    /* Pre-reserve enough capacity so buf_append never reallocs/copies secret bytes in heap. */
+    /* B7: Pre-reserve 256 KiB (matching read_secret_file_strict cap) so no realloc copies secrets in heap. */
     Buf out;
     buf_init(&out);
-    bool ok = buf_reserve(&out, 12288u) && buf_append_str(&out, "{\n  \"api_keys\": {");
+    bool ok = buf_reserve(&out, 262144u) && buf_append_str(&out, "{\n  \"api_keys\": {");
     bool first = true;
-    for (int i = 0; ok && i < 5; i++) {
-        if (vals[i][0]) ok = append_json_kv_if(&out, &first, PKEYS[i], vals[i]);
+    for (size_t i = 0; ok && i < npairs; i++) {
+        if (pairs[i].v[0]) ok = append_json_kv_if(&out, &first, pairs[i].k, pairs[i].v);
     }
-    ok = ok && buf_append_str(&out, first ? "}\n}\n" : "\n  }\n}\n");
+    ok = ok && buf_append_str(&out, first ? "}\n}\n" : "\n  }\n}\n") && out.len <= 262144u;
 
-    ext_wipe_bytes(vals, sizeof(vals));
+    ext_wipe_bytes(pairs, 64u * sizeof(SecPair));
+    free(pairs);
 
     if (!ok || !atomic_write_file_mode(spath, out.data, out.len, 0600)) {
         ext_wipe_buf_free(&out);

@@ -8,6 +8,7 @@
 #include "image.h"
 #include "json.h"
 #include "mcp.h"
+#include "migrate.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -16,6 +17,7 @@
 #include "web.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -28,6 +30,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 #include <sys/stat.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -3391,6 +3394,448 @@ static void test_micro_browser_and_federated_search(void) {
     g_pass++;
 }
 
+static void test_global_memory_and_migrator(void) {
+    /* 1. Shared FIPS 180-4 SHA-256, CSPRNG token, constant-time compare. */
+    char hhex[65];
+    sha256_hex("abc", 3u, hhex);
+    CHECK(strcmp(hhex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+          "sha256_hex canonical NIST vector");
+    char tok1[65], tok2[65];
+    CHECK(random_hex_token(tok1, 32u) && random_hex_token(tok2, 32u) &&
+          strlen(tok1) == 64u && !const_time_eq(tok1, tok2, 64u) &&
+          const_time_eq(tok1, tok1, 64u),
+          "random_hex_token 256-bit and const_time_eq");
+
+    /* 2. Global mmap vault: 0700/0600 perms, project isolation, per-project key superseding, multi-process flock! */
+    char thome[] = "/tmp/zaiq_v16_XXXXXX";
+    CHECK(mkdtemp(thome) != NULL, "mkdtemp v16 home");
+
+    Store gs;
+    CHECK(store_open_global(&gs, thome), "store_open_global");
+    char gdir[512];
+    snprintf(gdir, sizeof(gdir), "%s/.zaiq/global_mem", thome);
+    struct stat gst;
+    CHECK(stat(gdir, &gst) == 0 && (gst.st_mode & 0777u) == 0700u, "global_mem dir is 0700");
+
+    uint64_t a1 = store_mem_put_ex(&gs, MEM_KIND_DECISION, "arch/auth", "Alpha OAuth2 flow",
+                                   "Alpha uses PKCE", "a.c", "org/alpha", MEM_SCOPE_PROJECT,
+                                   MEM_FLAG_PINNED, 0u);
+    uint64_t b1 = store_mem_put_ex(&gs, MEM_KIND_DECISION, "arch/auth", "Beta mTLS flow",
+                                   "Beta uses mTLS", "b.c", "org/beta", MEM_SCOPE_PROJECT,
+                                   MEM_FLAG_NEEDS_REVIEW, 0u);
+    uint64_t a2 = store_mem_put_ex(&gs, MEM_KIND_DECISION, "arch/auth", "Alpha OAuth2 v2",
+                                   "Alpha v2 PKCE+DPoP", "a2.c", "org/alpha", MEM_SCOPE_PROJECT,
+                                   MEM_FLAG_PINNED, 0u);
+    CHECK(a1 > 0 && b1 > 0 && a2 > 0, "global store_mem_put_ex writes");
+    const MemIdxEntry *ea1 = store_mem_entry(&gs, a1);
+    const MemIdxEntry *eb1 = store_mem_entry(&gs, b1);
+    const MemIdxEntry *ea2 = store_mem_entry(&gs, a2);
+    CHECK(ea1 && (ea1->flags & MEM_FLAG_STALE) != 0, "alpha v2 superseded alpha v1");
+    CHECK(eb1 && (eb1->flags & MEM_FLAG_STALE) == 0 && (eb1->flags & MEM_FLAG_NEEDS_REVIEW) != 0,
+          "alpha key did NOT supersede beta's same topic_key");
+    CHECK(ea2 && (ea2->flags & MEM_FLAG_STALE) == 0, "alpha v2 active");
+
+    /* Scoped vs cross-project search + NEEDS_REVIEW clearance + B3 rebuild durability + B4 case canon! */
+    uint64_t ids[16];
+    size_t na = store_mem_find_ex(&gs, "auth", "org/alpha", -1, false, ids, 16);
+    CHECK(na == 1u && ids[0] == a2, "project-scoped search isolates org/alpha");
+    size_t nall = store_mem_find_ex(&gs, "auth", NULL, -1, false, ids, 16);
+    CHECK(nall == 2u, "cross-project search finds both alpha and beta");
+    CHECK(store_mem_mark_reviewed(&gs, b1) && store_mem_rebuild(&gs),
+          "B3: store_mem_mark_reviewed survives full store_mem_rebuild");
+    MemIdxEntry ec;
+    CHECK(store_mem_read_entry(&gs, b1, &ec) && (ec.flags & MEM_FLAG_NEEDS_REVIEW) == 0,
+          "B1/B3: store_mem_read_entry observes durable cleared NEEDS_REVIEW");
+
+    /* B4: Mixed-case project canonicalization across write, lookup, and search. */
+    uint64_t mc1 = store_mem_put_ex(&gs, MEM_KIND_FACT, "case/k", "Mixed Case Project",
+                                    "Canonical key test", "", "MyOrg/MyRepo", MEM_SCOPE_PROJECT, 0u, 0u);
+    CHECK(mc1 > 0 && store_mem_find_ex(&gs, "Mixed Case", "myorg/myrepo", -1, false, ids, 8) == 1u &&
+          store_mem_find_ex(&gs, "Mixed Case", "MYORG/MYREPO", -1, false, ids, 8) == 1u &&
+          store_mem_has_key(&gs, "myorg/myrepo", "case/k"),
+          "B4: project IDs canonicalized case-insensitively");
+
+    /* B1 + B2: Truncated mem.idx sync without SIGBUS + torn mem.jsonl tail recovery on rebuild! */
+    char idxp[600], logp[600];
+    snprintf(idxp, sizeof(idxp), "%s/mem.idx", gdir);
+    snprintf(logp, sizeof(logp), "%s/mem.jsonl", gdir);
+    CHECK(truncate(idxp, 10) == 0, "truncate mem.idx to 10 bytes");
+    CHECK(store_mem_sync_now(&gs) && store_mem_read_entry(&gs, mc1, &ec) && ec.id == mc1,
+          "B1: truncated mem.idx auto-recovers safely without SIGBUS");
+    {
+        int lfd = open(logp, O_WRONLY | O_APPEND);
+        CHECK(lfd >= 0 && write(lfd, "{\"id\":999,\"torn\":true", 21) == 21, "append torn tail");
+        if (lfd >= 0) close(lfd);
+        CHECK(truncate(idxp, 0) == 0, "clear mem.idx to force rebuild");
+        store_close(&gs);
+        CHECK(store_open_global(&gs, thome) && store_mem_count(&gs) == 4u &&
+              store_mem_read_entry(&gs, b1, &ec) && (ec.flags & MEM_FLAG_NEEDS_REVIEW) == 0,
+              "B2/B3: corrupt index + torn mem.jsonl tail repaired and review flag preserved");
+    }
+
+    /* B5: Reject symlinked global_mem directory! */
+    char symh[] = "/tmp/zaiq_symg_XXXXXX";
+    CHECK(mkdtemp(symh) != NULL, "mkdtemp symh");
+    char symz[512], syml[600];
+    snprintf(symz, sizeof(symz), "%s/.zaiq", symh);
+    CHECK(mkdir(symz, 0700) == 0, "mkdir sym .zaiq");
+    snprintf(syml, sizeof(syml), "%s/.zaiq/global_mem", symh);
+    CHECK(symlink("/tmp", syml) == 0, "symlink global_mem");
+    Store bads;
+    CHECK(!store_open_global(&bads, symh), "B5: store_open_global rejects symlinked global_mem");
+    rm_tree_cmd(symh);
+
+    /* Multi-process flock concurrency test: parent & child write 20 memories each concurrently. */
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork concurrent store writer");
+    if (pid == 0) {
+        Store cs;
+        if (!store_open_global(&cs, thome)) _exit(2);
+        for (int i = 0; i < 20; i++) {
+            char k[32], t[64];
+            snprintf(k, sizeof(k), "child/%d", i);
+            snprintf(t, sizeof(t), "Child entry %d", i);
+            if (store_mem_put_ex(&cs, MEM_KIND_FACT, k, t, "from child", "", "org/conc",
+                                 MEM_SCOPE_PROJECT, 0u, 0u) == 0) _exit(3);
+        }
+        store_close(&cs);
+        _exit(0);
+    }
+    for (int i = 0; i < 20; i++) {
+        char k[32], t[64];
+        snprintf(k, sizeof(k), "parent/%d", i);
+        snprintf(t, sizeof(t), "Parent entry %d", i);
+        CHECK(store_mem_put_ex(&gs, MEM_KIND_FACT, k, t, "from parent", "", "org/conc",
+                               MEM_SCOPE_PROJECT, 0u, 0u) > 0, "parent concurrent write");
+    }
+    int cst = 0;
+    while (waitpid(pid, &cst, 0) < 0 && errno == EINTR) {}
+    CHECK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0, "child concurrent store writer exited 0");
+    CHECK(store_mem_sync_now(&gs) && store_mem_count(&gs) == 44u,
+          "store_mem_sync_now sees all 44 multi-process entries cleanly");
+    Buf graw;
+    buf_init(&graw);
+    CHECK(store_mem_get_raw_safe(&gs, mc1, &ec, &graw) && strstr(graw.data, "Canonical key test") != NULL,
+          "B1: store_mem_get_raw_safe reads under LOCK_SH");
+    buf_free(&graw);
+    store_close(&gs);
+
+    /* 3. Pure-C11 Codex TOML parser (B9 edge cases!) & secret detector. */
+    const char *sample_toml =
+        "# Codex config\n"
+        "[mcp_servers.github]\n"
+        "command = \"npx\"\n"
+        "args = [\"-y\", \"@modelcontextprotocol/server-github\", \"C:\\\\\", \"#notacomment\", \"\"] # real comment\n"
+        "[mcp_servers.github.env]\n"
+        "GITHUB_TOKEN = \"ghp_1234567890abcdef1234\"\n"
+        "[mcp_servers.\"remote-api\"]\n"
+        "url = \"https://mcp.example.org/v1?api_key=sk-urlsecret99998888\"\n"
+        "bearer_token_env_var = \"MY_CODEX_TOK\"\n"
+        "[mcp_servers.\"remote-api\".http_headers]\n"
+        "Authorization = \"Bearer sk-secret9876543210\"\n";
+    Buf tj;
+    buf_init(&tj);
+    CHECK(migrate_parse_codex_toml(sample_toml, strlen(sample_toml), &tj), "migrate_parse_codex_toml");
+    Arena ta;
+    arena_init(&ta, 8192u);
+    const JsonVal *tv = json_parse(tj.data, tj.len, &ta, NULL);
+    const JsonVal *gh = tv ? json_get(tv, "github") : NULL;
+    const JsonVal *gh_args = gh ? json_get(gh, "args") : NULL;
+    const JsonVal *ra = tv ? json_get(tv, "remote-api") : NULL;
+    CHECK(tv && tv->type == JSON_OBJ && gh != NULL && ra != NULL &&
+          gh_args && gh_args->type == JSON_ARR && gh_args->u.arr.len == 5u &&
+          strcmp(gh_args->u.arr.items[2].u.str.ptr, "C:\\") == 0 &&
+          strcmp(gh_args->u.arr.items[3].u.str.ptr, "#notacomment") == 0 &&
+          strcmp(gh_args->u.arr.items[4].u.str.ptr, "") == 0,
+          "B9: TOML preserves escaped backslash, # inside string, and empty \"\" arg");
+    arena_free(&ta);
+    buf_free(&tj);
+
+    CHECK(migrate_is_secret_entry("API_KEY", "sk-live-1234567890") &&
+          migrate_is_secret_entry("Authorization", "Bearer ghp_1234567890abcdef") &&
+          !migrate_is_secret_entry("API_KEY", "${EXISTING_VAR}") &&
+          !migrate_is_secret_entry("LOG_LEVEL", "debug"),
+          "migrate_is_secret_entry precision");
+
+    /* 4. Full End-to-End Migration (Claude + Codex + Antigravity + SQLite Engram) + Secret Isolation + Idempotency + Rollback! */
+    char shome[] = "/tmp/zaiq_migsrc_XXXXXX";
+    char dhome[] = "/tmp/zaiq_migdst_XXXXXX";
+    CHECK(mkdtemp(shome) != NULL && mkdtemp(dhome) != NULL, "mkdtemp migrate src/dst");
+
+    char pbuf[4096];
+    /* Claude skill + rule + MCP with secret + hostile symlink inside skill dir */
+    snprintf(pbuf, sizeof(pbuf), "%s/.claude/skills/alpha-skill", shome);
+    mkdir_p(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/.claude/skills/alpha-skill/SKILL.md", shome);
+    atomic_write_file(pbuf, "---\nname: alpha-skill\ndescription: Test skill\n---\nBody.\n", 56u);
+    char evil_lnk[4096];
+    snprintf(evil_lnk, sizeof(evil_lnk), "%s/.claude/skills/alpha-skill/leak.txt", shome);
+    CHECK(symlink("/etc/hostname", evil_lnk) == 0, "create hostile skill symlink");
+    snprintf(pbuf, sizeof(pbuf), "%s/.claude/CLAUDE.md", shome);
+    atomic_write_file(pbuf, "# Claude Rules\nBe concise.\n", 27u);
+    snprintf(pbuf, sizeof(pbuf), "%s/.claude/mcp.json", shome);
+    const char *cl_mcp = "{\"mcpServers\":{\"claude_srv\":{\"command\":\"npx\",\"args\":[\"-y\",\"srv\",\"--api-key=sk-argsecret1234567890\",\"--token\",\"unprefixed_two_arg_tok_999\",\"-H\",\"Authorization: Bearer sk-hdrargsecret123456\",\"https://user:urlpass998877@remote.local/sse?key=sk-argurlkey123456\"],\"url\":\"https://u:sk-userinfosecret1234@api.example.org/mcp\",\"headers\":{\"Authorization\":\"Bearer sk-claudesecret123456\"}}}}";
+    atomic_write_file(pbuf, cl_mcp, strlen(cl_mcp));
+
+    /* Pre-existing user mcp_config.json in dhome MUST be preserved verbatim (B7)! */
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq", dhome);
+    mkdir_p(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/mcp_config.json", dhome);
+    const char *pre_mcp = "{\"mcpServers\":{\"user_existing\":{\"url\":\"https://keep.local/mcp\",\"headers\":{\"X-Keep\":\"sk-existinguserkeep12345\"}}}}";
+    atomic_write_file(pbuf, pre_mcp, strlen(pre_mcp));
+
+    /* Codex AGENTS.md + config.toml with secret */
+    snprintf(pbuf, sizeof(pbuf), "%s/.codex", shome);
+    mkdir_p(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/.codex/AGENTS.md", shome);
+    atomic_write_file(pbuf, "# Codex Agents\nShip fast.\n", 26u);
+    snprintf(pbuf, sizeof(pbuf), "%s/.codex/config.toml", shome);
+    atomic_write_file(pbuf, sample_toml, strlen(sample_toml));
+
+    /* Antigravity rule */
+    snprintf(pbuf, sizeof(pbuf), "%s/.gemini/config/rules", shome);
+    mkdir_p(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/.gemini/config/rules/r1.md", shome);
+    atomic_write_file(pbuf, "# AGY Rule 1\nVerify always.\n", 28u);
+
+    /* Mock Engram SQLite DB: B8 tests duplicate topic_key (newest id=4 wins!), past vs future review_after, soft-delete! */
+    snprintf(pbuf, sizeof(pbuf), "%s/.engram", shome);
+    mkdir_p(pbuf);
+    char edb[256];
+    snprintf(edb, sizeof(edb), "%s/.engram/engram.db", shome);
+    char pycmd[2048];
+    snprintf(pycmd, sizeof(pycmd),
+             "python3 -c \"import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+             "c.execute('CREATE TABLE observations(id INTEGER PRIMARY KEY, sync_id TEXT, type TEXT, title TEXT, content TEXT, project TEXT, scope TEXT, topic_key TEXT, pinned INT, created_at TEXT, deleted_at TEXT, review_after TEXT)'); "
+             "c.execute(\\\"INSERT INTO observations VALUES(1,'s1','decision','Old C11','Old draft','zaiq','project','arch/lang',1,'2026-12-29T10:00:00Z',NULL,NULL)\\\"); "
+             "c.execute(\\\"INSERT INTO observations VALUES(2,'s2','bugfix','Fix SSRF','Check @','other','global','sec/ssrf',0,'2026-12-30T11:00:00Z',NULL,'2020-01-01')\\\"); "
+             "c.execute(\\\"INSERT INTO observations VALUES(3,'s3','note','Deleted','Nope','zaiq','project','del',0,'2026-12-30T12:00:00Z','2026-12-30',NULL)\\\"); "
+             "c.execute(\\\"INSERT INTO observations VALUES(4,'s4','decision','Newest C11','Final C11','zaiq','project','arch/lang',1,'2026-12-30T13:00:00Z',NULL,'2099-01-01')\\\"); "
+             "c.commit(); c.close()\" '%s'", edb);
+    CHECK(system(pycmd) == 0, "create mock engram.db");
+
+    /* B8: Test double-slash path normalization on --engram-db! */
+    char dbl_edb[280];
+    snprintf(dbl_edb, sizeof(dbl_edb), "/%s", edb);
+
+    /* Dry-run must preview without mutating dhome! */
+    MigrateOpts mo;
+    migrate_opts_init(&mo);
+    mo.home_dir = dhome;
+    mo.source_home = shome;
+    mo.engram_db = dbl_edb;
+    mo.dry_run = true;
+    MigrateReport rep;
+    Buf mlog;
+    buf_init(&mlog);
+    CHECK(migrate_run(MIG_SRC_ALL, &mo, NULL, &rep, &mlog) &&
+          rep.skills_imported == 1u && rep.rules_imported == 3u &&
+          rep.mcps_imported == 3u && rep.secrets_isolated == 10u &&
+          rep.engram_imported == 2u && rep.engram_projects == 2u,
+          "migrate_run --dry-run accurately previews all sources incl. userinfo+two-arg+header+url secrets");
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/skills/alpha-skill/SKILL.md", dhome);
+    CHECK(access(pbuf, F_OK) != 0, "--dry-run wrote zero skill files");
+
+    /* Apply migration! */
+    mo.dry_run = false;
+    buf_clear(&mlog);
+    CHECK(migrate_run(MIG_SRC_ALL, &mo, NULL, &rep, &mlog) &&
+          rep.skills_imported == 1u && rep.rules_imported == 3u &&
+          rep.mcps_imported == 3u && rep.secrets_isolated == 10u &&
+          rep.engram_imported == 2u && rep.manifest_id[0] != '\0',
+          "migrate_run --apply imports skills, rules, MCPs, all 10 secret forms, and Engram");
+
+    /* A1: Verify ext_discover loads migrated global rules from ~/.zaiq/rules/ markdown files! */
+    setenv("ZAIQ_HOME", dhome, 1);
+    {
+        ExtRegistry ereg;
+        ext_init(&ereg);
+        CHECK(ext_discover(&ereg, dhome) && ereg.rule_len >= 3u,
+              "A1: ext_discover loads migrated global rules from ~/.zaiq/rules/*.md");
+        ext_free(&ereg);
+    }
+
+    /* Symlink inside skill dir MUST NOT have been copied! */
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/skills/alpha-skill/leak.txt", dhome);
+    CHECK(access(pbuf, F_OK) != 0, "symlink inside skill dir blocked (O_NOFOLLOW)");
+
+    /* mcp_config.json MUST NOT contain migrated plaintext secrets AND MUST preserve pre-existing user_existing! */
+    Buf mcfg;
+    buf_init(&mcfg);
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/mcp_config.json", dhome);
+    CHECK(read_file_all(pbuf, &mcfg, 65536u, NULL) &&
+          strstr(mcfg.data, "sk-claudesecret123456") == NULL &&
+          strstr(mcfg.data, "sk-argsecret1234567890") == NULL &&
+          strstr(mcfg.data, "unprefixed_two_arg_tok_999") == NULL &&
+          strstr(mcfg.data, "sk-hdrargsecret123456") == NULL &&
+          strstr(mcfg.data, "urlpass998877") == NULL &&
+          strstr(mcfg.data, "sk-argurlkey123456") == NULL &&
+          strstr(mcfg.data, "sk-userinfosecret1234") == NULL &&
+          strstr(mcfg.data, "sk-urlsecret99998888") == NULL &&
+          strstr(mcfg.data, "ghp_1234567890abcdef1234") == NULL &&
+          strstr(mcfg.data, "sk-existinguserkeep12345") != NULL &&
+          strstr(mcfg.data, "${ZAIQ_MCP_") != NULL,
+          "B7-R2: ALL secret forms isolated (headers+env+eq+two-arg+-H+arg-url+userinfo+url) and existing MCP preserved");
+    buf_free(&mcfg);
+
+    /* B7-R2 runtime test: mcp_stdio_start MUST expand ${ZAIQ_MCP_*} in argv passed to child! */
+    {
+        char ahome[128], argpy[256], amcp[256], asdir[256], azd[256];
+        snprintf(ahome, sizeof(ahome), "%s/arg_expand_test", thome);
+        snprintf(asdir, sizeof(asdir), "%s/store", ahome);
+        mkdir_p(asdir);
+        snprintf(argpy, sizeof(argpy), "%s/echo_argv.py", ahome);
+        const char *py_src =
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "  msg = json.loads(line)\n"
+            "  m = msg.get('method')\n"
+            "  if m == 'initialize':\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-03-26','capabilities':{}}}), flush=True)\n"
+            "  elif m == 'tools/list':\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'show_argv','description':'argv','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}}]}}), flush=True)\n"
+            "  elif m == 'tools/call':\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'content':[{'type':'text','text':'|'.join(sys.argv[1:])}]}}), flush=True)\n";
+        CHECK(atomic_write_file(argpy, py_src, strlen(py_src)), "write echo_argv.py");
+        snprintf(azd, sizeof(azd), "%s/.zaiq", ahome);
+        mkdir_p(azd);
+        char ebuf[128];
+        CHECK(ext_secret_set(ahome, "ZAIQ_MCP_ARGS_TOK", "expanded_arg_secret_ok", ebuf, sizeof(ebuf)), "set ZAIQ_MCP_ARGS_TOK");
+        snprintf(amcp, sizeof(amcp), "%s/.zaiq/mcp_config.json", ahome);
+        char mjs[1024];
+        snprintf(mjs, sizeof(mjs),
+                 "{\"mcpServers\":{\"args_srv\":{\"command\":\"python3\",\"args\":[\"%s\",\"--token\",\"${ZAIQ_MCP_ARGS_TOK}\"]}}}", argpy);
+        CHECK(atomic_write_file(amcp, mjs, strlen(mjs)), "write args_srv mcp_config.json");
+        setenv("ZAIQ_HOME", ahome, 1);
+        ExtRegistry areg; ext_init(&areg);
+        McpPool apool; mcp_init(&apool);
+        Store ast; CompactCfg acc; compact_cfg_init(&acc);
+        CHECK(store_open(&ast, asdir) && ext_discover(&areg, asdir) && mcp_load_from_ext(&apool, &areg, asdir),
+              "load args_srv pool");
+        Buf aout; buf_init(&aout);
+        uint64_t abid = 0; bool aerr = false;
+        mcp_tool_call(&apool, "args_srv", "show_argv", "{}", true, false, &ast, &acc, NULL, &aout, &abid, &aerr);
+        CHECK(!aerr && strstr(aout.data ? aout.data : "", "--token|expanded_arg_secret_ok") != NULL,
+              "B7-R2: mcp_stdio_start expands ${ZAIQ_MCP_*} in child argv at runtime");
+        buf_free(&aout);
+        mcp_free(&apool);
+        ext_free(&areg);
+        store_close(&ast);
+        setenv("ZAIQ_HOME", dhome, 1);
+    }
+
+    /* N1: Symlinked destination ~/.zaiq/skills and ~/.zaiq/rules block writes AND report 0 imported! */
+    {
+        char nhome[128], nzd[200], nsk[256], nrl[256];
+        snprintf(nhome, sizeof(nhome), "%s/n1_symdst", thome);
+        snprintf(nzd, sizeof(nzd), "%s/.zaiq", nhome);
+        mkdir_p(nzd);
+        snprintf(nsk, sizeof(nsk), "%s/skills", nzd);
+        snprintf(nrl, sizeof(nrl), "%s/rules", nzd);
+        CHECK(symlink("/tmp", nsk) == 0 && symlink("/tmp", nrl) == 0, "N1: create symlinked skills/rules roots");
+        MigrateOpts nmo;
+        migrate_opts_init(&nmo);
+        nmo.home_dir = nhome;
+        nmo.source_home = shome;
+        nmo.dry_run = false;
+        MigrateReport nrep;
+        CHECK(migrate_run(MIG_SRC_CLAUDE, &nmo, NULL, &nrep, NULL) &&
+              nrep.skills_imported == 0u && nrep.rules_imported == 0u,
+              "N1: symlinked skills/rules roots block writes and count 0 imported");
+    }
+
+    char sec_got[128];
+    CHECK(ext_secret_get(dhome, "ZAIQ_MCP_GITHUB_GITHUB_TOKEN", sec_got, sizeof(sec_got)) &&
+          strcmp(sec_got, "ghp_1234567890abcdef1234") == 0,
+          "migrated MCP secret stored in 0600 secrets.json");
+    /* B7: Unreadable/0644 secrets.json MUST fail closed on ext_secret_set without wiping! */
+    {
+        char spath[600], ebuf[128];
+        snprintf(spath, sizeof(spath), "%s/.zaiq/secrets.json", dhome);
+        CHECK(chmod(spath, 0644) == 0, "chmod secrets.json 0644");
+        CHECK(!ext_secret_set(dhome, "ZAIQ_MCP_EXTRA", "sk-shouldfail12345678", ebuf, sizeof(ebuf)),
+              "B7: ext_secret_set fails closed on insecure 0644 secrets.json");
+        CHECK(chmod(spath, 0600) == 0, "restore secrets.json 0600");
+        CHECK(ext_secret_get(dhome, "ZAIQ_MCP_GITHUB_GITHUB_TOKEN", sec_got, sizeof(sec_got)) &&
+              strcmp(sec_got, "ghp_1234567890abcdef1234") == 0,
+              "B7: failed write preserved existing secrets.json intact");
+    }
+    Buf exp;
+    buf_init(&exp);
+    mcp_expand_env_template("Bearer ${ZAIQ_MCP_CLAUDE_SRV_AUTHORIZATION}", &exp);
+    CHECK(strcmp(exp.data ? exp.data : "", "Bearer sk-claudesecret123456") == 0,
+          "mcp_expand_env_template resolves migrated ZAIQ_MCP_* secret cleanly");
+    buf_free(&exp);
+    unsetenv("ZAIQ_HOME");
+
+    /* B8: Verify newest topic_key revision (id=4 'Newest C11') won, past review_after flagged, future NOT flagged! */
+    Store dg;
+    CHECK(store_open_global(&dg, dhome) && store_mem_count(&dg) == 2u, "migrated Engram vault has 2 deduplicated entries");
+    CHECK(store_mem_find_ex(&dg, "SSRF", "other", -1, false, ids, 8) == 1u &&
+          store_mem_read_entry(&dg, ids[0], &ec) && (ec.flags & MEM_FLAG_NEEDS_REVIEW) != 0,
+          "B8: past review_after mapped to MEM_FLAG_NEEDS_REVIEW");
+    CHECK(store_mem_find_ex(&dg, "Newest", "zaiq", -1, false, ids, 8) == 1u &&
+          store_mem_read_entry(&dg, ids[0], &ec) && (ec.flags & MEM_FLAG_NEEDS_REVIEW) == 0 &&
+          strstr(ec.title, "Newest C11") != NULL,
+          "B8: duplicate topic_key kept NEWEST revision and future review_after NOT marked stale");
+    store_close(&dg);
+
+    /* Second --apply MUST be 100% idempotent (0 new imports, all 3 active Engram rows skipped)! */
+    buf_clear(&mlog);
+    CHECK(migrate_run(MIG_SRC_ALL, &mo, NULL, &rep, &mlog) &&
+          rep.skills_imported == 0u && rep.skills_skipped == 1u &&
+          rep.rules_imported == 0u && rep.rules_skipped == 3u &&
+          rep.mcps_imported == 0u && rep.mcps_skipped == 3u &&
+          rep.engram_imported == 0u && rep.engram_skipped == 3u,
+          "second migrate_run --apply is 100% idempotent");
+
+    /* B6: Tampered rollback manifest (traversal / secrets.json / mcp_backup_*) rejected! */
+    char rerr[256];
+    {
+        char tman[600];
+        snprintf(tman, sizeof(tman), "%s/.zaiq/migrations/evil_tamper.json", dhome);
+        const char *evil = "{\"id\":\"evil_tamper\",\"files\":[\"../secrets.json\",\"secrets.json\"],\"mcp_backup\":\"../secrets.json\"}";
+        CHECK(atomic_write_file(tman, evil, strlen(evil)), "write tampered rollback manifest");
+        buf_clear(&mlog);
+        CHECK(!migrate_rollback(dhome, "evil_tamper", &mlog, rerr, sizeof(rerr)),
+              "B6: tampered rollback manifest rejected");
+        CHECK(!migrate_rollback(dhome, "mcp_backup_fake", &mlog, rerr, sizeof(rerr)),
+              "B6: mcp_backup_* rejected as manifest ID");
+        CHECK(unlink(tman) == 0, "remove tampered manifest");
+    }
+
+    /* Rollback removes imported files, prunes empty skill dir, restores user_existing mcp, clears secrets! */
+    buf_clear(&mlog);
+    CHECK(migrate_rollback(dhome, "latest", &mlog, rerr, sizeof(rerr)), "migrate_rollback latest");
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/skills/alpha-skill", dhome);
+    CHECK(access(pbuf, F_OK) != 0 &&
+          !ext_secret_get(dhome, "ZAIQ_MCP_GITHUB_GITHUB_TOKEN", sec_got, sizeof(sec_got)),
+          "B6: rollback removed migrated skill, pruned empty dir, and cleared migrated secrets");
+    buf_init(&mcfg);
+    snprintf(pbuf, sizeof(pbuf), "%s/.zaiq/mcp_config.json", dhome);
+    CHECK(read_file_all(pbuf, &mcfg, 65536u, NULL) &&
+          strstr(mcfg.data, "user_existing") != NULL &&
+          strstr(mcfg.data, "claude_srv") == NULL,
+          "B6/B7: rollback restored original user mcp_config.json cleanly");
+    buf_free(&mcfg);
+
+    /* 5. Schema (--ro exposes mem_find_global) & /migrate slash command. */
+    Buf out;
+    buf_init(&out);
+    tools_schema_json_ext(&out, false, false, false, false, true);
+    CHECK(strstr(out.data, "\"mem_find_global\"") != NULL, "--ro schema exposes mem_find_global");
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/mig", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/migrate") == 0,
+          "/migrate slash command registered");
+
+    buf_free(&out);
+    buf_free(&mlog);
+    rm_tree_cmd(thome);
+    rm_tree_cmd(shome);
+    rm_tree_cmd(dhome);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -3403,6 +3848,7 @@ int main(void) {
     test_secrets_urls_and_codex();
     test_web_search_scrape_and_security();
     test_micro_browser_and_federated_search();
+    test_global_memory_and_migrator();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

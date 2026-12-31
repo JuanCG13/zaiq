@@ -1,7 +1,7 @@
 #ifndef HARN_CORE_H
 #define HARN_CORE_H
 
-#define ZAIQ_VERSION "1.5.0"
+#define ZAIQ_VERSION "1.6.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -48,7 +48,23 @@ bool buf_append_json_str(Buf *b, const char *s, size_t len);
 void buf_clear(Buf *b);
 void buf_free(Buf *b);
 
-/* ---- Hashing & string helpers ---- */
+/* ---- Hashing, CSPRNG & constant-time helpers ---- */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitcount;
+    uint8_t  buf[64];
+    size_t   buflen;
+} Sha256Ctx;
+
+void     sha256_init(Sha256Ctx *ctx);
+void     sha256_update(Sha256Ctx *ctx, const void *data, size_t len);
+void     sha256_final_hex(Sha256Ctx *ctx, char hex_out[65]);
+void     sha256_hex(const void *data, size_t len, char hex_out[65]);
+bool     random_bytes_secure(uint8_t *dst, size_t n);
+bool     random_hex_token(char *hex_out, size_t nbytes);
+bool     const_time_eq(const void *a, const void *b, size_t len);
+void     wipe_bytes(void *ptr, size_t n);
 
 uint64_t fnv1a64(const void *data, size_t len);
 size_t   est_tokens_conservative(size_t bytes);

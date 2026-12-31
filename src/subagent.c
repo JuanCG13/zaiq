@@ -135,7 +135,7 @@ static void cleanup_worker_dir(const char *dir) {
     }
 
     static const char *files[] = {
-        "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx",
+        "mem.jsonl", "mem.idx", "blobs.log", "blobs.idx", ".store.lock",
         "session.jsonl", "models_vision.cache", NULL
     };
     for (int i = 0; files[i]; i++) {
