@@ -400,6 +400,61 @@ bool session_append_roll(Session *sess, uint32_t iter_num, const char *summary) 
     return ok;
 }
 
+static void session_load_apply_line(const char *ldata, size_t llen, Arena *a, TurnList *turns,
+                                    char *objective, size_t obj_cap,
+                                    char *odd_path, size_t odd_cap,
+                                    TokenCalib *calib,
+                                    uint64_t *in_tok_out, uint64_t *out_tok_out,
+                                    uint32_t *goal_iters_out) {
+    arena_reset(a);
+    const JsonVal *v = json_parse(ldata, llen, a, NULL);
+    if (!v || v->type != JSON_OBJ) return;
+    const char *type = json_get_str(v, "type", "");
+    if (strcmp(type, "meta") == 0) {
+        const char *obj = json_get_str(v, "objective", NULL);
+        const char *odd = json_get_str(v, "odd_path", NULL);
+        if (objective && obj_cap > 0 && obj && obj[0]) {
+            copy_single_line_utf8(objective, obj_cap, obj, strlen(obj));
+        }
+        if (odd_path && odd_cap > 0 && odd && odd[0]) {
+            copy_single_line_utf8(odd_path, odd_cap, odd, strlen(odd));
+        }
+        const JsonVal *bpt_v = json_get(v, "bpt");
+        if (calib && bpt_v && bpt_v->type == JSON_NUM) {
+            double b = bpt_v->u.num;
+            if (b >= 2.0 && b <= 5.0) calib->bytes_per_tok = b;
+        }
+        if (in_tok_out)     *in_tok_out = (uint64_t)json_get_i64(v, "in_tok", 0);
+        if (out_tok_out)    *out_tok_out = (uint64_t)json_get_i64(v, "out_tok", 0);
+        if (goal_iters_out) *goal_iters_out = (uint32_t)json_get_i64(v, "goal_iters", 0);
+    } else if (strcmp(type, "turn") == 0) {
+        int64_t tid = json_get_i64(v, "turn_id", 0);
+        int64_t role_i = json_get_i64(v, "role", (int64_t)TURN_USER);
+        bool pinned = json_get_bool(v, "pinned", false);
+        uint64_t bid = (uint64_t)json_get_i64(v, "blob_id", 0);
+        const char *content = json_get_str(v, "content", "");
+        const char *summary = json_get_str(v, "summary", "");
+        const char *tcid = json_get_str(v, "tool_call_id", "");
+        const char *tname = json_get_str(v, "tool_name", "");
+        const char *tcs = json_get_str(v, "tool_calls", "");
+        TurnRole r = (role_i == TURN_ASSISTANT) ? TURN_ASSISTANT :
+                     (role_i == TURN_TOOL) ? TURN_TOOL : TURN_USER;
+        if (turns_push(turns, r, content, summary, pinned, bid,
+                       tcid[0] ? tcid : NULL,
+                       tname[0] ? tname : NULL,
+                       tcs[0] ? tcs : NULL) && tid > 0) {
+            turns->items[turns->len - 1u].turn_id = (uint32_t)tid;
+            if ((uint32_t)tid >= turns->next_id) turns->next_id = (uint32_t)tid + 1u;
+        }
+    } else if (strcmp(type, "roll") == 0) {
+        turns_retain_pinned(turns);
+        const char *sum = json_get_str(v, "summary", "");
+        if (sum && sum[0]) {
+            turns_push(turns, TURN_USER, sum, sum, false, 0, NULL, NULL, NULL);
+        }
+    }
+}
+
 bool session_load(const Session *sess, TurnList *turns,
                   char *objective, size_t obj_cap,
                   char *odd_path, size_t odd_cap,
@@ -419,87 +474,63 @@ bool session_load(const Session *sess, TurnList *turns,
     size_t load_sz = (size_t)(fsz > SESSION_MAX_LOAD_BYTES ? SESSION_MAX_LOAD_BYTES : fsz);
     uint64_t start_off = fsz - load_sz;
 
-    char *raw = (char *)malloc(load_sz + 1u);
-    if (!raw) {
+    enum { CHUNK_SZ = 65536 };
+    char *chunk = (char *)malloc(CHUNK_SZ);
+    if (!chunk) {
         (void)flock(sess->fd, LOCK_UN);
         return false;
     }
-    ssize_t got = pread_all_fd(sess->fd, raw, load_sz, start_off);
-    (void)flock(sess->fd, LOCK_UN);
-    if (got < 0) {
-        free(raw);
-        return false;
-    }
-    raw[got] = '\0';
-
+    Buf line;
+    buf_init(&line);
     Arena a;
     arena_init(&a, 16384u);
-    size_t pos = 0;
-    if (start_off > 0) {
-        while (pos < (size_t)got && raw[pos] != '\n') pos++;
-        if (pos < (size_t)got) pos++;
-    }
 
-    while (pos < (size_t)got) {
-        size_t nl = pos;
-        while (nl < (size_t)got && raw[nl] != '\n') nl++;
-        size_t llen = nl - pos;
-        if (llen > 0) {
-            arena_reset(&a);
-            const JsonVal *v = json_parse(raw + pos, llen, &a, NULL);
-            if (v && v->type == JSON_OBJ) {
-                const char *type = json_get_str(v, "type", "");
-                if (strcmp(type, "meta") == 0) {
-                    const char *obj = json_get_str(v, "objective", NULL);
-                    const char *odd = json_get_str(v, "odd_path", NULL);
-                    if (objective && obj_cap > 0 && obj && obj[0]) {
-                        copy_single_line_utf8(objective, obj_cap, obj, strlen(obj));
-                    }
-                    if (odd_path && odd_cap > 0 && odd && odd[0]) {
-                        copy_single_line_utf8(odd_path, odd_cap, odd, strlen(odd));
-                    }
-                    const JsonVal *bpt_v = json_get(v, "bpt");
-                    if (calib && bpt_v && bpt_v->type == JSON_NUM) {
-                        double b = bpt_v->u.num;
-                        if (b >= 2.0 && b <= 5.0) calib->bytes_per_tok = b;
-                    }
-                    if (in_tok_out)     *in_tok_out = (uint64_t)json_get_i64(v, "in_tok", 0);
-                    if (out_tok_out)    *out_tok_out = (uint64_t)json_get_i64(v, "out_tok", 0);
-                    if (goal_iters_out) *goal_iters_out = (uint32_t)json_get_i64(v, "goal_iters", 0);
-                } else if (strcmp(type, "turn") == 0) {
-                    int64_t tid = json_get_i64(v, "turn_id", 0);
-                    int64_t role_i = json_get_i64(v, "role", (int64_t)TURN_USER);
-                    bool pinned = json_get_bool(v, "pinned", false);
-                    uint64_t bid = (uint64_t)json_get_i64(v, "blob_id", 0);
-                    const char *content = json_get_str(v, "content", "");
-                    const char *summary = json_get_str(v, "summary", "");
-                    const char *tcid = json_get_str(v, "tool_call_id", "");
-                    const char *tname = json_get_str(v, "tool_name", "");
-                    const char *tcs = json_get_str(v, "tool_calls", "");
-                    TurnRole r = (role_i == TURN_ASSISTANT) ? TURN_ASSISTANT :
-                                 (role_i == TURN_TOOL) ? TURN_TOOL : TURN_USER;
-                    if (turns_push(turns, r, content, summary, pinned, bid,
-                                   tcid[0] ? tcid : NULL,
-                                   tname[0] ? tname : NULL,
-                                   tcs[0] ? tcs : NULL) && tid > 0) {
-                        turns->items[turns->len - 1u].turn_id = (uint32_t)tid;
-                        if ((uint32_t)tid >= turns->next_id) turns->next_id = (uint32_t)tid + 1u;
-                    }
-                } else if (strcmp(type, "roll") == 0) {
-                    turns_retain_pinned(turns);
-                    const char *sum = json_get_str(v, "summary", "");
-                    if (sum && sum[0]) {
-                        turns_push(turns, TURN_USER, sum, sum, false, 0, NULL, NULL, NULL);
-                    }
+    bool skip_first = (start_off > 0);
+    uint64_t off = start_off;
+    uint64_t end_off = start_off + (uint64_t)load_sz;
+    bool read_ok = true;
+
+    while (off < end_off) {
+        size_t want = (size_t)((end_off - off) > (uint64_t)CHUNK_SZ ? (uint64_t)CHUNK_SZ : (end_off - off));
+        ssize_t got = pread_all_fd(sess->fd, chunk, want, off);
+        if (got < 0) { read_ok = false; break; }
+        if (got == 0) break;
+        off += (uint64_t)got;
+
+        size_t p = 0;
+        while (p < (size_t)got) {
+            const char *nl = (const char *)memchr(chunk + p, '\n', (size_t)got - p);
+            size_t seg = nl ? (size_t)(nl - (chunk + p)) : ((size_t)got - p);
+            if (!skip_first && seg > 0) {
+                if (!buf_append(&line, chunk + p, seg)) { read_ok = false; break; }
+            }
+            if (nl) {
+                if (skip_first) {
+                    skip_first = false;
+                } else if (line.len > 0) {
+                    session_load_apply_line(line.data, line.len, &a, turns,
+                                            objective, obj_cap, odd_path, odd_cap,
+                                            calib, in_tok_out, out_tok_out, goal_iters_out);
+                    buf_clear(&line);
                 }
+                p += seg + 1u;
+            } else {
+                p += seg;
             }
         }
-        pos = (nl < (size_t)got) ? (nl + 1u) : (size_t)got;
+        if (!read_ok) break;
+    }
+    if (read_ok && !skip_first && line.len > 0) {
+        session_load_apply_line(line.data, line.len, &a, turns,
+                                objective, obj_cap, odd_path, odd_cap,
+                                calib, in_tok_out, out_tok_out, goal_iters_out);
     }
 
+    (void)flock(sess->fd, LOCK_UN);
     arena_free(&a);
-    free(raw);
-    return true;
+    buf_free(&line);
+    free(chunk);
+    return read_ok;
 }
 
 bool session_last_unanswered_user(const Session *sess, char *out, size_t out_cap) {
@@ -729,6 +760,20 @@ static int reg_lock_open(int zfd) {
     return lfd;
 }
 
+static int reg_lock_open_sh(int zfd) {
+    int lfd = openat(zfd, "sessions.lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd < 0) return -1;
+    struct stat st;
+    if (fstat(lfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(lfd);
+        return -1;
+    }
+    while (flock(lfd, LOCK_SH) != 0) {
+        if (errno != EINTR) { close(lfd); return -1; }
+    }
+    return lfd;
+}
+
 static int cmp_sess_desc(const void *a, const void *b) {
     const SessionMetaRec *ra = (const SessionMetaRec *)a;
     const SessionMetaRec *rb = (const SessionMetaRec *)b;
@@ -757,8 +802,10 @@ bool session_reg_list(const char *home_dir, const char *cwd_filter, const char *
     if (zfd < 0) return (zerr == ENOENT);
     SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
     if (!all) { close(zfd); return false; }
+    int lfd = reg_lock_open_sh(zfd);
     size_t n = 0;
     bool ok = reg_read_locked(zfd, all, &n);
+    if (lfd >= 0) close(lfd);
     close(zfd);
     if (!ok) { free(all); return false; }
     if (n > 1u) qsort(all, n, sizeof(SessionMetaRec), cmp_sess_desc);
@@ -780,8 +827,10 @@ bool session_reg_get(const char *home_dir, const char *id, SessionMetaRec *out) 
     if (zfd < 0) return false;
     SessionMetaRec *all = (SessionMetaRec *)calloc(SESS_MAX_RECS, sizeof(SessionMetaRec));
     if (!all) { close(zfd); return false; }
+    int lfd = reg_lock_open_sh(zfd);
     size_t n = 0;
     bool ok = reg_read_locked(zfd, all, &n);
+    if (lfd >= 0) close(lfd);
     close(zfd);
     bool found = false;
     if (ok) {

@@ -711,6 +711,8 @@ static void stress_w4_multichat_crash_safety(const char *root) {
     snprintf(mstore, sizeof(mstore), "%s/w4_store", root);
     S_CHECK(mkdir_p(mhome) && mkdir_p(mstore), "mkdir w4 dirs");
 
+    fflush(stdout);
+    fflush(stderr);
     uint64_t t0 = now_mono_ns();
     pid_t pids[16];
     int np = 0;
@@ -723,22 +725,41 @@ static void stress_w4_multichat_crash_safety(const char *root) {
                 char title[64];
                 snprintf(title, sizeof(title), "P%d Chat %d", p, i);
                 SessionMetaRec rec;
-                if (!session_reg_create(mhome, root, mstore, title, "openai", "gpt-5", &rec)) _exit(30);
-                if (!session_reg_touch(mhome, rec.id, NULL, NULL, NULL, NULL, NULL, 2u)) _exit(31);
-                if ((i % 3) == 0 && !session_reg_pin(mhome, rec.id, true)) _exit(32);
+                if (!session_reg_create(mhome, root, mstore, title, "openai", "gpt-5", &rec)) {
+                    fprintf(stderr, "  [W4] reg proc %d iter %d create failed errno=%d\n", p, i, errno);
+                    _exit(30);
+                }
+                if (!session_reg_touch(mhome, rec.id, NULL, NULL, NULL, NULL, NULL, 2u)) {
+                    fprintf(stderr, "  [W4] reg proc %d iter %d touch failed errno=%d\n", p, i, errno);
+                    _exit(31);
+                }
+                if ((i % 3) == 0 && !session_reg_pin(mhome, rec.id, true)) {
+                    fprintf(stderr, "  [W4] reg proc %d iter %d pin failed errno=%d\n", p, i, errno);
+                    _exit(32);
+                }
                 if ((i % 2) == 0) {
                     char nt[64];
                     snprintf(nt, sizeof(nt), "Renamed P%d-%d", p, i);
-                    if (!session_reg_rename(mhome, rec.id, nt)) _exit(33);
+                    if (!session_reg_rename(mhome, rec.id, nt)) {
+                        fprintf(stderr, "  [W4] reg proc %d iter %d rename failed errno=%d\n", p, i, errno);
+                        _exit(33);
+                    }
                 }
-                if ((i % 5) == 0 && !session_reg_delete(mhome, rec.id, mstore)) _exit(34);
+                if ((i % 5) == 0 && !session_reg_delete(mhome, rec.id, mstore)) {
+                    fprintf(stderr, "  [W4] reg proc %d iter %d delete failed errno=%d\n", p, i, errno);
+                    _exit(34);
+                }
                 SessionMetaRec tmp_l[16];
                 size_t nc = 0;
-                if (!session_reg_list(mhome, root, NULL, tmp_l, 16u, &nc)) _exit(35);
+                if (!session_reg_list(mhome, root, NULL, tmp_l, 16u, &nc)) {
+                    fprintf(stderr, "  [W4] reg proc %d iter %d list failed errno=%d\n", p, i, errno);
+                    _exit(35);
+                }
             }
             _exit(0);
         }
         if (pid > 0) pids[np++] = pid;
+        else fprintf(stderr, "  [W4] fork reg proc %d failed errno=%d\n", p, errno);
     }
 
     /* 4 processes concurrently appending JSONL turns to the SAME shared chat */
@@ -746,17 +767,24 @@ static void stress_w4_multichat_crash_safety(const char *root) {
         pid_t pid = fork();
         if (pid == 0) {
             Session s;
-            if (!session_open_chat(&s, mstore, "c_shared_storm")) _exit(40);
+            if (!session_open_chat(&s, mstore, "c_shared_storm")) {
+                fprintf(stderr, "  [W4] writer %d open failed errno=%d\n", w, errno);
+                _exit(40);
+            }
             for (int i = 0; i < TURNS_PER; i++) {
                 char txt[128];
                 snprintf(txt, sizeof(txt), "Shared turn from proc %d seq %d", w, i);
                 TurnMsg tm = { .turn_id = (uint32_t)(w * 1000 + i + 1), .role = TURN_USER, .content = txt };
-                if (!session_append_turn(&s, &tm)) _exit(41);
+                if (!session_append_turn(&s, &tm)) {
+                    fprintf(stderr, "  [W4] writer %d iter %d append failed errno=%d\n", w, i, errno);
+                    _exit(41);
+                }
             }
             session_close(&s);
             _exit(0);
         }
         if (pid > 0) pids[np++] = pid;
+        else fprintf(stderr, "  [W4] fork writer %d failed errno=%d\n", w, errno);
     }
 
     bool ok = true;
@@ -764,10 +792,15 @@ static void stress_w4_multichat_crash_safety(const char *root) {
     for (int i = 0; i < np; i++) {
         int st = 0;
         while (waitpid(pids[i], &st, 0) < 0 && errno == EINTR) {}
-        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "  [W4] child[%d] failed: exited=%d code=%d sig=%d\n",
+                    i, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                    WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            bad++;
+        }
     }
     uint64_t dt_ms = (now_mono_ns() - t0) / 1000000ULL;
-    S_ASSERT(bad == 0, "all concurrent multi-chat registry & session processes exited 0");
+    S_ASSERT(np == N_PROCS + 4 && bad == 0, "all concurrent multi-chat registry & session processes exited 0");
 
     /* Verify sessions.idx integrity & permissions */
     char idxp[600];
@@ -787,7 +820,8 @@ static void stress_w4_multichat_crash_safety(const char *root) {
     S_CHECK(session_open_chat(&sh, mstore, "c_shared_storm"), "reopen shared chat");
     TurnList tl; turns_init(&tl);
     S_ASSERT(session_load(&sh, &tl, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL), "load shared chat");
-    S_ASSERT(tl.len == (size_t)(4 * TURNS_PER), "zero lost/corrupted turns in 4-proc concurrent JSONL");
+    size_t loaded_turns = tl.len;
+    S_ASSERT(loaded_turns == (size_t)(4 * TURNS_PER), "zero lost/corrupted turns in 4-proc concurrent JSONL");
     turns_free(&tl);
     /* Inject simulated SIGKILL torn tail (no trailing \n) */
     const char *torn = "{\"type\":\"turn\",\"turn_id\":99999,\"content\":\"PARTIAL_CRASH_NO_NL";
@@ -803,8 +837,8 @@ static void stress_w4_multichat_crash_safety(const char *root) {
 
     int fd1 = count_open_fds();
     S_ASSERT(fd1 == fd0, "zero FD leaks in multi-chat torture");
-    printf("  W4 %s: %zu/%zu registry chats intact (0600), %d/%d concurrent JSONL turns + torn-tail recovery in %llums | FDs %d->%d\n",
-           ok ? "PASS" : "FAIL", n_surv, exp_surv, 4 * TURNS_PER, 4 * TURNS_PER, (unsigned long long)dt_ms, fd0, fd1);
+    printf("  W4 %s: %zu/%zu registry chats intact (0600), %zu/%d concurrent JSONL turns + torn-tail recovery in %llums | FDs %d->%d\n",
+           ok ? "PASS" : "FAIL", n_surv, exp_surv, loaded_turns, 4 * TURNS_PER, (unsigned long long)dt_ms, fd0, fd1);
     if (ok) g_pass++;
 }
 
