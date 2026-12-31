@@ -11,6 +11,7 @@ FROM_SOURCE="${ZAIQ_FROM_SOURCE:-0}"
 PREFIX="${PREFIX:-$HOME/.local}"
 BINDIR="$PREFIX/bin"
 INSTALL_BROWSER="${ZAIQ_INSTALL_BROWSER:-1}"
+INSTALL_DESKTOP="${ZAIQ_INSTALL_DESKTOP:-1}"
 
 log()  { printf 'zaiq-install: %s\n' "$*"; }
 fail() { printf 'zaiq-install: error: %s\n' "$*" >&2; exit 1; }
@@ -19,6 +20,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-browser)   INSTALL_BROWSER="0" ;;
     --with-browser) INSTALL_BROWSER="1" ;;
+    --no-desktop)   INSTALL_DESKTOP="0" ;;
+    --with-desktop) INSTALL_DESKTOP="1" ;;
     --from-source)  FROM_SOURCE="1" ;;
     --version)
       shift
@@ -30,7 +33,7 @@ while [ "$#" -gt 0 ]; do
       [ -n "$REQ_VERSION" ] || fail "--version requires a non-empty SemVer value (e.g. v1.9.0)"
       ;;
     *)
-      fail "unknown argument '$1' (supported: --version <vX.Y.Z>, --from-source, --no-browser, --with-browser)"
+      fail "unknown argument '$1' (supported: --version <vX.Y.Z>, --from-source, --no-browser, --with-browser, --no-desktop, --with-desktop)"
       ;;
   esac
   shift
@@ -142,6 +145,17 @@ if [ "$FROM_SOURCE" != "1" ] && [ "$REF" = "main" ] && [ -n "$OS_TAG" ] && [ -n 
               chmod 0755 "$STAGE_BIN"
               mv -f "$STAGE_BIN" "$BINDIR/zaiq"
               STAGE_BIN=""
+              # Install optional native Linux GTK3/WebKitGTK window helper if present in archive
+              if [ "$OS_TAG" = "linux" ] && [ "$INSTALL_DESKTOP" = "1" ]; then
+                if tar -xzf "$ARCHIVE_PATH" -C "$WORK_DIR/prebuilt" zaiq-window 2>/dev/null \
+                   && [ -f "$WORK_DIR/prebuilt/zaiq-window" ] && [ ! -L "$WORK_DIR/prebuilt/zaiq-window" ]; then
+                  STAGE_BIN="$(mktemp "$BINDIR/.zaiq-window.tmp.XXXXXX")"
+                  cp "$WORK_DIR/prebuilt/zaiq-window" "$STAGE_BIN"
+                  chmod 0755 "$STAGE_BIN"
+                  mv -f "$STAGE_BIN" "$BINDIR/zaiq-window"
+                  STAGE_BIN=""
+                fi
+              fi
               INSTALLED_PREBUILT="1"
               log "verified SHA-256 and installed prebuilt binary (${OS_TAG}-${ARCH_TAG})"
             else
@@ -209,6 +223,9 @@ if [ "$INSTALLED_PREBUILT" != "1" ]; then
   else
     make -C "$SRC_DIR" CC="$CC_BIN" >/dev/null
   fi
+  if [ "$OS_TAG" = "linux" ] && [ "$INSTALL_DESKTOP" = "1" ]; then
+    make -C "$SRC_DIR" WIN_CC="$CC_BIN" desktop-window >/dev/null 2>&1 || true
+  fi
 
   log "installing to $BINDIR/zaiq..."
   make -C "$SRC_DIR" install PREFIX="$PREFIX" >/dev/null
@@ -216,6 +233,65 @@ fi
 
 VER="$("$BINDIR/zaiq" --version)"
 log "installed $VER -> $BINDIR/zaiq"
+
+if [ "$INSTALL_DESKTOP" = "1" ]; then
+  if [ "$OS_TAG" = "linux" ]; then
+    if "$BINDIR/zaiq" app --install-desktop >/dev/null 2>&1; then
+      log "desktop launcher & Memory Ribbon Fold icon installed (use --no-desktop to skip)"
+    fi
+  elif [ "$OS_TAG" = "darwin" ] && [ -f "${SUMS_FILE:-}" ] && [ -n "${DL_BASE:-}" ]; then
+    APP_MATCH="$(tr -d '\r' < "$SUMS_FILE" | LC_ALL=C awk -v req="$REQ_VERSION" '
+      NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+        f = $2
+        if (index(f, "/") || index(f, "..")) next
+        if (req != "") {
+          if (f == "ZaiQ-" req "-universal.app.tar.gz") { print tolower($1) " " f; exit }
+        } else if (f ~ /^ZaiQ-v[0-9A-Za-z._+-]+-universal\.app\.tar\.gz$/) {
+          print tolower($1) " " f; exit
+        }
+      }')"
+    if [ -n "$APP_MATCH" ]; then
+      APP_SHA="$(printf '%s\n' "$APP_MATCH" | LC_ALL=C awk '{print $1}')"
+      APP_ASSET="$(printf '%s\n' "$APP_MATCH" | LC_ALL=C awk '{print $2}')"
+      APP_ARC="$WORK_DIR/$APP_ASSET"
+      log "downloading macOS desktop bundle $APP_ASSET..."
+      if curl -fsSL --proto '=https' --max-time 120 "$DL_BASE/$APP_ASSET" -o "$APP_ARC"; then
+        APP_ACTUAL="$(sha256_file "$APP_ARC" || true)"
+        if [ -n "$APP_ACTUAL" ] && [ "$APP_ACTUAL" != "$APP_SHA" ]; then
+          fail "SHA-256 mismatch for $APP_ASSET (expected $APP_SHA, got $APP_ACTUAL)"
+        elif [ -n "$APP_ACTUAL" ]; then
+          # Verify archive entries strictly live inside ZaiQ.app/ with no traversal, empty archives, or symlinks/hardlinks
+          if tar -tzf "$APP_ARC" | LC_ALL=C awk '
+            { n++ }
+            /^\// || /\.\./ || $0 !~ /^ZaiQ\.app(\/|$)/ { bad = 1; exit }
+            END { exit (bad || n == 0) ? 1 : 0 }
+          ' && tar -tvzf "$APP_ARC" | LC_ALL=C awk '
+            { n++ }
+            $0 !~ /^[-d]/ { bad = 1; exit }
+            END { exit (bad || n == 0) ? 1 : 0 }
+          '; then
+            APP_DEST="/Applications"
+            if [ ! -w "$APP_DEST" ]; then
+              APP_DEST="$HOME/Applications"
+              mkdir -p "$APP_DEST"
+            fi
+            rm -rf "$WORK_DIR/macapp"
+            mkdir -p "$WORK_DIR/macapp"
+            if tar -xzf "$APP_ARC" -C "$WORK_DIR/macapp" && [ -d "$WORK_DIR/macapp/ZaiQ.app" ] && [ ! -L "$WORK_DIR/macapp/ZaiQ.app" ]; then
+              rm -rf "$APP_DEST/ZaiQ.app"
+              mv "$WORK_DIR/macapp/ZaiQ.app" "$APP_DEST/ZaiQ.app"
+              log "installed native macOS app -> $APP_DEST/ZaiQ.app (verified SHA-256, zero quarantine)"
+            else
+              log "warning: failed extracting $APP_ASSET into $APP_DEST/ZaiQ.app (CLI install succeeded)"
+            fi
+          else
+            log "warning: skipped $APP_ASSET (failed archive structure/symlink safety check)"
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
 
 if [ "$INSTALL_BROWSER" = "1" ]; then
   if [ -x "$BINDIR/lightpanda" ] || command -v lightpanda >/dev/null 2>&1; then

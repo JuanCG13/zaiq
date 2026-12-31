@@ -31,9 +31,18 @@ bool        desktop_server_copy_launch_code(DesktopServer *srv, char *out, size_
 
 /* Launch native frameless OS window using ONLY the single-use launch code (/#code=...) — never the permanent Bearer token! */
 bool desktop_launch_window(uint16_t port, const char *launch_code);
+bool desktop_launch_window_ex(uint16_t port, const char *launch_code, const char *self_exe);
+bool desktop_launch_window_tracked(uint16_t port, const char *launch_code, const char *self_exe,
+                                   pid_t *out_win_pid);
 
-/* Block until cancel_flag triggers or server is stopped (used by `zaiq app`). */
+/* Install / uninstall OS desktop launcher + embedded Memory Ribbon Fold SVG icon (zero sudo, user XDG paths on Linux). */
+bool desktop_install_os_entry(const char *home_dir, const char *self_exe,
+                              char *msg_out, size_t msg_cap);
+bool desktop_uninstall_os_entry(const char *home_dir, char *msg_out, size_t msg_cap);
+
+/* Block until cancel_flag triggers, tracked native window exits, or server is stopped (used by `zaiq app`). */
 void desktop_server_wait(DesktopServer *srv, volatile sig_atomic_t *cancel_flag);
+void desktop_server_wait_window(DesktopServer *srv, volatile sig_atomic_t *cancel_flag, pid_t win_pid);
 
 /* Cleanly stop server, reap active child process groups, join all threads, wipe auth secrets, free memory. */
 void desktop_server_stop(DesktopServer *srv);

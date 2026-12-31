@@ -848,6 +848,8 @@ static void stress_w4_multichat_crash_safety(const char *root) {
 typedef struct {
     uint16_t     port;
     const char  *tok;
+    const char  *ws1;
+    const char  *ws2;
     int          iters;
     _Atomic int *ok_200;
     _Atomic int *backpressure_503;
@@ -869,7 +871,7 @@ static void *w5_api_load_thread(void *arg) {
         const char *path = NULL;
         bool is_post = false;
         const char *body = "";
-        switch (i % 8) {
+        switch (i % 9) {
             case 0: path = "/api/state"; break;
             case 1: path = "/api/chats"; break;
             case 2: path = "/api/memory?q=Storm&scope=project"; break;
@@ -877,6 +879,7 @@ static void *w5_api_load_thread(void *arg) {
             case 4: path = "/api/graph"; break;
             case 5: path = "/api/crons"; break;
             case 6: path = "/api/odd"; break;
+            case 7: path = "/api/workspaces"; break;
             default: path = "/api/config"; is_post = true; body = "{\"provider\":\"openai\",\"model\":\"gpt-5\"}"; break;
         }
         int rl;
@@ -989,7 +992,7 @@ static void *w5_chaos_thread(void *arg) {
 static void *w5_send_cancel_race_thread(void *arg) {
     StormCtx *c = (StormCtx *)arg;
     Buf resp; buf_init(&resp);
-    char sreq[512], creq[512];
+    char sreq[512], creq[512], wreq1[1024], wreq2[1024];
     const char *sb = "{\"prompt\":\"storm_run\"}";
     int sl = snprintf(sreq, sizeof(sreq),
                       "POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
@@ -997,8 +1000,23 @@ static void *w5_send_cancel_race_thread(void *arg) {
     int cl = snprintf(creq, sizeof(creq),
                       "POST /api/chat/cancel HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
                       (unsigned)c->port, c->tok);
+    char wb1[600], wb2[600];
+    snprintf(wb1, sizeof(wb1), "{\"path\":\"%s\"}", c->ws1);
+    snprintf(wb2, sizeof(wb2), "{\"path\":\"%s\"}", c->ws2);
+    int wl1 = snprintf(wreq1, sizeof(wreq1),
+                       "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                       (unsigned)c->port, c->tok, strlen(wb1), wb1);
+    int wl2 = snprintf(wreq2, sizeof(wreq2),
+                       "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                       (unsigned)c->port, c->tok, strlen(wb2), wb2);
     for (int i = 0; i < c->iters; i++) {
-        int code = raw_http_req(c->port, (i & 1) ? creq : sreq, (size_t)((i & 1) ? cl : sl), &resp, false);
+        const char *rq = sreq;
+        int rl = sl;
+        int m = i % 4;
+        if (m == 1) { rq = creq; rl = cl; }
+        else if (m == 2) { rq = wreq2; rl = wl2; }
+        else if (m == 3) { rq = wreq1; rl = wl1; }
+        int code = raw_http_req(c->port, rq, (size_t)rl, &resp, false);
         if (code == 200) atomic_fetch_add(c->race_200, 1);
         else if (code == 409) atomic_fetch_add(c->race_409, 1);
         else if (code == 503) atomic_fetch_add(c->backpressure_503, 1);
@@ -1047,27 +1065,33 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
            N_API_T * API_IT + N_SSE_T * SSE_IT + N_CH_T * CH_IT + N_RC_T * RC_IT + N_SL_T);
     int fd0 = count_open_fds();
 
-    char dhome[512], dwork[512], dstore[560], mbin[560], sf[560];
+    char dhome[512], dwork[512], dstore[560], dwork2[512], dstore2[560], mbin[560], sf[560];
     snprintf(dhome, sizeof(dhome), "%s/w5_home", root);
     snprintf(dwork, sizeof(dwork), "%s/w5_work", root);
     snprintf(dstore, sizeof(dstore), "%s/w5_work/.zaiq", root);
+    snprintf(dwork2, sizeof(dwork2), "%s/w5_work2", root);
+    snprintf(dstore2, sizeof(dstore2), "%s/w5_work2/.zaiq", root);
     snprintf(mbin, sizeof(mbin), "%s/w5_mock.sh", root);
-    S_CHECK(mkdir_p(dhome) && mkdir_p(dstore), "mkdir w5 dirs");
+    S_CHECK(mkdir_p(dhome) && mkdir_p(dstore) && mkdir_p(dstore2), "mkdir w5 dirs");
     S_CHECK(atomic_write_file_mode(mbin, "#!/bin/sh\necho \"MOCK_OK\"\n", 25u, 0755), "write mock exe");
 
-    /* Seed Memory + CodeGraph + Chat so every API returns real data */
+    /* Seed Memory + CodeGraph + Chat in BOTH workspaces so live workspace-switching under TSan always serves real data */
     {
-        Store st;
-        S_CHECK(store_open(&st, dstore), "seed w5 store");
-        S_CHECK(store_mem_put(&st, MEM_KIND_DECISION, "storm/key", "Storm Seed", "Enterprise payload", NULL, true) == 1u, "seed M1");
-        store_close(&st);
-        snprintf(sf, sizeof(sf), "%s/sample.c", dwork);
-        S_CHECK(atomic_write_file(sf, "int storm_a(void){return 1;}\nint storm_b(void){return storm_a();}\n", 66u), "seed sample.c");
-        CodeGraph cg; codegraph_init(&cg);
-        S_CHECK(codegraph_build(&cg, dwork, dstore, false, NULL, NULL, NULL, 0), "seed w5 codegraph");
-        codegraph_close(&cg);
-        SessionMetaRec r0;
-        S_CHECK(session_reg_create(dhome, dwork, dstore, "Storm Chat", "openai", "gpt-5", &r0), "seed w5 chat");
+        const char *ws_dirs[2] = { dwork, dwork2 };
+        const char *ws_stores[2] = { dstore, dstore2 };
+        for (int wi = 0; wi < 2; wi++) {
+            Store st;
+            S_CHECK(store_open(&st, ws_stores[wi]), "seed w5 store");
+            S_CHECK(store_mem_put(&st, MEM_KIND_DECISION, "storm/key", "Storm Seed", "Enterprise payload", NULL, true) == 1u, "seed M1");
+            store_close(&st);
+            snprintf(sf, sizeof(sf), "%s/sample.c", ws_dirs[wi]);
+            S_CHECK(atomic_write_file(sf, "int storm_a(void){return 1;}\nint storm_b(void){return storm_a();}\n", 66u), "seed sample.c");
+            CodeGraph cg; codegraph_init(&cg);
+            S_CHECK(codegraph_build(&cg, ws_dirs[wi], ws_stores[wi], false, NULL, NULL, NULL, 0), "seed w5 codegraph");
+            codegraph_close(&cg);
+            SessionMetaRec r0;
+            S_CHECK(session_reg_create(dhome, ws_dirs[wi], ws_stores[wi], "Storm Chat", "openai", "gpt-5", &r0), "seed w5 chat");
+        }
     }
 
     DesktopCfg dcfg;
@@ -1122,7 +1146,7 @@ static void stress_w5_desktop_http_sse_storm(const char *root) {
     }
     for (int i = 0; i < N_RC_T; i++) {
         ctxs[nt] = (StormCtx){
-            .port = port, .tok = tok, .iters = RC_IT,
+            .port = port, .tok = tok, .ws1 = dwork, .ws2 = dwork2, .iters = RC_IT,
             .backpressure_503 = &bp_503, .unexpected_err = &unexp, .race_200 = &rc_200, .race_409 = &rc_409
         };
         started[nt] = (core_thread_create(&tids[nt], w5_send_cancel_race_thread, &ctxs[nt]) == 0);

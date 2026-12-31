@@ -734,7 +734,7 @@ static void print_usage(void) {
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
-        "  zaiq app [--port P] [--no-open] [--dir D] [--ro] Launch ZaiQ Desktop App (127.0.0.1)\n"
+        "  zaiq app [--port P] [--no-open] [--cwd D] [--dir D] [--ro] [--install-desktop|--uninstall-desktop]\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
         "  zaiq auth [status|set|search|clear|openai-device] Configure API keys, search keys, or OpenAI login\n"
@@ -7114,13 +7114,18 @@ static int cmd_app(int argc, char **argv, const char *self_exe) {
     DesktopCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.store_dir = ".zaiq";
-    (void)self_exe;
+    cfg.self_exe = self_exe;
+    bool do_install = false, do_uninstall = false;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: zaiq app [--port P] [--no-open] [--dir D] [--cwd DIR] [--ro]");
+            puts("usage: zaiq app [--port P] [--no-open] [--dir D] [--cwd DIR] [--ro] [--install-desktop] [--uninstall-desktop]");
             return 0;
         }
-        if (strcmp(argv[i], "--port") == 0) {
+        if (strcmp(argv[i], "--install-desktop") == 0) {
+            do_install = true;
+        } else if (strcmp(argv[i], "--uninstall-desktop") == 0) {
+            do_uninstall = true;
+        } else if (strcmp(argv[i], "--port") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "error: --port requires a value\n"); return 2; }
             int p = atoi(argv[++i]);
             if (p < 0 || p > 65535) { fprintf(stderr, "error: invalid port\n"); return 2; }
@@ -7139,6 +7144,15 @@ static int cmd_app(int argc, char **argv, const char *self_exe) {
             fprintf(stderr, "error: unknown flag '%s' (try zaiq app --help)\n", argv[i]);
             return 2;
         }
+    }
+
+    if (do_install || do_uninstall) {
+        char msg[512] = {0};
+        bool ok = do_install
+            ? desktop_install_os_entry(NULL, self_exe, msg, sizeof(msg))
+            : desktop_uninstall_os_entry(NULL, msg, sizeof(msg));
+        if (msg[0]) fprintf(ok ? stdout : stderr, "%s\n", msg);
+        return ok ? 0 : 1;
     }
 
     struct sigaction sa;
@@ -7161,12 +7175,13 @@ static int cmd_app(int argc, char **argv, const char *self_exe) {
     printf("Security: loopback-only · one-time 256-bit launch code -> Bearer auth · strict Host/Origin guards · Ctrl+C to stop\n");
     fflush(stdout);
 
+    pid_t win_pid = -1;
     if (!cfg.no_open && lcode[0]) {
-        (void)desktop_launch_window(port, lcode);
+        (void)desktop_launch_window_tracked(port, lcode, self_exe, &win_pid);
     }
     wipe_bytes(lcode, sizeof(lcode));
 
-    desktop_server_wait(srv, &g_cancel);
+    desktop_server_wait_window(srv, &g_cancel, win_pid);
     desktop_server_stop(srv);
     return 0;
 }

@@ -5243,6 +5243,171 @@ static void test_multichat_and_desktop(void) {
     CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"strict\"") != NULL,
           "GET /api/odd reflects updated strict mode");
 
+    /* S45: Workspace Switcher API, recent 0600 persistence, validation, and XDG desktop entry installer */
+    {
+        snprintf(req, sizeof(req),
+                 "GET /api/workspaces HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+              strstr(resp.data, "\"workspaces\":[") != NULL &&
+              strstr(resp.data, "\"active\":true") != NULL,
+              "S45: GET /api/workspaces lists active workspace");
+
+        const char *bad_ws = "{\"path\":\"relative/path\"}";
+        snprintf(req, sizeof(req),
+                 "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad_ws), bad_ws);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400,
+              "S45: POST /api/workspace/select rejects relative path with 400");
+
+        char repo2[512];
+        snprintf(repo2, sizeof(repo2), "%s/repo_alt", tmp);
+        CHECK(mkdir_p(repo2), "create second workspace dir for S45 switch test");
+        char ws_body[640];
+        snprintf(ws_body, sizeof(ws_body), "{\"path\":\"%s\"}", repo2);
+        snprintf(req, sizeof(req),
+                 "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(ws_body), ws_body);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+              strstr(resp.data, "\"cwd_short\":\"repo_alt\"") != NULL,
+              "S45: POST /api/workspace/select switches active workspace cleanly");
+
+        snprintf(req, sizeof(req),
+                 "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+              strstr(resp.data, "\"cwd_short\":\"repo_alt\"") != NULL,
+              "S45: GET /api/state reflects switched workspace");
+
+        char ws_json[512];
+        snprintf(ws_json, sizeof(ws_json), "%s/.zaiq/workspaces.json", home);
+        struct stat wst;
+        CHECK(stat(ws_json, &wst) == 0 && (wst.st_mode & 0777u) == 0600u,
+              "S45: ~/.zaiq/workspaces.json persisted with 0600 permissions");
+
+        /* S45-B5c: symlinked workspaces.json MUST fail closed with zero writes to target */
+        {
+            char ws_victim[512];
+            snprintf(ws_victim, sizeof(ws_victim), "%s/ws_sym_victim.txt", tmp);
+            CHECK(atomic_write_file(ws_victim, "keep", 4u), "seed ws symlink victim");
+            CHECK(unlink(ws_json) == 0 && symlink(ws_victim, ws_json) == 0, "plant symlink at workspaces.json");
+            snprintf(ws_body, sizeof(ws_body), "{\"path\":\"%s\"}", repo);
+            snprintf(req, sizeof(req),
+                     "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(ws_body), ws_body);
+            CHECK(raw_loopback_http(port, req, &resp, false) == 200,
+                  "S45: switch back to primary workspace succeeds");
+            Buf vb; buf_init(&vb);
+            CHECK(read_file_all(ws_victim, &vb, 1024u, NULL) && vb.len == 4u && memcmp(vb.data, "keep", 4u) == 0,
+                  "S45-B5c: symlinked workspaces.json writes zero bytes to symlink target");
+            buf_free(&vb);
+            CHECK(unlink(ws_json) == 0, "remove workspaces.json symlink");
+        }
+
+        /* S45: POST /api/workspace/select returns 409 Conflict while an active agent run is executing */
+        {
+            char slow_bin[512], busy_home[512], busy_sdir[560];
+            snprintf(slow_bin, sizeof(slow_bin), "%s/slow_mock.sh", tmp);
+            snprintf(busy_home, sizeof(busy_home), "%s/busy_home", tmp);
+            snprintf(busy_sdir, sizeof(busy_sdir), "%s/busy_store", tmp);
+            CHECK(mkdir_p(busy_home) && mkdir_p(busy_sdir), "mkdir busy test dirs");
+            CHECK(atomic_write_file_mode(slow_bin, "#!/bin/sh\nsleep 3\n", 18u, 0755), "write slow mock exe");
+            DesktopCfg bcfg;
+            memset(&bcfg, 0, sizeof(bcfg));
+            bcfg.cwd = repo;
+            bcfg.store_dir = busy_sdir;
+            bcfg.home_dir = busy_home;
+            bcfg.self_exe = slow_bin;
+            bcfg.no_open = true;
+            DesktopServer *bsrv = desktop_server_start(&bcfg, derr, sizeof(derr));
+            CHECK(bsrv != NULL, "start busy DesktopServer for 409 conflict test");
+            uint16_t bport = desktop_server_port(bsrv);
+            const char *btok = desktop_server_token(bsrv);
+            const char *sb = "{\"prompt\":\"hold_busy\"}";
+            snprintf(req, sizeof(req),
+                     "POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)bport, btok, strlen(sb), sb);
+            CHECK(raw_loopback_http(bport, req, &resp, false) == 200, "start busy chat run");
+            snprintf(ws_body, sizeof(ws_body), "{\"path\":\"%s\"}", repo2);
+            snprintf(req, sizeof(req),
+                     "POST /api/workspace/select HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)bport, btok, strlen(ws_body), ws_body);
+            CHECK(raw_loopback_http(bport, req, &resp, false) == 409,
+                  "S45: POST /api/workspace/select returns 409 Conflict while agent is running");
+            snprintf(req, sizeof(req),
+                     "POST /api/chat/cancel HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+                     (unsigned)bport, btok);
+            (void)raw_loopback_http(bport, req, &resp, false);
+            desktop_server_stop(bsrv);
+        }
+
+#ifndef __APPLE__
+        char dmsg[256] = {0};
+        CHECK(desktop_install_os_entry(home, "/bin/sh", dmsg, sizeof(dmsg)),
+              "S45: desktop_install_os_entry writes XDG .desktop + Memory Ribbon Fold SVG");
+        char dp[512], ip[512];
+        snprintf(dp, sizeof(dp), "%s/.local/share/applications/zaiq.desktop", home);
+        snprintf(ip, sizeof(ip), "%s/.local/share/icons/hicolor/scalable/apps/zaiq.svg", home);
+        Buf db, ib; buf_init(&db); buf_init(&ib);
+        CHECK(read_file_all(dp, &db, 8192u, NULL) && strstr(db.data, "StartupWMClass=zaiq-desktop") != NULL &&
+              read_file_all(ip, &ib, 8192u, NULL) && strstr(ib.data, "#BAE6FD") != NULL && strstr(ib.data, "#60A5FA") != NULL,
+              "S45: installed .desktop has StartupWMClass=zaiq-desktop and SVG has Memory Ribbon Fold");
+        buf_free(&db); buf_free(&ib);
+        CHECK(desktop_uninstall_os_entry(home, dmsg, sizeof(dmsg)) &&
+              access(dp, F_OK) != 0 && access(ip, F_OK) != 0,
+              "S45: desktop_uninstall_os_entry removes XDG .desktop and SVG cleanly");
+
+        /* S45-B5a: reject backslash and % field-code escapes in executable path (both raw & real executable!) */
+        char bad_dir[512], bad_exe[560];
+        snprintf(bad_dir, sizeof(bad_dir), "%s/a\\b%%u", tmp);
+        snprintf(bad_exe, sizeof(bad_exe), "%s/zaiq", bad_dir);
+        CHECK(mkdir_p(bad_dir) && atomic_write_file_mode(bad_exe, "#!/bin/sh\n", 10u, 0755),
+              "seed real executable inside dir containing backslash and %u");
+        CHECK(!desktop_install_os_entry(home, bad_exe, dmsg, sizeof(dmsg)) &&
+              !desktop_install_os_entry(home, "/tmp/bad%f/zaiq", dmsg, sizeof(dmsg)),
+              "S45-B5a: desktop_install_os_entry rejects backslash and % field codes in exe path");
+
+        /* S45-B5b: symlink refusal on leaf AND on parent XDG directory (~/.local/share/applications) */
+        char victim[512];
+        snprintf(victim, sizeof(victim), "%s/sym_victim.txt", tmp);
+        CHECK(atomic_write_file(victim, "keep", 4u), "seed symlink victim");
+        CHECK(symlink(victim, dp) == 0, "plant symlink at zaiq.desktop");
+        CHECK(!desktop_install_os_entry(home, "/bin/sh", dmsg, sizeof(dmsg)),
+              "S45: desktop_install_os_entry refuses to overwrite symlink leaf");
+        unlink(dp);
+
+        char dir_home[512], dir_share[560], dir_apps[600], dir_vic[512], dir_vic_desk[560];
+        snprintf(dir_home, sizeof(dir_home), "%s/symdir_home", tmp);
+        snprintf(dir_share, sizeof(dir_share), "%s/.local/share", dir_home);
+        snprintf(dir_apps, sizeof(dir_apps), "%s/applications", dir_share);
+        snprintf(dir_vic, sizeof(dir_vic), "%s/symdir_victim", tmp);
+        snprintf(dir_vic_desk, sizeof(dir_vic_desk), "%s/zaiq.desktop", dir_vic);
+        CHECK(mkdir_p(dir_share) && mkdir_p(dir_vic) && symlink(dir_vic, dir_apps) == 0,
+              "plant symlink at ~/.local/share/applications");
+        CHECK(!desktop_install_os_entry(dir_home, "/bin/sh", dmsg, sizeof(dmsg)) &&
+              access(dir_vic_desk, F_OK) != 0,
+              "S45-B5b: desktop_install_os_entry refuses symlinked XDG parent directory with zero writes");
+
+        /* S45-B5b: honors absolute XDG_DATA_HOME when home_dir == NULL */
+        {
+            const char *prev_xdg = getenv("XDG_DATA_HOME");
+            char saved_xdg[4096] = {0};
+            if (prev_xdg) snprintf(saved_xdg, sizeof(saved_xdg), "%s", prev_xdg);
+            char custom_xdg[512], xdp[560];
+            snprintf(custom_xdg, sizeof(custom_xdg), "%s/custom_xdg_share", tmp);
+            snprintf(xdp, sizeof(xdp), "%s/applications/zaiq.desktop", custom_xdg);
+            setenv("XDG_DATA_HOME", custom_xdg, 1);
+            CHECK(desktop_install_os_entry(NULL, "/bin/sh", dmsg, sizeof(dmsg)) &&
+                  access(xdp, F_OK) == 0 &&
+                  desktop_uninstall_os_entry(NULL, dmsg, sizeof(dmsg)) &&
+                  access(xdp, F_OK) != 0,
+                  "S45-B5b: desktop_install/uninstall_os_entry honors absolute XDG_DATA_HOME when home_dir is NULL");
+            if (prev_xdg) setenv("XDG_DATA_HOME", saved_xdg, 1);
+            else unsetenv("XDG_DATA_HOME");
+        }
+#endif
+    }
+
     /* SSE stream verification + S38-B1 churn & open-client shutdown safety */
     snprintf(req, sizeof(req),
              "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",

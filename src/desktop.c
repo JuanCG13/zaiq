@@ -100,6 +100,7 @@ struct DesktopServer {
     pthread_t             worker_tid;
     pid_t                 child_pgid;
     _Atomic int           run_cancel;
+    _Atomic int           pick_busy;
     char                  steer_chat_id[64];
 
     ConnSlot              conns[DESKTOP_MAX_CONNS];
@@ -798,8 +799,330 @@ static bool parse_strict_prefixed_id(const char *s, char want_prefix, uint64_t *
 /* ---- Background Chat Turn Runner (Zero post-fork malloc/setenv, O_NOFOLLOW steer, UTF-8 carry) ---- */
 
 typedef struct {
+    char cwd[4096];
+    char store_dir[4096];
+    char project_id[64];
+} DeskWsSnap;
+
+static void desk_ws_snap(DesktopServer *srv, DeskWsSnap *out) {
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&srv->mu);
+    snprintf(out->cwd, sizeof(out->cwd), "%s", srv->cwd);
+    snprintf(out->store_dir, sizeof(out->store_dir), "%s", srv->store_dir);
+    snprintf(out->project_id, sizeof(out->project_id), "%s", srv->project_id);
+    pthread_mutex_unlock(&srv->mu);
+}
+
+static bool desk_is_existing_dir(const char *path) {
+    if (!path || path[0] != '/') return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Walk relative path components under base_fd strictly with O_NOFOLLOW + owner check (zero symlink traversal). */
+static int desk_open_rel_chain_nofollow(int base_fd, const char *rel, bool create, mode_t mode) {
+    if (base_fd < 0 || !rel || !rel[0] || rel[0] == '/') return -1;
+    int cur = fcntl(base_fd, F_DUPFD_CLOEXEC, 0);
+    if (cur < 0) return -1;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t slen = (size_t)(e - p);
+        if (slen == 0 || slen >= NAME_MAX) { close(cur); return -1; }
+        char seg[NAME_MAX + 1];
+        memcpy(seg, p, slen);
+        seg[slen] = '\0';
+        if (strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) { close(cur); return -1; }
+        int next = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && errno == ENOENT && create) {
+            if (mkdirat(cur, seg, mode) != 0 && errno != EEXIST) { close(cur); return -1; }
+            next = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        close(cur);
+        if (next < 0) return -1;
+        struct stat st;
+        if (fstat(next, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+            close(next);
+            return -1;
+        }
+        cur = next;
+        p = e;
+    }
+    return cur;
+}
+
+/* Dirfd-anchored atomic file write with O_NOFOLLOW + symlink leaf refusal + owner check + fsync. */
+static bool desk_atomic_write_dirfd(int dfd, const char *filename, const void *data, size_t len, mode_t mode) {
+    if (dfd < 0 || !filename || !filename[0] || strchr(filename, '/') != NULL) return false;
+    struct stat st;
+    if (fstatat(dfd, filename, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) return false;
+    } else if (errno != ENOENT) {
+        return false;
+    }
+
+    static _Atomic uint64_t s_tmp_seq = 0;
+    char tmp[128];
+    int tfd = -1;
+    for (int attempt = 0; attempt < 16 && tfd < 0; attempt++) {
+        uint64_t seq = atomic_fetch_add(&s_tmp_seq, 1u) + 1u;
+        snprintf(tmp, sizeof(tmp), ".zaiq_tmp_%ld_%llu", (long)getpid(), (unsigned long long)seq);
+        tfd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (tfd < 0 && errno != EEXIST) return false;
+    }
+    if (tfd < 0) return false;
+
+    bool ok = (fchmod(tfd, mode) == 0) &&
+              (len == 0 || write_all_fd(tfd, data, len)) &&
+              (fsync(tfd) == 0);
+    if (close(tfd) != 0) ok = false;
+
+    if (ok) {
+        /* Re-verify destination right before renameat so a concurrent symlink replacement fails closed. */
+        if (fstatat(dfd, filename, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) ok = false;
+        } else if (errno != ENOENT) {
+            ok = false;
+        }
+    }
+    if (ok && renameat(dfd, tmp, dfd, filename) != 0) ok = false;
+    if (!ok) {
+        (void)unlinkat(dfd, tmp, 0);
+        return false;
+    }
+    (void)fsync(dfd);
+    return true;
+}
+
+static size_t desk_ws_load_recent_dirfd(int zfd, char out[][4096], size_t max_out) {
+    if (zfd < 0 || !out || max_out == 0) return 0;
+    int fd = openat(zfd, "workspaces.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        st.st_size <= 0 || st.st_size > 131072) {
+        close(fd);
+        return 0;
+    }
+    char *raw = (char *)malloc((size_t)st.st_size + 1u);
+    if (!raw) { close(fd); return 0; }
+    ssize_t got = pread_all_fd(fd, raw, (size_t)st.st_size, 0);
+    close(fd);
+    if (got <= 0) { free(raw); return 0; }
+    raw[got] = '\0';
+
+    size_t n = 0;
+    Arena a;
+    arena_init(&a, 16384u);
+    const JsonVal *root = json_parse(raw, (size_t)got, &a, NULL);
+    const JsonVal *arr = (root && root->type == JSON_OBJ) ? json_get(root, "recent") : NULL;
+    size_t alen = json_arr_len(arr);
+    for (size_t i = 0; i < alen && n < max_out; i++) {
+        const JsonVal *it = json_arr_get(arr, i);
+        if (!it || it->type != JSON_STR || !it->u.str.ptr || it->u.str.ptr[0] != '/') continue;
+        char rp[PATH_MAX];
+        if (!realpath(it->u.str.ptr, rp) || !desk_is_existing_dir(rp)) continue;
+        bool dup = false;
+        for (size_t j = 0; j < n; j++) {
+            if (strcmp(out[j], rp) == 0) { dup = true; break; }
+        }
+        if (!dup) snprintf(out[n++], 4096u, "%s", rp);
+    }
+    arena_free(&a);
+    free(raw);
+    return n;
+}
+
+static size_t desk_ws_load_recent(const char *home_dir, char out[][4096], size_t max_out) {
+    if (!home_dir || !home_dir[0] || !out || max_out == 0) return 0;
+    char zdir[4096];
+    if (!path_join(zdir, sizeof(zdir), home_dir, ".zaiq")) return 0;
+    int zfd = desk_open_leaf_dir_nofollow(zdir, false, 0700);
+    if (zfd < 0) return 0;
+    struct stat zst;
+    if (fstat(zfd, &zst) != 0 || !S_ISDIR(zst.st_mode) || zst.st_uid != geteuid()) {
+        close(zfd);
+        return 0;
+    }
+    if (flock(zfd, LOCK_SH) != 0) { close(zfd); return 0; }
+    size_t n = desk_ws_load_recent_dirfd(zfd, out, max_out);
+    (void)flock(zfd, LOCK_UN);
+    close(zfd);
+    return n;
+}
+
+static void desk_ws_record_recent(const char *home_dir, const char *cwd_abs) {
+    if (!home_dir || !home_dir[0] || !cwd_abs || cwd_abs[0] != '/') return;
+    char rp[PATH_MAX];
+    if (!realpath(cwd_abs, rp) || !desk_is_existing_dir(rp)) return;
+    char zdir[4096];
+    if (!path_join(zdir, sizeof(zdir), home_dir, ".zaiq")) return;
+    int zfd = desk_open_leaf_dir_nofollow(zdir, true, 0700);
+    if (zfd < 0) return;
+    struct stat zst;
+    if (fstat(zfd, &zst) != 0 || !S_ISDIR(zst.st_mode) || zst.st_uid != geteuid()) {
+        close(zfd);
+        return;
+    }
+    if (flock(zfd, LOCK_EX) != 0) { close(zfd); return; }
+
+    char (*list)[4096] = calloc(16u, sizeof(*list));
+    char (*prev)[4096] = calloc(16u, sizeof(*prev));
+    if (list && prev) {
+        size_t n = 0;
+        snprintf(list[n++], sizeof(list[0]), "%s", rp);
+        size_t pn = desk_ws_load_recent_dirfd(zfd, prev, 16u);
+        for (size_t i = 0; i < pn && n < 16u; i++) {
+            if (strcmp(prev[i], rp) == 0) continue;
+            memcpy(list[n++], prev[i], sizeof(list[0]));
+        }
+        Buf b; buf_init(&b);
+        buf_append_str(&b, "{\"recent\":[");
+        for (size_t i = 0; i < n; i++) {
+            if (i > 0) buf_append_ch(&b, ',');
+            buf_append_json_str(&b, list[i], strlen(list[i]));
+        }
+        buf_append_str(&b, "]}\n");
+        (void)desk_atomic_write_dirfd(zfd, "workspaces.json", b.data, b.len, 0600);
+        buf_free(&b);
+    }
+    free(prev);
+    free(list);
+    (void)flock(zfd, LOCK_UN);
+    close(zfd);
+}
+
+static int desk_pick_folder_native(const char *initial_cwd, volatile sig_atomic_t *stop_sig,
+                                   char *out_path, size_t out_cap) {
+    /* Returns: 1=picked, 0=cancelled, -1=unsupported/no dialog binary */
+    if (!out_path || out_cap < 2u) return -1;
+    out_path[0] = '\0';
+
+    char exe[4096] = {0};
+    char *argv[8];
+    int ac = 0;
+#ifdef __APPLE__
+    if (!core_resolve_exec("/usr/bin/osascript", exe, sizeof(exe)) &&
+        !core_resolve_exec("osascript", exe, sizeof(exe))) {
+        return -1;
+    }
+    argv[ac++] = exe;
+    argv[ac++] = "-e";
+    argv[ac++] = "tell current application to activate";
+    argv[ac++] = "-e";
+    argv[ac++] = "POSIX path of (choose folder with prompt \"Open ZaiQ Workspace\")";
+    argv[ac] = NULL;
+#else
+    if (core_resolve_exec("zenity", exe, sizeof(exe))) {
+        argv[ac++] = exe;
+        argv[ac++] = "--file-selection";
+        argv[ac++] = "--directory";
+        argv[ac++] = "--title=Open ZaiQ Workspace";
+        argv[ac] = NULL;
+    } else if (core_resolve_exec("kdialog", exe, sizeof(exe))) {
+        argv[ac++] = exe;
+        argv[ac++] = "--getexistingdirectory";
+        argv[ac++] = (initial_cwd && initial_cwd[0] == '/') ? (char *)initial_cwd : "/";
+        argv[ac++] = "--title";
+        argv[ac++] = "Open ZaiQ Workspace";
+        argv[ac] = NULL;
+    } else {
+        return -1;
+    }
+#endif
+    (void)initial_cwd;
+
+    int out_p[2] = { -1, -1 };
+    if (!pipe_cloexec(out_p, true)) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) { close(out_p[0]); close(out_p[1]); return -1; }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            if (dn != STDIN_FILENO) (void)dup2(dn, STDIN_FILENO);
+            if (dn != STDERR_FILENO) (void)dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        if (out_p[1] != STDOUT_FILENO) (void)dup2(out_p[1], STDOUT_FILENO);
+        (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        execv(exe, argv);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    close(out_p[1]);
+
+    Buf raw; buf_init(&raw);
+    uint64_t deadline = now_mono_ns() + 120ULL * 1000000000ULL;
+    bool eof = false;
+    while (!eof) {
+        if (cancel_flag_is_set(stop_sig) || now_mono_ns() > deadline) {
+            kill_pgid_safe(pid);
+            break;
+        }
+        struct pollfd pfd = { .fd = out_p[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, 150);
+        if (pr <= 0) continue;
+        char tmp[1024];
+        ssize_t r = read(out_p[0], tmp, sizeof(tmp));
+        if (r > 0) {
+            if (raw.len + (size_t)r < 8192u) (void)buf_append(&raw, tmp, (size_t)r);
+        } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+            eof = true;
+        }
+    }
+    close(out_p[0]);
+    int st = 0;
+    bool reaped = false;
+    uint64_t reap_deadline = now_mono_ns() + 3000000000ULL;
+    while (!reaped) {
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) {
+            reaped = true;
+            break;
+        }
+        if (cancel_flag_is_set(stop_sig) || now_mono_ns() > reap_deadline) {
+            kill_pgid_safe(pid);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            reaped = true;
+            break;
+        }
+        struct pollfd dummy = { .fd = -1, .events = 0 };
+        (void)poll(&dummy, 0, 25);
+    }
+
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || raw.len == 0) {
+        buf_free(&raw);
+        return 0;
+    }
+    while (raw.len > 0 && (raw.data[raw.len - 1u] == '\n' || raw.data[raw.len - 1u] == '\r')) {
+        raw.data[--raw.len] = '\0';
+    }
+    while (raw.len > 1u && raw.data[raw.len - 1u] == '/') {
+        raw.data[--raw.len] = '\0';
+    }
+    char rp[PATH_MAX];
+    int res = 0;
+    if (raw.len > 0 && raw.data[0] == '/' && realpath(raw.data, rp) && desk_is_existing_dir(rp)) {
+        snprintf(out_path, out_cap, "%s", rp);
+        res = 1;
+    }
+    buf_free(&raw);
+    return res;
+}
+
+typedef struct {
     DesktopServer *srv;
     char           chat_id[64];
+    char           cwd[4096];
+    char           store_dir[4096];
     char           prompt[16384];
     char           image_path[4096];
 } ChatRunArgs;
@@ -834,12 +1157,12 @@ static void *chat_worker_thread(void *arg) {
     snprintf(sfname, sizeof(sfname), ".steer_%s", ca->chat_id);
 
     if (!srv->read_only) {
-        int sdfd = desk_open_store_subdir_nofollow(srv->store_dir, "sessions", true, 0700);
+        int sdfd = desk_open_store_subdir_nofollow(ca->store_dir, "sessions", true, 0700);
         if (sdfd >= 0) {
             (void)unlinkat(sdfd, sfname, 0);
             close(sdfd);
             char sdir[4096], sfull[4096];
-            if (path_join(sdir, sizeof(sdir), srv->store_dir, "sessions") &&
+            if (path_join(sdir, sizeof(sdir), ca->store_dir, "sessions") &&
                 path_join(sfull, sizeof(sfull), sdir, sfname)) {
                 snprintf(steer_kv, sizeof(steer_kv), "ZAIQ_STEER_FILE=%s", sfull);
             }
@@ -866,7 +1189,7 @@ static void *chat_worker_thread(void *arg) {
     int ac = 0;
     argv[ac++] = srv->self_exe;
     argv[ac++] = "chat";
-    argv[ac++] = "--dir";      argv[ac++] = srv->store_dir;
+    argv[ac++] = "--dir";      argv[ac++] = ca->store_dir;
     argv[ac++] = "--session";  argv[ac++] = ca->chat_id;
     if (safe_cli_arg(prov)) { argv[ac++] = "--provider"; argv[ac++] = prov; }
     if (safe_cli_arg(mod))  { argv[ac++] = "--model";    argv[ac++] = mod; }
@@ -888,7 +1211,7 @@ static void *chat_worker_thread(void *arg) {
     }
     if (pid == 0) {
         (void)setpgid(0, 0);
-        if (srv->cwd[0] && chdir(srv->cwd) != 0) _exit(126);
+        if (ca->cwd[0] && chdir(ca->cwd) != 0) _exit(126);
         int dn = open("/dev/null", O_RDONLY);
         if (dn >= 0) { if (dn != STDIN_FILENO) (void)dup2(dn, STDIN_FILENO); if (dn > 2) close(dn); }
         if (out_p[1] != STDOUT_FILENO) (void)dup2(out_p[1], STDOUT_FILENO);
@@ -1023,10 +1346,10 @@ static void *chat_worker_thread(void *arg) {
     pthread_mutex_unlock(&srv->mu);
 
     /* A6: Clean up temporary desk_* image copy after child finishes ingesting it. */
-    unlink_desk_temp_image(srv->store_dir, ca->image_path);
+    unlink_desk_temp_image(ca->store_dir, ca->image_path);
 
     if (!srv->read_only) {
-        int sdfd = desk_open_store_subdir_nofollow(srv->store_dir, "sessions", false, 0700);
+        int sdfd = desk_open_store_subdir_nofollow(ca->store_dir, "sessions", false, 0700);
         if (sdfd >= 0) {
             (void)unlinkat(sdfd, sfname, 0);
             close(sdfd);
@@ -1039,7 +1362,7 @@ static void *chat_worker_thread(void *arg) {
             strcmp(existing.title, "New Chat") == 0 && title_hint[0]) {
             t_upd = title_hint;
         }
-        (void)session_reg_touch(srv->home_dir, ca->chat_id, srv->cwd, srv->store_dir,
+        (void)session_reg_touch(srv->home_dir, ca->chat_id, ca->cwd, ca->store_dir,
                                 t_upd, prov, mod, 2u);
     }
 
@@ -1048,7 +1371,7 @@ static void *chat_worker_thread(void *arg) {
     else sse_broadcast_text(srv, "error", "agent exited with non-zero status");
 
 cleanup:
-    unlink_desk_temp_image(srv->store_dir, ca->image_path);
+    unlink_desk_temp_image(ca->store_dir, ca->image_path);
     pthread_mutex_lock(&srv->mu);
     srv->running = false;
     srv->steer_chat_id[0] = '\0';
@@ -1059,7 +1382,7 @@ cleanup:
 
 /* ---- API Handlers ---- */
 
-static void desk_compute_telemetry(const DesktopServer *srv, const char *chat_id,
+static void desk_compute_telemetry(const DeskWsSnap *ws, const char *chat_id,
                                    const char *safe_odd_path,
                                    uint32_t *mem_cnt_out, uint32_t *blob_cnt_out,
                                    size_t *wm_tok_out, size_t *ctx_tok_out,
@@ -1080,7 +1403,7 @@ static void desk_compute_telemetry(const DesktopServer *srv, const char *chat_id
 
     bool is_legacy = (!chat_id || !chat_id[0] || strcmp(chat_id, "default") == 0);
     if (is_legacy || session_valid_id(chat_id)) {
-        int dfd = desk_open_leaf_dir_nofollow(srv->store_dir, false, 0755);
+        int dfd = desk_open_leaf_dir_nofollow(ws->store_dir, false, 0755);
         if (dfd >= 0) {
             int sfd_file = -1;
             if (is_legacy) {
@@ -1113,7 +1436,7 @@ static void desk_compute_telemetry(const DesktopServer *srv, const char *chat_id
 
     Store st;
     size_t wm_tok = 0;
-    if (store_open_ro(&st, srv->store_dir)) {
+    if (store_open_ro(&st, ws->store_dir)) {
         if (store_read_lock(&st)) {
             *mem_cnt_out = store_mem_count(&st);
             *blob_cnt_out = store_blob_count(&st);
@@ -1148,9 +1471,9 @@ static void desk_compute_telemetry(const DesktopServer *srv, const char *chat_id
     turns_free(&tl);
 }
 
-static void handle_api_state(DesktopServer *srv, int fd) {
+static void handle_api_state(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
     OddEngine odd;
-    (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
+    (void)odd_load_in_repo(&odd, ws->store_dir, ws->cwd);
 
     char prov[32], mod[256], eff[24], achat[64];
     bool running;
@@ -1162,15 +1485,15 @@ static void handle_api_state(DesktopServer *srv, int fd) {
     running = srv->running;
     pthread_mutex_unlock(&srv->mu);
 
-    const char *base = strrchr(srv->cwd, '/');
-    const char *cwd_short = (base && base[1]) ? (base + 1) : srv->cwd;
+    const char *base = strrchr(ws->cwd, '/');
+    const char *cwd_short = (base && base[1]) ? (base + 1) : ws->cwd;
     char git_branch[128] = {0};
-    ui_detect_git_branch(srv->cwd, git_branch, sizeof(git_branch));
+    ui_detect_git_branch(ws->cwd, git_branch, sizeof(git_branch));
 
     uint32_t mem_cnt = 0, blob_cnt = 0;
     size_t wm_tok = 0, ctx_tok = 0;
     uint64_t in_tok = 0, out_tok = 0;
-    desk_compute_telemetry(srv, achat, odd.doc_path[0] ? odd.doc_path : NULL,
+    desk_compute_telemetry(ws, achat, odd.doc_path[0] ? odd.doc_path : NULL,
                            &mem_cnt, &blob_cnt,
                            &wm_tok, &ctx_tok, &in_tok, &out_tok);
 
@@ -1178,13 +1501,13 @@ static void handle_api_state(DesktopServer *srv, int fd) {
     buf_append_str(&b, "{\"version\":");
     buf_append_json_str(&b, ZAIQ_VERSION, strlen(ZAIQ_VERSION));
     buf_append_str(&b, ",\"cwd\":");
-    buf_append_json_str(&b, srv->cwd, strlen(srv->cwd));
+    buf_append_json_str(&b, ws->cwd, strlen(ws->cwd));
     buf_append_str(&b, ",\"cwd_short\":");
     buf_append_json_str(&b, cwd_short, strlen(cwd_short));
     buf_append_str(&b, ",\"git_branch\":");
     buf_append_json_str(&b, git_branch, strlen(git_branch));
     buf_append_str(&b, ",\"project\":");
-    buf_append_json_str(&b, srv->project_id, strlen(srv->project_id));
+    buf_append_json_str(&b, ws->project_id, strlen(ws->project_id));
     buf_append_str(&b, ",\"provider\":");
     buf_append_json_str(&b, prov, strlen(prov));
     buf_append_str(&b, ",\"model\":");
@@ -1211,7 +1534,62 @@ static void handle_api_state(DesktopServer *srv, int fd) {
     buf_free(&b);
 }
 
-static void handle_api_chats(DesktopServer *srv, const HttpReq *req, int fd) {
+static void handle_api_workspaces(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
+    char (*paths)[4096] = calloc(24u, sizeof(*paths));
+    char (*rec_paths)[4096] = calloc(16u, sizeof(*rec_paths));
+    SessionMetaRec *recs = (SessionMetaRec *)calloc(64u, sizeof(*recs));
+    if (!paths || !rec_paths || !recs) {
+        free(paths); free(rec_paths); free(recs);
+        send_err_json(fd, 500, "Internal Server Error", "oom");
+        return;
+    }
+    size_t n = 0;
+    if (ws->cwd[0] == '/' && desk_is_existing_dir(ws->cwd)) {
+        snprintf(paths[n++], sizeof(paths[0]), "%s", ws->cwd);
+    }
+    size_t rn = desk_ws_load_recent(srv->home_dir, rec_paths, 16u);
+    for (size_t i = 0; i < rn && n < 24u; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < n; j++) if (strcmp(paths[j], rec_paths[i]) == 0) { dup = true; break; }
+        if (!dup) memcpy(paths[n++], rec_paths[i], sizeof(paths[0]));
+    }
+    size_t cn = 0;
+    if (session_reg_list(srv->home_dir, NULL, NULL, recs, 64u, &cn)) {
+        for (size_t i = 0; i < cn && n < 24u; i++) {
+            if (recs[i].cwd[0] != '/' || !desk_is_existing_dir(recs[i].cwd)) continue;
+            bool dup = false;
+            for (size_t j = 0; j < n; j++) if (strcmp(paths[j], recs[i].cwd) == 0) { dup = true; break; }
+            if (!dup) snprintf(paths[n++], sizeof(paths[0]), "%s", recs[i].cwd);
+        }
+    }
+
+    Buf b; buf_init(&b);
+    buf_append_str(&b, "{\"current\":");
+    buf_append_json_str(&b, ws->cwd, strlen(ws->cwd));
+    buf_append_str(&b, ",\"workspaces\":[");
+    for (size_t i = 0; i < n; i++) {
+        const char *bn = strrchr(paths[i], '/');
+        const char *name = (bn && bn[1]) ? (bn + 1) : paths[i];
+        char gb[128] = {0};
+        ui_detect_git_branch(paths[i], gb, sizeof(gb));
+        if (i > 0) buf_append_ch(&b, ',');
+        buf_append_str(&b, "{\"path\":");
+        buf_append_json_str(&b, paths[i], strlen(paths[i]));
+        buf_append_str(&b, ",\"name\":");
+        buf_append_json_str(&b, name, strlen(name));
+        buf_append_str(&b, ",\"git_branch\":");
+        buf_append_json_str(&b, gb, strlen(gb));
+        buf_append_f(&b, ",\"active\":%s}", strcmp(paths[i], ws->cwd) == 0 ? "true" : "false");
+    }
+    buf_append_str(&b, "]}");
+    send_json_resp(fd, 200, "OK", b.data, b.len);
+    buf_free(&b);
+    free(recs);
+    free(rec_paths);
+    free(paths);
+}
+
+static void handle_api_chats(DesktopServer *srv, const DeskWsSnap *ws, const HttpReq *req, int fd) {
     char q[128] = {0};
     if (query_get_param_strict(req->query, "q", q, sizeof(q)) < 0) {
         send_err_json(fd, 400, "Bad Request", "invalid query parameter");
@@ -1219,8 +1597,8 @@ static void handle_api_chats(DesktopServer *srv, const HttpReq *req, int fd) {
     }
     SessionMetaRec recs[128];
     size_t n = 0;
-    /* Scope sidebar chats to active workspace srv->cwd so messages & deletes always match store_dir! */
-    if (!session_reg_list(srv->home_dir, srv->cwd, q[0] ? q : NULL, recs, 128u, &n)) {
+    /* Scope sidebar chats to active workspace ws->cwd so messages & deletes always match store_dir! */
+    if (!session_reg_list(srv->home_dir, ws->cwd, q[0] ? q : NULL, recs, 128u, &n)) {
         send_err_json(fd, 500, "Internal Server Error", "failed reading chat registry");
         return;
     }
@@ -1243,7 +1621,7 @@ static void handle_api_chats(DesktopServer *srv, const HttpReq *req, int fd) {
     buf_free(&b);
 }
 
-static void handle_api_memory(DesktopServer *srv, const HttpReq *req, int fd) {
+static void handle_api_memory(DesktopServer *srv, const DeskWsSnap *ws, const HttpReq *req, int fd) {
     char q[256] = {0}, scope[32] = {0}, ap[8] = {0};
     if (query_get_param_strict(req->query, "q", q, sizeof(q)) < 0 ||
         query_get_param_strict(req->query, "scope", scope, sizeof(scope)) < 0 ||
@@ -1258,12 +1636,12 @@ static void handle_api_memory(DesktopServer *srv, const HttpReq *req, int fd) {
     buf_append_str(&b, "{\"items\":[");
     Store st;
     bool opened = srv->read_only
-        ? (is_global ? store_open_global_ro(&st, srv->home_dir) : store_open_ro(&st, srv->store_dir))
-        : (is_global ? store_open_global(&st, srv->home_dir)    : store_open(&st, srv->store_dir));
+        ? (is_global ? store_open_global_ro(&st, srv->home_dir) : store_open_ro(&st, ws->store_dir))
+        : (is_global ? store_open_global(&st, srv->home_dir)    : store_open(&st, ws->store_dir));
     if (opened) {
         uint64_t ids[40];
         size_t found = store_mem_find_ex(&st, q,
-                                         (is_global && !all_proj) ? srv->project_id : NULL,
+                                         (is_global && !all_proj) ? ws->project_id : NULL,
                                          -1, false, ids, 40u);
         size_t emitted = 0;
         for (size_t i = 0; i < found; i++) {
@@ -1293,9 +1671,9 @@ static void handle_api_memory(DesktopServer *srv, const HttpReq *req, int fd) {
     buf_free(&b);
 }
 
-static void handle_api_odd_get(DesktopServer *srv, int fd) {
+static void handle_api_odd_get(const DeskWsSnap *ws, int fd) {
     OddEngine odd;
-    (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
+    (void)odd_load_in_repo(&odd, ws->store_dir, ws->cwd);
     char rbuf[160];
     odd_risk_format(odd.risk_mask, rbuf, sizeof(rbuf));
 
@@ -1353,14 +1731,14 @@ static void handle_api_odd_get(DesktopServer *srv, int fd) {
     buf_free(&b);
 }
 
-static void handle_api_extensions(DesktopServer *srv, int fd) {
+static void handle_api_extensions(DesktopServer *srv, const DeskWsSnap *ws, int fd) {
     ExtRegistry ext;
     ext_init(&ext);
     if (srv->home_dir[0]) snprintf(ext.home_dir, sizeof(ext.home_dir), "%s", srv->home_dir);
-    (void)ext_discover(&ext, srv->cwd);
+    (void)ext_discover(&ext, ws->cwd);
     McpPool mcp;
     mcp_init(&mcp);
-    (void)mcp_load_from_ext(&mcp, &ext, srv->store_dir);
+    (void)mcp_load_from_ext(&mcp, &ext, ws->store_dir);
 
     Buf b; buf_init(&b);
     buf_append_f(&b, "{\"skills_count\":%zu,\"plugins_count\":%zu,\"mcp_count\":%zu,\"plugins\":[",
@@ -1393,6 +1771,7 @@ static void handle_api_extensions(DesktopServer *srv, int fd) {
 static bool is_mutation_path(const char *path) {
     static const char *const MUT[] = {
         "/api/auth/exchange",
+        "/api/workspace/select", "/api/workspace/pick",
         "/api/chats/new", "/api/chats/select", "/api/chats/rename",
         "/api/chats/pin", "/api/chats/delete", "/api/chat/send",
         "/api/chat/steer", "/api/chat/cancel", "/api/config",
@@ -1602,7 +1981,9 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         return;
     }
 
-    /* 5. Read-only GET endpoints */
+    /* 5. Read-only GET endpoints (snapshot workspace atomically under srv->mu!) */
+    DeskWsSnap ws;
+    desk_ws_snap(srv, &ws);
     if (strcmp(req.path, "/api/events") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
         else handle_sse_stream(srv, fd);
@@ -1611,13 +1992,19 @@ static void handle_client_request(DesktopServer *srv, int fd) {
     }
     if (strcmp(req.path, "/api/state") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
-        else handle_api_state(srv, fd);
+        else handle_api_state(srv, &ws, fd);
+        http_req_free(&req);
+        return;
+    }
+    if (strcmp(req.path, "/api/workspaces") == 0) {
+        if (!is_get) send_method_not_allowed(fd, "GET");
+        else handle_api_workspaces(srv, &ws, fd);
         http_req_free(&req);
         return;
     }
     if (strcmp(req.path, "/api/chats") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
-        else handle_api_chats(srv, &req, fd);
+        else handle_api_chats(srv, &ws, &req, fd);
         http_req_free(&req);
         return;
     }
@@ -1632,7 +2019,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         }
         Buf b; buf_init(&b);
         buf_append_str(&b, "{\"messages\":");
-        (void)session_export_messages_json(srv->store_dir, cid[0] ? cid : "default", 200u, &b);
+        (void)session_export_messages_json(ws.store_dir, cid[0] ? cid : "default", 200u, &b);
         buf_append_ch(&b, '}');
         send_json_resp(fd, 200, "OK", b.data, b.len);
         buf_free(&b);
@@ -1641,7 +2028,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
     }
     if (strcmp(req.path, "/api/memory") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
-        else handle_api_memory(srv, &req, fd);
+        else handle_api_memory(srv, &ws, &req, fd);
         http_req_free(&req);
         return;
     }
@@ -1664,8 +2051,8 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         bool ok = false;
         Store st;
         bool op = srv->read_only
-            ? (is_g ? store_open_global_ro(&st, srv->home_dir) : store_open_ro(&st, srv->store_dir))
-            : (is_g ? store_open_global(&st, srv->home_dir)    : store_open(&st, srv->store_dir));
+            ? (is_g ? store_open_global_ro(&st, srv->home_dir) : store_open_ro(&st, ws.store_dir))
+            : (is_g ? store_open_global(&st, srv->home_dir)    : store_open(&st, ws.store_dir));
         if (op) {
             ok = store_mem_get_raw_safe(&st, mid, NULL, &raw);
             store_close(&st);
@@ -1696,7 +2083,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         }
         CodeGraph cg; codegraph_init(&cg);
         Buf b; buf_init(&b);
-        if (codegraph_ensure(&cg, srv->cwd, srv->store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
+        if (codegraph_ensure(&cg, ws.cwd, ws.store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
             codegraph_export_canvas_json(&cg, dirf, 48u, &b)) {
             send_json_resp(fd, 200, "OK", b.data, b.len);
         } else {
@@ -1717,7 +2104,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         }
         CodeGraph cg; codegraph_init(&cg);
         Buf b; buf_init(&b);
-        if (codegraph_ensure(&cg, srv->cwd, srv->store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
+        if (codegraph_ensure(&cg, ws.cwd, ws.store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
             codegraph_find(&cg, q, NULL, 30u, true, &b)) {
             send_json_resp(fd, 200, "OK", b.data, b.len);
         } else {
@@ -1740,7 +2127,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         int depth = dep[0] ? atoi(dep) : 2;
         CodeGraph cg; codegraph_init(&cg);
         Buf b; buf_init(&b);
-        if (sym[0] && codegraph_ensure(&cg, srv->cwd, srv->store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
+        if (sym[0] && codegraph_ensure(&cg, ws.cwd, ws.store_dir, srv->read_only, &srv->stop_sig, NULL, 0) &&
             codegraph_refs(&cg, sym, depth, true, &b)) {
             send_json_resp(fd, 200, "OK", b.data, b.len);
         } else {
@@ -1785,13 +2172,13 @@ static void handle_client_request(DesktopServer *srv, int fd) {
     }
     if (strcmp(req.path, "/api/odd") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
-        else handle_api_odd_get(srv, fd);
+        else handle_api_odd_get(&ws, fd);
         http_req_free(&req);
         return;
     }
     if (strcmp(req.path, "/api/extensions") == 0) {
         if (!is_get) send_method_not_allowed(fd, "GET");
-        else handle_api_extensions(srv, fd);
+        else handle_api_extensions(srv, &ws, fd);
         http_req_free(&req);
         return;
     }
@@ -1815,7 +2202,69 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         return;
     }
 
-    if (strcmp(req.path, "/api/chats/new") == 0) {
+    if (strcmp(req.path, "/api/workspace/select") == 0) {
+        const char *p = json_get_str(v, "path", "");
+        bool bad = (!p || p[0] != '/');
+        if (!bad) {
+            for (const char *q = p; *q; q++) {
+                if ((unsigned char)*q < 0x20u || *q == 0x7fu) { bad = true; break; }
+            }
+        }
+        char rp[PATH_MAX];
+        if (bad || !realpath(p, rp) || !desk_is_existing_dir(rp)) {
+            send_err_json(fd, 400, "Bad Request", "path must be an existing absolute directory");
+        } else {
+            char new_sd[4096], new_proj[64] = {0};
+            if (!path_join(new_sd, sizeof(new_sd), rp, ".zaiq")) {
+                send_err_json(fd, 400, "Bad Request", "workspace path too long");
+            } else {
+                (void)store_detect_project_id(rp, new_proj, sizeof(new_proj));
+                pthread_mutex_lock(&srv->mu);
+                if (srv->running) {
+                    pthread_mutex_unlock(&srv->mu);
+                    send_err_json(fd, 409, "Conflict", "cannot switch workspace while agent is running");
+                } else {
+                    snprintf(srv->cwd, sizeof(srv->cwd), "%s", rp);
+                    snprintf(srv->store_dir, sizeof(srv->store_dir), "%s", new_sd);
+                    snprintf(srv->project_id, sizeof(srv->project_id), "%s", new_proj);
+                    srv->active_chat[0] = '\0';
+                    pthread_mutex_unlock(&srv->mu);
+                    if (!srv->read_only) desk_ws_record_recent(srv->home_dir, rp);
+                    const char *bn = strrchr(rp, '/');
+                    const char *short_n = (bn && bn[1]) ? (bn + 1) : rp;
+                    char gb[128] = {0};
+                    ui_detect_git_branch(rp, gb, sizeof(gb));
+                    Buf b; buf_init(&b);
+                    buf_append_str(&b, "{\"ok\":true,\"cwd\":");
+                    buf_append_json_str(&b, rp, strlen(rp));
+                    buf_append_str(&b, ",\"cwd_short\":");
+                    buf_append_json_str(&b, short_n, strlen(short_n));
+                    buf_append_str(&b, ",\"git_branch\":");
+                    buf_append_json_str(&b, gb, strlen(gb));
+                    buf_append_str(&b, ",\"project\":");
+                    buf_append_json_str(&b, new_proj, strlen(new_proj));
+                    buf_append_ch(&b, '}');
+                    send_json_resp(fd, 200, "OK", b.data, b.len);
+                    buf_free(&b);
+                }
+            }
+        }
+    } else if (strcmp(req.path, "/api/workspace/pick") == 0) {
+        if (atomic_exchange(&srv->pick_busy, 1) != 0) {
+            send_err_json(fd, 409, "Conflict", "folder picker already open");
+        } else {
+            char picked[4096] = {0};
+            int pr = desk_pick_folder_native(ws.cwd, &srv->stop_sig, picked, sizeof(picked));
+            atomic_store(&srv->pick_busy, 0);
+            Buf b; buf_init(&b);
+            buf_append_f(&b, "{\"supported\":%s,\"cancelled\":%s,\"path\":",
+                         pr < 0 ? "false" : "true", pr == 1 ? "false" : "true");
+            buf_append_json_str(&b, picked, strlen(picked));
+            buf_append_ch(&b, '}');
+            send_json_resp(fd, 200, "OK", b.data, b.len);
+            buf_free(&b);
+        }
+    } else if (strcmp(req.path, "/api/chats/new") == 0) {
         if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
         else {
             const char *title = json_get_str(v, "title", "New Chat");
@@ -1825,20 +2274,26 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             snprintf(prov, sizeof(prov), "%s", srv->provider);
             snprintf(mod, sizeof(mod), "%s", srv->model);
             pthread_mutex_unlock(&srv->mu);
-            if (!session_reg_create(srv->home_dir, srv->cwd, srv->store_dir, title, prov, mod, &rec)) {
+            if (!session_reg_create(srv->home_dir, ws.cwd, ws.store_dir, title, prov, mod, &rec)) {
                 send_err_json(fd, 500, "Internal Server Error", "failed creating chat");
             } else {
                 pthread_mutex_lock(&srv->mu);
-                snprintf(srv->active_chat, sizeof(srv->active_chat), "%s", rec.id);
+                bool ws_same = (strcmp(srv->store_dir, ws.store_dir) == 0);
+                if (ws_same) snprintf(srv->active_chat, sizeof(srv->active_chat), "%s", rec.id);
                 pthread_mutex_unlock(&srv->mu);
-                Buf b; buf_init(&b);
-                buf_append_str(&b, "{\"id\":");
-                buf_append_json_str(&b, rec.id, strlen(rec.id));
-                buf_append_str(&b, ",\"title\":");
-                buf_append_json_str(&b, rec.title, strlen(rec.title));
-                buf_append_ch(&b, '}');
-                send_json_resp(fd, 200, "OK", b.data, b.len);
-                buf_free(&b);
+                if (!ws_same) {
+                    (void)session_reg_delete(srv->home_dir, rec.id, ws.store_dir);
+                    send_err_json(fd, 409, "Conflict", "workspace switched mid-request; retry");
+                } else {
+                    Buf b; buf_init(&b);
+                    buf_append_str(&b, "{\"id\":");
+                    buf_append_json_str(&b, rec.id, strlen(rec.id));
+                    buf_append_str(&b, ",\"title\":");
+                    buf_append_json_str(&b, rec.title, strlen(rec.title));
+                    buf_append_ch(&b, '}');
+                    send_json_resp(fd, 200, "OK", b.data, b.len);
+                    buf_free(&b);
+                }
             }
         }
     } else if (strcmp(req.path, "/api/chats/select") == 0) {
@@ -1871,7 +2326,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
         else {
             const char *id = json_get_str(v, "id", "");
-            if (!session_reg_delete(srv->home_dir, id, srv->store_dir)) {
+            if (!session_reg_delete(srv->home_dir, id, ws.store_dir)) {
                 send_err_json(fd, 400, "Bad Request", "failed deleting chat");
             } else {
                 pthread_mutex_lock(&srv->mu);
@@ -1893,7 +2348,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                 send_err_json(fd, 400, "Bad Request", "invalid chat_id");
             } else {
                 char saved_img[4096] = {0};
-                if (img_url[0] && !save_pasted_data_url(srv->store_dir, img_url, saved_img, sizeof(saved_img))) {
+                if (img_url[0] && !save_pasted_data_url(ws.store_dir, img_url, saved_img, sizeof(saved_img))) {
                     send_err_json(fd, 400, "Bad Request", "invalid or unsafe pasted image data URL");
                 } else {
                     pthread_mutex_lock(&srv->mu);
@@ -1905,18 +2360,24 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                         pthread_join(old_t, NULL);
                         pthread_mutex_lock(&srv->mu);
                     }
-                    if (srv->running) {
+                    if (strcmp(srv->store_dir, ws.store_dir) != 0) {
                         pthread_mutex_unlock(&srv->mu);
-                        unlink_desk_temp_image(srv->store_dir, saved_img);
+                        unlink_desk_temp_image(ws.store_dir, saved_img);
+                        send_err_json(fd, 409, "Conflict", "workspace switched mid-request; retry");
+                    } else if (srv->running) {
+                        pthread_mutex_unlock(&srv->mu);
+                        unlink_desk_temp_image(ws.store_dir, saved_img);
                         send_err_json(fd, 409, "Conflict", "agent already running (use /api/chat/steer or /api/chat/cancel)");
                     } else {
                         ChatRunArgs *ca = (ChatRunArgs *)calloc(1u, sizeof(ChatRunArgs));
                         if (!ca) {
                             pthread_mutex_unlock(&srv->mu);
-                            unlink_desk_temp_image(srv->store_dir, saved_img);
+                            unlink_desk_temp_image(ws.store_dir, saved_img);
                             send_err_json(fd, 500, "Internal Server Error", "oom");
                         } else {
                             ca->srv = srv;
+                            snprintf(ca->cwd, sizeof(ca->cwd), "%s", srv->cwd);
+                            snprintf(ca->store_dir, sizeof(ca->store_dir), "%s", srv->store_dir);
                             snprintf(ca->chat_id, sizeof(ca->chat_id), "%s",
                                      cid[0] ? cid : (srv->active_chat[0] ? srv->active_chat : "default"));
                             snprintf(ca->prompt, sizeof(ca->prompt), "%s",
@@ -1931,7 +2392,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                             } else {
                                 srv->running = false;
                                 pthread_mutex_unlock(&srv->mu);
-                                unlink_desk_temp_image(srv->store_dir, saved_img);
+                                unlink_desk_temp_image(ws.store_dir, saved_img);
                                 free(ca);
                                 send_err_json(fd, 500, "Internal Server Error", "failed starting worker thread");
                             }
@@ -1947,14 +2408,16 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             char line[1024];
             web_sanitize_line(msg, strlen(msg), line, sizeof(line));
             char scid[64] = {0};
+            char steer_sdir[4096] = {0};
             pthread_mutex_lock(&srv->mu);
             bool running = srv->running;
             if (srv->steer_chat_id[0]) snprintf(scid, sizeof(scid), "%s", srv->steer_chat_id);
+            snprintf(steer_sdir, sizeof(steer_sdir), "%s", srv->store_dir);
             pthread_mutex_unlock(&srv->mu);
             if (!running || !line[0] || !scid[0]) {
                 send_err_json(fd, 400, "Bad Request", "no active run or empty steer message");
             } else {
-                int sdfd = desk_open_store_subdir_nofollow(srv->store_dir, "sessions", true, 0700);
+                int sdfd = desk_open_store_subdir_nofollow(steer_sdir, "sessions", true, 0700);
                 if (sdfd < 0) {
                     send_err_json(fd, 500, "Internal Server Error", "unsafe sessions directory");
                 } else {
@@ -2071,15 +2534,15 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                     scfg.provider = s_prov;
                     scfg.model = s_mod;
                     scfg.effort = s_eff;
-                    scfg.store_dir = srv->store_dir;
+                    scfg.store_dir = ws.store_dir;
                     scfg.home_dir = srv->home_dir;
-                    scfg.cwd = srv->cwd;
+                    scfg.cwd = ws.cwd;
                     scfg.max_parallel = valid_n;
                     scfg.timeout_sec = 120;
                     SubagentResult res[4];
                     subagent_results_init(res, valid_n);
                     Store pst;
-                    bool has_pst = store_open(&pst, srv->store_dir);
+                    bool has_pst = store_open(&pst, ws.store_dir);
                     CompactCfg ccfg; compact_cfg_init(&ccfg);
                     char serr[256] = {0};
                     (void)subagent_run_batch(&scfg, specs, valid_n, has_pst ? &pst : NULL, &ccfg,
@@ -2125,7 +2588,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         CodeGraph cg; codegraph_init(&cg);
         CgBuildStats st;
         char gerr[256] = {0};
-        if (!codegraph_build(&cg, srv->cwd, srv->store_dir, srv->read_only, &srv->stop_sig, &st, gerr, sizeof(gerr))) {
+        if (!codegraph_build(&cg, ws.cwd, ws.store_dir, srv->read_only, &srv->stop_sig, &st, gerr, sizeof(gerr))) {
             send_err_json(fd, 500, "Internal Server Error", gerr[0] ? gerr : "build failed");
         } else {
             Buf b; buf_init(&b);
@@ -2146,7 +2609,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             copy_single_line_utf8(j.id, sizeof(j.id), id, strlen(id));
             copy_single_line_utf8(j.expr, sizeof(j.expr), ex, strlen(ex));
             copy_single_line_utf8(j.prompt, sizeof(j.prompt), pr, strlen(pr));
-            copy_single_line_utf8(j.cwd, sizeof(j.cwd), srv->cwd, strlen(srv->cwd));
+            copy_single_line_utf8(j.cwd, sizeof(j.cwd), ws.cwd, strlen(ws.cwd));
             snprintf(j.mode, sizeof(j.mode), "chat");
             j.read_only = json_get_bool(v, "read_only", true);
             j.enabled = true;
@@ -2204,7 +2667,7 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                 send_err_json(fd, 400, "Bad Request", "mode must be fast, auto, or strict");
             } else {
                 OddEngine odd;
-                (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
+                (void)odd_load_in_repo(&odd, ws.store_dir, ws.cwd);
                 (void)odd_set_mode(&odd, m);
                 send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
             }
@@ -2215,9 +2678,9 @@ static void handle_client_request(DesktopServer *srv, int fd) {
             const char *slug = json_get_str(v, "slug", "");
             const char *title = json_get_str(v, "title", "");
             OddEngine odd;
-            (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
+            (void)odd_load_in_repo(&odd, ws.store_dir, ws.cwd);
             char oerr[256] = {0};
-            if (!odd_feature_init(&odd, srv->cwd, slug, title, title, oerr, sizeof(oerr))) {
+            if (!odd_feature_init(&odd, ws.cwd, slug, title, title, oerr, sizeof(oerr))) {
                 send_err_json(fd, 400, "Bad Request", oerr[0] ? oerr : "failed initializing ODD feature");
             } else {
                 send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
@@ -2225,10 +2688,10 @@ static void handle_client_request(DesktopServer *srv, int fd) {
         }
     } else if (strcmp(req.path, "/api/odd/classify") == 0) {
         OddEngine odd;
-        (void)odd_load_in_repo(&odd, srv->store_dir, srv->cwd);
+        (void)odd_load_in_repo(&odd, ws.store_dir, ws.cwd);
         uint32_t mask = srv->read_only
-            ? odd_classify_git_diff_ro(srv->cwd, &srv->stop_sig, odd.risk_reason, sizeof(odd.risk_reason), NULL)
-            : odd_classify_git_diff(&odd, srv->cwd, &srv->stop_sig);
+            ? odd_classify_git_diff_ro(ws.cwd, &srv->stop_sig, odd.risk_reason, sizeof(odd.risk_reason), NULL)
+            : odd_classify_git_diff(&odd, ws.cwd, &srv->stop_sig);
         char rbuf[160];
         odd_risk_format(mask, rbuf, sizeof(rbuf));
         Buf b; buf_init(&b);
@@ -2447,6 +2910,9 @@ DesktopServer *desktop_server_start(const DesktopCfg *cfg, char *err_out, size_t
     resolve_self_exe_path(cfg ? cfg->self_exe : NULL, srv->self_exe, sizeof(srv->self_exe));
     (void)store_detect_project_id(srv->cwd, srv->project_id, sizeof(srv->project_id));
     srv->read_only = cfg ? cfg->read_only : false;
+    if (!srv->read_only && srv->cwd[0] == '/') {
+        desk_ws_record_recent(srv->home_dir, srv->cwd);
+    }
 
     ExtUserPrefs prefs;
     (void)ext_prefs_load(srv->home_dir, &prefs);
@@ -2544,12 +3010,156 @@ bool desktop_server_copy_launch_code(DesktopServer *srv, char *out, size_t cap) 
     return ok;
 }
 
-/* Uses ONLY the single-use 120s launch code (/#code=...) and pre-fork() core_resolve_exec() + execv()! */
-bool desktop_launch_window(uint16_t port, const char *launch_code) {
+static bool find_native_window_helper(const char *self_exe, char *out, size_t cap) {
+    out[0] = '\0';
+    char resolved_self[4096] = {0};
+    resolve_self_exe_path(self_exe, resolved_self, sizeof(resolved_self));
+
+#ifdef __APPLE__
+    const char *sl = strrchr(resolved_self, '/');
+    if (sl && (size_t)(sl - resolved_self) < 3900u) {
+        char cand[4096];
+        snprintf(cand, sizeof(cand), "%.*s/ZaiQ", (int)(sl - resolved_self), resolved_self);
+        if (strcmp(cand, resolved_self) != 0 && core_resolve_exec(cand, out, cap)) return true;
+    }
+    if (core_resolve_exec("/Applications/ZaiQ.app/Contents/MacOS/ZaiQ", out, cap)) return true;
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char uapp[4096];
+        if (path_join(uapp, sizeof(uapp), home, "Applications/ZaiQ.app/Contents/MacOS/ZaiQ") &&
+            core_resolve_exec(uapp, out, cap)) return true;
+    }
+    return false;
+#else
+    const char *sl = strrchr(resolved_self, '/');
+    if (sl && (size_t)(sl - resolved_self) < 3900u) {
+        char cand[4096];
+        snprintf(cand, sizeof(cand), "%.*s/zaiq-window", (int)(sl - resolved_self), resolved_self);
+        if (core_resolve_exec(cand, out, cap)) return true;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char ubin[4096];
+        if (path_join(ubin, sizeof(ubin), home, ".local/bin/zaiq-window") &&
+            core_resolve_exec(ubin, out, cap)) return true;
+    }
+    if (core_resolve_exec("zaiq-window", out, cap)) return true;
+    if (core_resolve_exec("/usr/lib/zaiq/zaiq-window", out, cap)) return true;
+    return false;
+#endif
+}
+
+/* Spawn native thin window shell passing one-time URL via stdin pipe (zero ps aux exposure!) with 350ms probe for exit-42 fallback. */
+static bool try_launch_native_window(const char *win_exe, const char *url, pid_t *out_win_pid) {
+    if (out_win_pid) *out_win_pid = -1;
+    if (!win_exe || !win_exe[0] || !url || !url[0]) return false;
+    int url_p[2] = { -1, -1 };
+    if (!pipe_cloexec(url_p, false)) return false;
+
+    char line[256];
+    int n = snprintf(line, sizeof(line), "%s\n", url);
+    bool wrote = (n > 0 && (size_t)n < sizeof(line) && write_all_fd(url_p[1], line, (size_t)n));
+    wipe_bytes(line, sizeof(line));
+    close(url_p[1]);
+    if (!wrote) {
+        close(url_p[0]);
+        return false;
+    }
+
+    if (out_win_pid) {
+        /* Tracked direct child: closing the native window terminates `zaiq app` cleanly (zero orphan daemon). */
+        pid_t pid = fork();
+        if (pid < 0) { close(url_p[0]); return false; }
+        if (pid == 0) {
+            if (url_p[0] != STDIN_FILENO) (void)dup2(url_p[0], STDIN_FILENO);
+            if (url_p[0] > 2) close(url_p[0]);
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+            int wdn = open("/dev/null", O_WRONLY);
+            if (wdn >= 0) {
+                if (wdn != STDOUT_FILENO) (void)dup2(wdn, STDOUT_FILENO);
+                if (wdn != STDERR_FILENO) (void)dup2(wdn, STDERR_FILENO);
+                if (wdn > 2) close(wdn);
+            }
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+            char *argv[] = { (char *)win_exe, "--url-stdin", NULL };
+            execv(win_exe, argv);
+            _exit(127);
+        }
+        close(url_p[0]);
+        for (int ms = 0; ms < 350; ms += 25) {
+            int wst = 0;
+            pid_t w = waitpid(pid, &wst, WNOHANG);
+            if (w == pid) {
+                return WIFEXITED(wst) && WEXITSTATUS(wst) == 0;
+            }
+            struct pollfd dummy = { .fd = -1, .events = 0 };
+            (void)poll(&dummy, 0, 25);
+        }
+        *out_win_pid = pid;
+        return true;
+    }
+
+    /* Detached double-fork fallback when caller does not track window lifecycle. */
+    pid_t p1 = fork();
+    if (p1 < 0) { close(url_p[0]); return false; }
+    if (p1 == 0) {
+        (void)setsid();
+        pid_t p2 = fork();
+        if (p2 < 0) _exit(127);
+        if (p2 == 0) {
+            if (url_p[0] != STDIN_FILENO) (void)dup2(url_p[0], STDIN_FILENO);
+            if (url_p[0] > 2) close(url_p[0]);
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+            int wdn = open("/dev/null", O_WRONLY);
+            if (wdn >= 0) {
+                if (wdn != STDOUT_FILENO) (void)dup2(wdn, STDOUT_FILENO);
+                if (wdn != STDERR_FILENO) (void)dup2(wdn, STDERR_FILENO);
+                if (wdn > 2) close(wdn);
+            }
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+            char *argv[] = { (char *)win_exe, "--url-stdin", NULL };
+            execv(win_exe, argv);
+            _exit(127);
+        }
+        close(url_p[0]);
+        for (int ms = 0; ms < 350; ms += 25) {
+            int wst = 0;
+            pid_t w = waitpid(p2, &wst, WNOHANG);
+            if (w == p2) {
+                if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) _exit(0);
+                _exit(42);
+            }
+            struct pollfd dummy = { .fd = -1, .events = 0 };
+            (void)poll(&dummy, 0, 25);
+        }
+        _exit(0);
+    }
+    close(url_p[0]);
+    int st = 0;
+    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+/* Uses ONLY the single-use 120s launch code (/#code=...) — native WebView shell via stdin pipe first, then Chromium --app, then OS open! */
+bool desktop_launch_window_tracked(uint16_t port, const char *launch_code, const char *self_exe,
+                                   pid_t *out_win_pid) {
+    if (out_win_pid) *out_win_pid = -1;
     if (port == 0 || !launch_code || strlen(launch_code) != 64u) return false;
     char url[160], app_arg[180];
     snprintf(url, sizeof(url), "http://127.0.0.1:%u/#code=%s", (unsigned)port, launch_code);
     snprintf(app_arg, sizeof(app_arg), "--app=%s", url);
+
+    char win_exe[4096] = {0};
+    if (find_native_window_helper(self_exe, win_exe, sizeof(win_exe)) &&
+        try_launch_native_window(win_exe, url, out_win_pid)) {
+        wipe_bytes(url, sizeof(url));
+        wipe_bytes(app_arg, sizeof(app_arg));
+        return true;
+    }
 
     static const char *const BROWSERS[] = {
 #ifdef __APPLE__
@@ -2575,6 +3185,22 @@ bool desktop_launch_window(uint16_t port, const char *launch_code) {
 #endif
     if (!browser_exe[0] && !fb_exe[0]) return false;
 
+    char profile_arg[4200] = {0};
+#ifndef __APPLE__
+    /* Avoid Snap-confined Chromium refusing custom --user-data-dir outside ~/snap */
+    if (browser_exe[0] && strstr(browser_exe, "/snap/") == NULL) {
+        const char *xdg_cache = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        char pdir[4096] = {0};
+        if (xdg_cache && xdg_cache[0] == '/') {
+            (void)path_join(pdir, sizeof(pdir), xdg_cache, "zaiq/app-profile");
+        } else if (home && home[0] == '/') {
+            (void)path_join(pdir, sizeof(pdir), home, ".cache/zaiq/app-profile");
+        }
+        if (pdir[0]) snprintf(profile_arg, sizeof(profile_arg), "--user-data-dir=%s", pdir);
+    }
+#endif
+
     pid_t p1 = fork();
     if (p1 < 0) return false;
     if (p1 == 0) {
@@ -2589,7 +3215,16 @@ bool desktop_launch_window(uint16_t port, const char *launch_code) {
             if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
             for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
             if (browser_exe[0]) {
-                char *argv[] = { browser_exe, app_arg, "--window-size=1360,860", NULL };
+                char *argv[8];
+                int ac = 0;
+                argv[ac++] = browser_exe;
+                argv[ac++] = app_arg;
+                argv[ac++] = "--window-size=1360,860";
+#ifndef __APPLE__
+                argv[ac++] = "--class=zaiq-desktop";
+                if (profile_arg[0]) argv[ac++] = profile_arg;
+#endif
+                argv[ac] = NULL;
                 execv(browser_exe, argv);
             }
             if (fb_exe[0]) {
@@ -2602,16 +3237,270 @@ bool desktop_launch_window(uint16_t port, const char *launch_code) {
     }
     int st = 0;
     while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    wipe_bytes(url, sizeof(url));
+    wipe_bytes(app_arg, sizeof(app_arg));
     return true;
 }
 
-void desktop_server_wait(DesktopServer *srv, volatile sig_atomic_t *cancel_flag) {
+bool desktop_launch_window_ex(uint16_t port, const char *launch_code, const char *self_exe) {
+    return desktop_launch_window_tracked(port, launch_code, self_exe, NULL);
+}
+
+bool desktop_launch_window(uint16_t port, const char *launch_code) {
+    return desktop_launch_window_tracked(port, launch_code, NULL, NULL);
+}
+
+#ifndef __APPLE__
+static void run_quiet_helper(const char *bin_name, const char *arg1, const char *arg2, const char *arg3) {
+    char exe[4096] = {0};
+    if (!core_resolve_exec(bin_name, exe, sizeof(exe))) return;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            if (dn != 0) (void)dup2(dn, 0);
+            if (dn != 1) (void)dup2(dn, 1);
+            if (dn != 2) (void)dup2(dn, 2);
+            if (dn > 2) close(dn);
+        }
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        char *argv[6];
+        int ac = 0;
+        argv[ac++] = exe;
+        if (arg1) argv[ac++] = (char *)arg1;
+        if (arg2) argv[ac++] = (char *)arg2;
+        if (arg3) argv[ac++] = (char *)arg3;
+        argv[ac] = NULL;
+        execv(exe, argv);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
+/* Open user XDG data root safely: honors absolute XDG_DATA_HOME when home_dir == NULL, else <home>/.local/share. */
+static int desk_open_xdg_share_dir(const char *home_dir, bool create, char *share_path_out, size_t cap) {
+    if (share_path_out && cap) share_path_out[0] = '\0';
+    if (!home_dir || !home_dir[0]) {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        if (xdg && xdg[0] == '/') {
+            int sfd = desk_open_leaf_dir_nofollow(xdg, create, 0755);
+            if (sfd < 0) return -1;
+            struct stat st;
+            if (fstat(sfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+                close(sfd);
+                return -1;
+            }
+            if (share_path_out && cap) snprintf(share_path_out, cap, "%s", xdg);
+            return sfd;
+        }
+    }
+    const char *h = (home_dir && home_dir[0]) ? home_dir : getenv("HOME");
+    if (!h || h[0] != '/') return -1;
+    int hfd = open(h, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (hfd < 0) return -1;
+    int sfd = desk_open_rel_chain_nofollow(hfd, ".local/share", create, 0755);
+    close(hfd);
+    if (sfd >= 0 && share_path_out && cap) {
+        (void)path_join(share_path_out, cap, h, ".local/share");
+    }
+    return sfd;
+}
+#endif
+
+bool desktop_install_os_entry(const char *home_dir, const char *self_exe,
+                              char *msg_out, size_t msg_cap) {
+    if (msg_out && msg_cap) msg_out[0] = '\0';
+#ifdef __APPLE__
+    const char *h = (home_dir && home_dir[0]) ? home_dir : getenv("HOME");
+    if (!h || h[0] != '/') {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "HOME directory is not set");
+        return false;
+    }
+    (void)self_exe;
+    struct stat st;
+    char uapp[4096] = {0};
+    (void)path_join(uapp, sizeof(uapp), h, "Applications/ZaiQ.app");
+    if (stat("/Applications/ZaiQ.app", &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "macOS app bundle ready at /Applications/ZaiQ.app");
+        return true;
+    }
+    if (uapp[0] && stat(uapp, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "macOS app bundle ready at %s", uapp);
+        return true;
+    }
+    if (msg_out && msg_cap) {
+        snprintf(msg_out, msg_cap,
+                 "Install ZaiQ.app via ZaiQ-universal.dmg or `curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh`");
+    }
+    return false;
+#else
+    if (self_exe && self_exe[0]) {
+        for (const unsigned char *p = (const unsigned char *)self_exe; *p; p++) {
+            if (*p < 0x20u || *p == 0x7fu || *p == '"' || *p == '`' || *p == '$' || *p == '\\' || *p == '%') {
+                if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "unsafe characters in executable path");
+                return false;
+            }
+        }
+    }
+    char exe[4096] = {0};
+    resolve_self_exe_path(self_exe, exe, sizeof(exe));
+    if (!exe[0] || exe[0] != '/') {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "could not resolve absolute path to zaiq binary");
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)exe; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu || *p == '"' || *p == '`' || *p == '$' || *p == '\\' || *p == '%') {
+            if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "unsafe characters in executable path");
+            return false;
+        }
+    }
+
+    char share_dir[4096], apps_dir[4096], icons_base[4096], desktop_path[4096], icon_path[4096];
+    int share_fd = desk_open_xdg_share_dir(home_dir, true, share_dir, sizeof(share_dir));
+    if (share_fd < 0) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "XDG data directory is unavailable or unsafe");
+        return false;
+    }
+    int apps_fd = desk_open_rel_chain_nofollow(share_fd, "applications", true, 0755);
+    int icons_fd = desk_open_rel_chain_nofollow(share_fd, "icons/hicolor/scalable/apps", true, 0755);
+    close(share_fd);
+    if (apps_fd < 0 || icons_fd < 0) {
+        if (apps_fd >= 0) close(apps_fd);
+        if (icons_fd >= 0) close(icons_fd);
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "refusing to use symlinked or unsafe XDG directories under %s", share_dir);
+        return false;
+    }
+
+    if (!desk_atomic_write_dirfd(icons_fd, "zaiq.svg", ZAIQ_ICON_SVG, strlen(ZAIQ_ICON_SVG), 0644)) {
+        close(apps_fd);
+        close(icons_fd);
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "refused or failed writing zaiq.svg in %s", share_dir);
+        return false;
+    }
+
+    Buf ent; buf_init(&ent);
+    buf_append_f(&ent,
+                 "[Desktop Entry]\n"
+                 "Version=1.0\n"
+                 "Type=Application\n"
+                 "Name=ZaiQ\n"
+                 "GenericName=AI Agent Workbench\n"
+                 "Comment=Zero-dependency native C11 AI agent harness\n"
+                 "Exec=\"%s\" app\n"
+                 "Icon=zaiq\n"
+                 "Terminal=false\n"
+                 "Categories=Development;IDE;Utility;\n"
+                 "Keywords=ai;agent;code;terminal;zaiq;\n"
+                 "StartupNotify=true\n"
+                 "StartupWMClass=zaiq-desktop\n",
+                 exe);
+    bool wok = desk_atomic_write_dirfd(apps_fd, "zaiq.desktop", ent.data, ent.len, 0644);
+    buf_free(&ent);
+    close(apps_fd);
+    close(icons_fd);
+    if (!wok) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "refused or failed writing zaiq.desktop in %s", share_dir);
+        return false;
+    }
+
+    if (path_join(apps_dir, sizeof(apps_dir), share_dir, "applications")) {
+        run_quiet_helper("update-desktop-database", apps_dir, NULL, NULL);
+    }
+    if (path_join(icons_base, sizeof(icons_base), share_dir, "icons/hicolor")) {
+        run_quiet_helper("gtk-update-icon-cache", "-f", "-t", icons_base);
+    }
+    (void)path_join(desktop_path, sizeof(desktop_path), share_dir, "applications/zaiq.desktop");
+    (void)path_join(icon_path, sizeof(icon_path), share_dir, "icons/hicolor/scalable/apps/zaiq.svg");
+    if (msg_out && msg_cap) {
+        snprintf(msg_out, msg_cap, "installed %s and %s", desktop_path, icon_path);
+    }
+    return true;
+#endif
+}
+
+bool desktop_uninstall_os_entry(const char *home_dir, char *msg_out, size_t msg_cap) {
+    if (msg_out && msg_cap) msg_out[0] = '\0';
+#ifdef __APPLE__
+    const char *h = (home_dir && home_dir[0]) ? home_dir : getenv("HOME");
+    if (!h || h[0] != '/') {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "HOME directory is not set");
+        return false;
+    }
+    if (msg_out && msg_cap) {
+        snprintf(msg_out, msg_cap, "Remove /Applications/ZaiQ.app (or ~/Applications/ZaiQ.app) to uninstall macOS bundle");
+    }
+    return true;
+#else
+    char share_dir[4096], apps_dir[4096], desktop_path[4096], icon_path[4096];
+    int share_fd = desk_open_xdg_share_dir(home_dir, false, share_dir, sizeof(share_dir));
+    if (share_fd < 0) {
+        if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "XDG desktop entry not present");
+        return true;
+    }
+    int apps_fd = desk_open_rel_chain_nofollow(share_fd, "applications", false, 0755);
+    if (apps_fd >= 0) {
+        (void)unlinkat(apps_fd, "zaiq.desktop", 0);
+        close(apps_fd);
+    }
+    int icons_fd = desk_open_rel_chain_nofollow(share_fd, "icons/hicolor/scalable/apps", false, 0755);
+    if (icons_fd >= 0) {
+        (void)unlinkat(icons_fd, "zaiq.svg", 0);
+        close(icons_fd);
+    }
+    close(share_fd);
+    if (path_join(apps_dir, sizeof(apps_dir), share_dir, "applications")) {
+        run_quiet_helper("update-desktop-database", apps_dir, NULL, NULL);
+    }
+    (void)path_join(desktop_path, sizeof(desktop_path), share_dir, "applications/zaiq.desktop");
+    (void)path_join(icon_path, sizeof(icon_path), share_dir, "icons/hicolor/scalable/apps/zaiq.svg");
+    if (msg_out && msg_cap) {
+        snprintf(msg_out, msg_cap, "removed %s and %s", desktop_path, icon_path);
+    }
+    return true;
+#endif
+}
+
+void desktop_server_wait_window(DesktopServer *srv, volatile sig_atomic_t *cancel_flag, pid_t win_pid) {
     if (!srv) return;
     while (!atomic_load(&srv->stop) && !cancel_flag_is_set(cancel_flag)) {
+        if (win_pid > 0) {
+            int wst = 0;
+            pid_t wr = waitpid(win_pid, &wst, WNOHANG);
+            if (wr == win_pid || (wr < 0 && errno == ECHILD)) {
+                win_pid = -1;
+                break; /* user closed native window -> cleanly shut down loopback daemon */
+            }
+        }
         struct pollfd pfd = { .fd = srv->wake_pipe[0], .events = POLLIN };
-        int pr = poll(&pfd, 1, 200);
+        int pr = poll(&pfd, 1, 150);
         if (pr < 0 && errno == EINTR) continue;
     }
+    if (win_pid > 0) {
+        (void)kill(win_pid, SIGTERM);
+        for (int i = 0; i < 40; i++) {
+            int wst = 0;
+            pid_t wr = waitpid(win_pid, &wst, WNOHANG);
+            if (wr == win_pid || (wr < 0 && errno == ECHILD)) {
+                win_pid = -1;
+                break;
+            }
+            struct pollfd dummy = { .fd = -1, .events = 0 };
+            (void)poll(&dummy, 0, 25);
+        }
+        if (win_pid > 0) {
+            (void)kill(win_pid, SIGKILL);
+            int wst = 0;
+            while (waitpid(win_pid, &wst, 0) < 0 && errno == EINTR) {}
+        }
+    }
+}
+
+void desktop_server_wait(DesktopServer *srv, volatile sig_atomic_t *cancel_flag) {
+    desktop_server_wait_window(srv, cancel_flag, -1);
 }
 
 void desktop_server_stop(DesktopServer *srv) {

@@ -31,7 +31,7 @@ S5Y_SRC := tests/stress_5year.c
 
 LIB_HDR := src/core.h src/json.h src/store.h src/compact.h src/http.h src/tools.h src/session.h src/ui.h src/agy.h src/codex.h src/image.h src/subagent.h src/ext.h src/mcp.h src/web.h src/browser.h src/migrate.h src/odd.h src/cron.h src/codegraph.h src/docs.h src/desktop.h src/desktop_assets.h
 
-.PHONY: all install uninstall test asan stress stress-asan stress-tsan stress-5yr stress-50yr bench clean
+.PHONY: all desktop-window assets install uninstall test asan stress stress-asan stress-tsan stress-5yr stress-50yr bench clean
 
 all: $(BUILD)/zaiq
 
@@ -40,6 +40,19 @@ $(BUILD):
 
 $(BUILD)/zaiq: $(LIB_SRC) $(CLI_SRC) $(LIB_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc $(LIB_SRC) $(CLI_SRC) -o $@
+
+# Native ~35 KB Linux GTK3/WebKitGTK dlopen shell (always dynamically linked, zero -dev headers needed)
+WIN_CC ?= cc
+$(BUILD)/zaiq-window: packaging/linux/zaiq_window_linux.c | $(BUILD)
+	$(WIN_CC) -std=c11 -O2 -Wall -Wextra -Werror -Wshadow -Wpedantic packaging/linux/zaiq_window_linux.c -ldl -o $@
+
+desktop-window:
+ifeq ($(UNAME_S),Linux)
+	$(MAKE) $(BUILD)/zaiq-window
+endif
+
+assets:
+	python3 scripts/gen_desktop_assets.py
 
 $(BUILD)/test_harn: $(LIB_SRC) $(TST_SRC) $(LIB_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -O2 -Isrc $(LIB_SRC) $(TST_SRC) -o $@
@@ -90,9 +103,13 @@ install: $(BUILD)/zaiq
 	mkdir -p $(BINDIR)
 	install -m 755 $(BUILD)/zaiq $(BINDIR)/zaiq
 	-$(STRIP_CMD) $(BINDIR)/zaiq 2>/dev/null || true
+	@if [ -f "$(BUILD)/zaiq-window" ]; then \
+		install -m 755 $(BUILD)/zaiq-window $(BINDIR)/zaiq-window; \
+		$(STRIP_CMD) $(BINDIR)/zaiq-window 2>/dev/null || true; \
+	fi
 
 uninstall:
-	rm -f $(BINDIR)/zaiq
+	rm -f $(BINDIR)/zaiq $(BINDIR)/zaiq-window
 
 clean:
 	rm -rf $(BUILD)

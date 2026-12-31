@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZaiQ Desktop</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect x='20' y='20' width='472' height='472' rx='108' fill='%23111318' stroke='%23262A34' stroke-width='4'/%3E%3Cpolygon points='122,116 346,116 274,188 122,188' fill='%23BAE6FD'/%3E%3Cpolygon points='238,324 390,324 390,396 166,396' fill='%23BAE6FD'/%3E%3Cpolygon points='346,116 388,174 166,396 124,338' fill='%2360A5FA'/%3E%3C/svg%3E">
 <style>
 :root{
   --bg:#090A0C;
@@ -586,6 +587,46 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .cmdk-item:hover,.cmdk-item.sel{background:var(--surf2);color:var(--tx)}
 .cmdk-item .cmdk-g{font-family:var(--mono);font-size:11px;color:var(--tx3)}
 
+/* Workspace Switcher & Inline Modals */
+.ws-btn{
+  height:30px;padding:0 9px;border-radius:7px;
+  background:rgba(255,255,255,.025);border:1px solid var(--bd);
+  color:var(--tx2);font-size:12px;
+  display:flex;align-items:center;gap:7px;
+  transition:background .12s,border-color .12s,color .12s;
+}
+.ws-btn:hover{background:var(--surf);border-color:var(--bd2);color:var(--tx)}
+.ws-btn-name{flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono);font-size:11.6px}
+.repo-pill{cursor:pointer;transition:border-color .12s,color .12s}
+.repo-pill:hover{border-color:var(--bd2);color:var(--tx)}
+
+.modal-bg{
+  position:fixed;inset:0;z-index:85;
+  background:rgba(4,5,7,.72);backdrop-filter:blur(4px);
+  display:none;align-items:center;justify-content:center;padding:20px;
+}
+.modal-bg.open{display:flex}
+.modal{
+  width:460px;max-width:94vw;border-radius:11px;overflow:hidden;
+  background:var(--surf);border:1px solid var(--bd2);
+  box-shadow:0 24px 64px rgba(0,0,0,.78);
+  padding:16px 18px;display:flex;flex-direction:column;gap:12px;
+}
+.modal h3{font-size:14.5px;font-weight:600;letter-spacing:-.015em;color:var(--tx)}
+.modal p{font-size:12.5px;color:var(--tx2);line-height:1.5}
+.modal-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+.ws-list{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
+.ws-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 10px;border-radius:7px;border:1px solid var(--bd);background:var(--side);
+  cursor:pointer;text-align:left;transition:border-color .1s,background .1s;
+}
+.ws-row:hover{border-color:var(--bd2);background:var(--surf2)}
+.ws-row.act{border-color:var(--bd-acc);background:var(--acc-dim)}
+.ws-row-main{min-width:0;display:flex;flex-direction:column;gap:2px}
+.ws-row-t{font-size:12.6px;font-weight:600;color:var(--tx);display:flex;align-items:center;gap:6px}
+.ws-row-p{font-family:var(--mono);font-size:11px;color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
 /* Toast */
 .toast{
   position:fixed;bottom:18px;right:18px;z-index:95;
@@ -602,8 +643,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   <aside class="side">
     <div class="brand">
       <div class="logo-mark" aria-hidden="true">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-          <path d="M3 3.5H13L3.6 12.5H13" stroke="#7DD3FC" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <svg width="16" height="16" viewBox="0 0 512 512" fill="none">
+          <polygon points="122,116 346,116 274,188 122,188" fill="#BAE6FD"/>
+          <polygon points="238,324 390,324 390,396 166,396" fill="#BAE6FD"/>
+          <polygon points="346,116 388,174 166,396 124,338" fill="#60A5FA"/>
         </svg>
       </div>
       <span class="brand-name">ZaiQ</span>
@@ -611,6 +654,11 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     </div>
 
     <div class="side-act">
+      <button class="ws-btn" id="btnWsSwitch" type="button" title="Switch workspace folder (Ctrl+O / Cmd+O)">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M2 4.5a1 1 0 011-1h3.2l1.3 1.5H13a1 1 0 011 1v5.5a1 1 0 01-1 1H3a1 1 0 01-1-1V4.5z" stroke-linejoin="round"/></svg>
+        <span class="ws-btn-name" id="wsSideName">.</span>
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
       <button class="btn-new" id="btnNewChat" type="button">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10" stroke-linecap="round"/></svg>
         <span>New chat</span>
@@ -656,7 +704,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   <main class="main">
     <header class="top">
       <div class="top-title" id="topTitle">New Chat</div>
-      <span class="repo-pill" id="cwdPill">.</span>
+      <button class="repo-pill" id="cwdPill" type="button" title="Click to switch workspace">.</button>
       <div class="top-sp"></div>
       <span class="live-ind" id="ssePill"><span class="live-dot"></span><span id="sseTxt">Connecting</span></span>
       <button class="top-btn" id="btnCmdK" type="button" title="Command palette (Ctrl+K / Cmd+K)">Ctrl K</button>
@@ -849,6 +897,38 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   <div class="cmdk" role="dialog" aria-label="Command palette">
     <input class="cmdk-in" id="cmdkInp" placeholder="Jump to view, chat, or action...">
     <div class="cmdk-list" id="cmdkList"></div>
+  </div>
+</div>
+
+<!-- WORKSPACE SWITCHER MODAL -->
+<div class="modal-bg" id="wsModalBg">
+  <div class="modal" role="dialog" aria-label="Switch workspace" style="width:520px">
+    <div class="card-h" style="margin-bottom:0">
+      <h3>Switch Workspace</h3>
+      <button class="btn pri" id="btnWsPick" type="button">Open Folder…</button>
+    </div>
+    <p>Choose a recent project or enter an absolute directory path without leaving ZaiQ Desktop.</p>
+    <div class="pop-row">
+      <input class="inp mono" id="wsPathInp" style="flex:1;min-width:0" placeholder="/path/to/your/project">
+      <button class="btn" id="btnWsOpenPath" type="button">Open</button>
+    </div>
+    <div class="ws-list" id="wsList"></div>
+    <div class="modal-acts">
+      <button class="btn" id="btnWsClose" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- REUSABLE OBSIDIAN PRECISION INLINE MODAL (replaces window.prompt / window.confirm) -->
+<div class="modal-bg" id="dlgBg">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <h3 id="dlgTitle">Confirm</h3>
+    <p id="dlgDesc"></p>
+    <input class="inp" id="dlgInp" style="display:none">
+    <div class="modal-acts">
+      <button class="btn" id="dlgCancel" type="button">Cancel</button>
+      <button class="btn pri" id="dlgOk" type="button">Confirm</button>
+    </div>
   </div>
 </div>
 
@@ -1156,6 +1236,8 @@ function renderTelemetry(){
   $("oddPillTxt").textContent=`ODD: ${st.odd_mode||"auto"}`;
   const repo=(st.cwd_short||st.cwd||".")+(st.git_branch?(" · "+st.git_branch):"");
   $("cwdPill").textContent=repo;
+  const wsName=$("wsSideName");
+  if(wsName)wsName.textContent=st.cwd_short||st.cwd||".";
 }
 
 async function loadState(){
@@ -1197,8 +1279,8 @@ function renderChats(){
         const btn=e.target.closest("button");
         const act=btn&&btn.dataset.a;
         if(act==="pin"){e.stopPropagation();await api("/api/chats/pin",{method:"POST",body:JSON.stringify({id:c.id,pinned:!c.pinned})});loadChats();return;}
-        if(act==="ren"){e.stopPropagation();const nt=prompt("Rename session:",c.title);if(nt&&nt.trim()){await api("/api/chats/rename",{method:"POST",body:JSON.stringify({id:c.id,title:nt.trim()})});loadChats();}return;}
-        if(act==="del"){e.stopPropagation();if(confirm("Delete session '"+c.title+"'?")){await api("/api/chats/delete",{method:"POST",body:JSON.stringify({id:c.id})});if(S.activeChat===c.id)S.activeChat="";await loadChats();if(S.activeChat){await loadMessages(S.activeChat);loadState();}else{S.messages=[];renderFeed(true);}}return;}
+        if(act==="ren"){e.stopPropagation();const nt=await modalPrompt("Rename session","Enter a new title for this chat session.",c.title,"Session title");if(nt&&nt.trim()){const clean=nt.trim();await api("/api/chats/rename",{method:"POST",body:JSON.stringify({id:c.id,title:clean})});if(c.id===S.activeChat)$("topTitle").textContent=clean;loadChats();}return;}
+        if(act==="del"){e.stopPropagation();if(await modalConfirm("Delete session",`Delete "${c.title}" permanently? This cannot be undone.`,"Delete",true)){await api("/api/chats/delete",{method:"POST",body:JSON.stringify({id:c.id})});if(S.activeChat===c.id)S.activeChat="";await loadChats();if(S.activeChat){await loadMessages(S.activeChat);loadState();}else{S.messages=[];renderFeed(true);}}return;}
         S.activeChat=c.id;
         await api("/api/chats/select",{method:"POST",body:JSON.stringify({id:c.id})});
         $("topTitle").textContent=c.title;
@@ -1224,7 +1306,7 @@ async function loadMessages(id){
 function renderFeed(forceBottom){
   const f=$("chatFeed");
   if(!S.messages.length&&!S.running){
-    f.innerHTML=`<div class="hero"><div class="hero-hd"><div class="hero-mark"><svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M3 3.5H13L3.6 12.5H13" stroke="#7DD3FC" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></div><h1>ZaiQ Desktop</h1></div><p>Native C11 agent workbench · 128K hard context cap · deterministic ≤5K working memory · sub-microsecond mmap pointers.</p><div class="qgrid"><button class="qcard" type="button" data-q="graph"><b>Inspect CodeGraph</b><span>Map symbol hubs and depth-2 blast radius in milliseconds</span></button><button class="qcard" type="button" data-q="odd"><b>Classify ODD Risk</b><span>Inspect active specs and check current git diff risk tier</span></button><button class="qcard" type="button" data-q="memory"><b>Search Memory Vault</b><span>Query project M# and global G# trigram indexes</span></button><button class="qcard" type="button" data-q="agents"><b>Launch Subagent Swarm</b><span>Run up to 4 parallel isolated workers with auto-ingestion</span></button></div></div>`;
+    f.innerHTML=`<div class="hero"><div class="hero-hd"><div class="hero-mark"><svg width="22" height="22" viewBox="0 0 512 512" fill="none"><polygon points="122,116 346,116 274,188 122,188" fill="#BAE6FD"/><polygon points="238,324 390,324 390,396 166,396" fill="#BAE6FD"/><polygon points="346,116 388,174 166,396 124,338" fill="#60A5FA"/></svg></div><h1>ZaiQ Desktop</h1></div><p>Native C11 agent workbench · 128K hard context cap · deterministic ≤5K working memory · sub-microsecond mmap pointers.</p><div class="qgrid"><button class="qcard" type="button" data-q="graph"><b>Inspect CodeGraph</b><span>Map symbol hubs and depth-2 blast radius in milliseconds</span></button><button class="qcard" type="button" data-q="odd"><b>Classify ODD Risk</b><span>Inspect active specs and check current git diff risk tier</span></button><button class="qcard" type="button" data-q="memory"><b>Search Memory Vault</b><span>Query project M# and global G# trigram indexes</span></button><button class="qcard" type="button" data-q="agents"><b>Launch Subagent Swarm</b><span>Run up to 4 parallel isolated workers with auto-ingestion</span></button></div></div>`;
     f.querySelectorAll(".qcard").forEach(q=>q.onclick=()=>{
       if(q.dataset.q==="odd"){toggleInspector(true);setInspTab("odd");}
       else switchView(q.dataset.q);
@@ -1487,10 +1569,82 @@ function renderInsp(){
   }
 }
 
+/* Reusable Obsidian Precision Modal (replaces native window.prompt / window.confirm) */
+let _dlgResolve=null;
+function closeDlg(val){
+  const r=_dlgResolve;_dlgResolve=null;
+  $("dlgBg").classList.remove("open");
+  if(r)r(val);
+}
+function openDlg(opts){
+  return new Promise(resolve=>{
+    if(_dlgResolve)_dlgResolve(opts.mode==="prompt"?null:false);
+    _dlgResolve=resolve;
+    $("dlgTitle").textContent=opts.title||"Confirm";
+    $("dlgDesc").textContent=opts.desc||"";
+    const inp=$("dlgInp"),ok=$("dlgOk");
+    ok.textContent=opts.okLabel||"Confirm";
+    ok.className="btn "+(opts.danger?"danger":"pri");
+    if(opts.mode==="prompt"){
+      inp.style.display="block";
+      inp.value=opts.value||"";
+      inp.placeholder=opts.placeholder||"";
+      $("dlgBg").classList.add("open");
+      inp.focus();inp.select();
+    }else{
+      inp.style.display="none";
+      $("dlgBg").classList.add("open");
+      ok.focus();
+    }
+  });
+}
+function modalPrompt(title,desc,value,placeholder){
+  return openDlg({mode:"prompt",title,desc,value,placeholder,okLabel:"Save"});
+}
+function modalConfirm(title,desc,okLabel,danger){
+  return openDlg({mode:"confirm",title,desc,okLabel:okLabel||"Confirm",danger:!!danger});
+}
+
+/* Workspace Switcher Modal */
+async function openWsModal(){
+  $("wsModalBg").classList.add("open");
+  $("wsPathInp").value=(S.state&&S.state.cwd)||"";
+  const el=$("wsList");
+  el.innerHTML='<div class="chat-empty">Loading workspaces...</div>';
+  try{
+    const r=await api("/api/workspaces");
+    const list=r.workspaces||[];
+    el.innerHTML=list.length?list.map(w=>
+      `<button class="ws-row${w.active?" act":""}" type="button" data-p="${esc(w.path)}"><div class="ws-row-main"><div class="ws-row-t"><span>${esc(w.name)}</span>${w.git_branch?`<span class="tag">${esc(w.git_branch)}</span>`:""}</div><div class="ws-row-p">${esc(w.path)}</div></div>${w.active?'<span class="tag acc">active</span>':""}</button>`
+    ).join(""):'<div class="chat-empty">No recent workspaces yet.</div>';
+    el.querySelectorAll(".ws-row").forEach(row=>row.onclick=()=>selectWorkspace(row.dataset.p));
+  }catch(e){el.innerHTML=`<div class="chat-empty">${esc(e.message)}</div>`;}
+}
+function closeWsModal(){$("wsModalBg").classList.remove("open");}
+async function selectWorkspace(path){
+  const p=String(path||"").trim();
+  if(!p)return;
+  try{
+    const r=await api("/api/workspace/select",{method:"POST",body:JSON.stringify({path:p})});
+    closeWsModal();
+    S.activeChat="";S.messages=[];S.inspMem=null;S.inspRefs=null;S.cgNodes=[];S.cgEdges=[];
+    $("topTitle").textContent="New Chat";
+    await loadState();
+    await loadChats();
+    await loadMessages(S.activeChat||"default");
+    await loadOdd();
+    if($("v-memory").classList.contains("act"))searchMem();
+    if($("v-graph").classList.contains("act"))loadGraph(false);
+    if($("v-ext").classList.contains("act"))loadExt();
+    toast("Workspace: "+(r.cwd_short||p));
+  }catch(e){toast(e.message);}
+}
+
 /* Command Palette (Cmd+K / Ctrl+K) */
 function buildCmdItems(q){
   const term=q.trim().toLowerCase();
   const base=[
+    {label:"Switch workspace / Open folder...",group:"Workspace",run:()=>openWsModal()},
     {label:"New chat session",group:"Action",run:()=>$("btnNewChat").click()},
     {label:"Toggle right inspector",group:"View",run:()=>toggleInspector()},
     {label:"Go to Chat",group:"View",run:()=>switchView("chat")},
@@ -1615,11 +1769,38 @@ document.addEventListener("click",e=>{
     openCfgPop(false);
   }
 });
+$("dlgBg").onclick=e=>{if(e.target===$("dlgBg"))closeDlg($("dlgInp").style.display==="block"?null:false);};
+$("dlgCancel").onclick=()=>closeDlg($("dlgInp").style.display==="block"?null:false);
+$("dlgOk").onclick=()=>closeDlg($("dlgInp").style.display==="block"?$("dlgInp").value:true);
+$("dlgInp").onkeydown=e=>{
+  if(e.key==="Enter"){e.preventDefault();closeDlg($("dlgInp").value);}
+  if(e.key==="Escape"){e.preventDefault();closeDlg(null);}
+};
+
+$("btnWsSwitch").onclick=openWsModal;
+$("cwdPill").onclick=openWsModal;
+$("btnWsClose").onclick=closeWsModal;
+$("wsModalBg").onclick=e=>{if(e.target===$("wsModalBg"))closeWsModal();};
+$("btnWsOpenPath").onclick=()=>selectWorkspace($("wsPathInp").value);
+$("wsPathInp").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();selectWorkspace($("wsPathInp").value);}};
+$("btnWsPick").onclick=async()=>{
+  try{
+    const r=await api("/api/workspace/pick",{method:"POST",body:"{}"});
+    if(!r.supported){toast("Enter a folder path below (native picker unavailable)");$("wsPathInp").focus();$("wsPathInp").select();return;}
+    if(!r.cancelled&&r.path)await selectWorkspace(r.path);
+  }catch(e){toast(e.message);}
+};
+
 document.addEventListener("keydown",e=>{
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();$("cmdkBg").classList.contains("open")?closeCmdK():openCmdK();return;}
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="o"){e.preventDefault();$("wsModalBg").classList.contains("open")?closeWsModal():openWsModal();return;}
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="i"){e.preventDefault();toggleInspector();return;}
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="n"){e.preventDefault();$("btnNewChat").click();return;}
-  if(e.key==="Escape"){closeCmdK();openCfgPop(false);}
+  if(e.key==="Escape"){
+    if($("dlgBg").classList.contains("open")){closeDlg($("dlgInp").style.display==="block"?null:false);return;}
+    if($("wsModalBg").classList.contains("open")){closeWsModal();return;}
+    closeCmdK();openCfgPop(false);
+  }
 });
 window.addEventListener("resize",()=>{if($("v-graph").classList.contains("act"))drawGraph();});
 
@@ -1655,7 +1836,7 @@ $("btnCrAdd").onclick=async()=>{
   }catch(e){toast(e.message);}
 };
 $("btnMigDry").onclick=async()=>{try{$("migOut").textContent="Scanning...";const r=await api("/api/migrate/run",{method:"POST",body:JSON.stringify({source:$("migSrc").value,apply:false})});$("migOut").textContent=r.report||JSON.stringify(r,null,2);}catch(e){toast(e.message);}};
-$("btnMigApply").onclick=async()=>{try{if(!confirm("Apply non-destructive migration into ~/.zaiq?"))return;$("migOut").textContent="Migrating...";const r=await api("/api/migrate/run",{method:"POST",body:JSON.stringify({source:$("migSrc").value,apply:true})});$("migOut").textContent=r.report||JSON.stringify(r,null,2);loadExt();}catch(e){toast(e.message);}};
+$("btnMigApply").onclick=async()=>{try{if(!await modalConfirm("Apply Migration","Import discovered skills, rules, MCP servers, and memories non-destructively into ~/.zaiq?","Apply Migration",false))return;$("migOut").textContent="Migrating...";const r=await api("/api/migrate/run",{method:"POST",body:JSON.stringify({source:$("migSrc").value,apply:true})});$("migOut").textContent=r.report||JSON.stringify(r,null,2);loadExt();}catch(e){toast(e.message);}};
 
 (async()=>{
   try{

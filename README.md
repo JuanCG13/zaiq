@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/zaiq-logo.jpg" alt="ZaiQ — Zero-Dependency C11 Agent Harness" width="760" />
+  <img src="assets/zaiq-logo-banner.svg" alt="ZaiQ — Zero-Dependency C11 Agent Harness" width="840" />
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~959 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native Obsidian Precision desktop app (~970 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and runs a native **Obsidian Precision Desktop App (`zaiq app`)** using thin OS WebViews (`~55 KB` `WKWebView` on macOS, `~19 KB` `dlopen` WebKitGTK on Linux, zero Electron).
 
 ### By the Numbers (`v1.11.0`)
 
@@ -48,7 +48,7 @@ Modern coding agents optimize for different constraints. The table below compare
 | **Context Compaction** | **Deterministic `≤5K` tiered roll in `~47–71 µs`** (`0` LLM calls, pinned invariants never evicted) | LLM-based `/compact` summarization | LLM-based compaction / thread roll | LLM-based tree-session compaction | LLM-based compaction | LLM-based `/compress` |
 | **Durable Memory** | **O(1) `mmap` + `pread` + `mem.tri` trigram sidecar** (`2M` records tested: `7 µs` miss / `112 µs` hit, `flock`-safe) | Markdown files (`CLAUDE.md` / auto-memory notes) | `AGENTS.md` + local session rollout files | Tree-structured JSONL sessions + extensions | SQLite (Drizzle) sessions + `AGENTS.md` | `GEMINI.md` + file-based memory |
 | **Monorepo CodeGraph** | **Built-in C11 incremental v2 trigram CSR (`graph.idx`)** — `60 µs` p50 on Linux kernel (`2.49M` syms) | Shell `grep` / `ripgrep` + optional LSP/MCP | Shell `ripgrep` + optional MCP | 4-tool minimalist core (`read`/`write`/`edit`/`bash`) | Built-in `ripgrep` + optional LSP/MCP | Shell `grep` / `glob` + optional MCP |
-| **Native Desktop App** | **Built-in `zaiq app` (`12.9 KB` gzip UI)** over `127.0.0.1:0` HTTP/SSE (`0` Electron) | Separate Electron desktop app / web UI | Separate Codex app / IDE extension | Terminal-first (extensible via RPC/SDK) | Separate Tauri desktop / web client | Terminal-first / IDE companion |
+| **Native Desktop App** | **Built-in `zaiq app` (`23.5 KB` gzip Obsidian Precision UI)** over `127.0.0.1:0` HTTP/SSE (`0` Electron) | Separate Electron desktop app / web UI | Separate Codex app / IDE extension | Terminal-first (extensible via RPC/SDK) | Separate Tauri desktop / web client | Terminal-first / IDE companion |
 | **Web Search & Browser** | **Built-in zero-key federated C11 search + pure-C11 CDP micro-browser** (Lightpanda / Chrome) | Provider web search tool + MCP | Built-in OpenAI web search (`--search`) | Via extensions / MCP | Provider web search + MCP | Built-in Google Search grounding |
 | **OS Automations / Crons** | **Built-in zero-idle OS crons** (`systemd`/`launchd`/`crontab`, `flock`, auto log rotation) | Cloud / desktop scheduled tasks or external cron | External scheduler / CI / cloud tasks | Via custom extensions or external cron | External scheduler / SDK | External scheduler / headless `-p` |
 | **LLM Providers** | **Multi-provider**: OpenAI, Codex Device Code, OpenRouter, any OpenAI-compatible API, Ollama/vLLM, optional local CLI | Anthropic Claude (API / Claude Max / Bedrock / Vertex) | OpenAI / ChatGPT Codex (plus custom OpenAI-compat providers) | **Multi-provider** (`pi-ai`: OpenAI, Anthropic, Google, Ollama, etc.) | **Multi-provider** (Vercel AI SDK: 75+ providers + local) | Google Gemini (API / Vertex / Google account) |
@@ -68,7 +68,7 @@ Modern coding agents optimize for different constraints. The table below compare
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
 | **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~959 KB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
-| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **12.9 KB gzip** pastel-blue dark UI over `127.0.0.1:0` HTTP/1.1 + SSE |
+| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **23.5 KB gzip** Obsidian Precision UI + `~19–55 KB` native WebView over `127.0.0.1:0` HTTP/1.1 + SSE |
 | **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` + `mem.tri` trigram sidecar** (`1.47 µs` at 10K · `7 µs` miss / `112 µs` hit at `2M` records, `flock`-safe) |
 | **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 CodeGraph v2 trigram CSR (`60 µs` on Linux kernel)**: `graph_find`, `graph_refs`, `graph_map` |
 | **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick, 50-yr verified)** |
@@ -123,20 +123,23 @@ The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% st
 ### Linux (Ubuntu / Debian / Fedora / Arch / Alpine)
 
 ```bash
-# One-line install into ~/.local/bin/zaiq (prebuilt static binary + SHA-256 verify; auto source fallback)
+# One-step CLI + Native Desktop App + Launcher Icon (SHA-256 verified; pass --no-desktop on headless servers)
 curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
-*(No compiler needed for Linux x86_64 / arm64 releases. For `--from-source` builds: `sudo apt install -y build-essential curl git` on Debian/Ubuntu, or `sudo dnf install -y gcc make curl git` on Fedora. Optional for `Ctrl+V` clipboard images: `wl-clipboard` on Wayland or `xclip` on X11.)*
+- **Debian / Ubuntu `.deb` (one-click GUI or `apt`):** download `zaiq_<ver>_amd64.deb` or `zaiq_<ver>_arm64.deb` from [GitHub Releases](https://github.com/JuanCG13/zaiq/releases/latest) and run `sudo apt install ./zaiq_*_amd64.deb` (~445 KB — installs `zaiq`, the ~19 KB native `zaiq-window` WebKitGTK shell, Memory Ribbon Fold icon, and desktop launcher).
+- **Manual launcher toggle:** `zaiq app --install-desktop` / `zaiq app --uninstall-desktop`.
+- *(No compiler needed for prebuilt releases. Uses native GTK3/WebKitGTK when available on Ubuntu/Fedora/GNOME/KDE and falls back automatically to Chromium `--app`. Optional for `Ctrl+V` CLI clipboard images: `wl-clipboard` on Wayland or `xclip` on X11.)*
 
-### macOS (Apple Silicon & Intel)
+### macOS (Apple Silicon & Intel — Universal 2 Native App)
 
 ```bash
-# One-line install into ~/.local/bin/zaiq (prebuilt arm64 / x86_64 binary + SHA-256 verify)
+# One-step CLI + /Applications/ZaiQ.app (Universal 2 native WKWebView, ~1.1 MB, zero Chrome, zero quarantine)
 curl -fsSL https://raw.githubusercontent.com/JuanCG13/zaiq/main/install.sh | sh
 ```
 
-*(No Xcode required for prebuilt macOS releases. For `--from-source`, run `xcode-select --install` first. macOS clipboard images work out of the box via `osascript` / `pbpaste`; install `brew install pngpaste` for fastest `Ctrl+V` image paste.)*
+- **Drag-and-drop `.dmg`:** download `ZaiQ-v<ver>-universal.dmg` (~1.1 MB) from [GitHub Releases](https://github.com/JuanCG13/zaiq/releases/latest) and drag **ZaiQ.app** into **Applications** (built with a ~55 KB native Objective-C `WKWebView` shell — zero Electron, zero Chrome dependency, in-app Workspace Switcher with `⌘O`).
+- *(Pass `--no-desktop` to `install.sh` for CLI-only installation. For `--from-source`, run `xcode-select --install` first. macOS clipboard images work out of the box via `osascript` / `pbpaste`; install `brew install pngpaste` for fastest `Ctrl+V` CLI image paste.)*
 
 ### Windows (via WSL2)
 

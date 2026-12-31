@@ -58,7 +58,7 @@ jobs:
         with:
           ref: refs/tags/${{ steps.meta.outputs.tag }}
 
-      - name: Build, verify, and package static Linux release binary (musl)
+      - name: Build, verify, and package static Linux release binary (musl) + native window + .deb
         if: matrix.kind == 'linux-musl'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -75,15 +75,24 @@ jobs:
           strip build/zaiq
           ls -lh build/zaiq
           ./build/zaiq --version
+          # Build tiny (~35 KB) dynamic dlopen GTK3/WebKitGTK desktop shell (zero -dev headers!)
+          make WIN_CC=gcc desktop-window
+          strip build/zaiq-window
+          ./build/zaiq-window --help
+          ls -lh build/zaiq-window
           STAGE="dist/stage-${TARGET}"
           mkdir -p "$STAGE"
           cp build/zaiq "$STAGE/zaiq"
-          chmod 755 "$STAGE/zaiq"
+          cp build/zaiq-window "$STAGE/zaiq-window"
+          chmod 755 "$STAGE/zaiq" "$STAGE/zaiq-window"
           cp LICENSE README.md "$STAGE/"
-          tar -czf "dist/zaiq-${TAG}-${TARGET}.tar.gz" -C "$STAGE" zaiq LICENSE README.md
-          ls -lh "dist/zaiq-${TAG}-${TARGET}.tar.gz"
+          tar -czf "dist/zaiq-${TAG}-${TARGET}.tar.gz" -C "$STAGE" zaiq zaiq-window LICENSE README.md
+          DEB_ARCH="amd64"
+          if [[ "$TARGET" == *arm64* ]]; then DEB_ARCH="arm64"; fi
+          bash packaging/linux/build_deb.sh "$TAG" "$DEB_ARCH" build/zaiq build/zaiq-window dist
+          ls -lh dist/
 
-      - name: Build, verify, and package macOS arm64 + x86_64 release binaries
+      - name: Build, verify, and package macOS arm64 + x86_64 binaries + Universal 2 .app/.dmg
         if: matrix.kind == 'darwin-all'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -101,7 +110,7 @@ jobs:
           cp build/zaiq dist/stage-darwin-arm64/zaiq
           chmod 755 dist/stage-darwin-arm64/zaiq
           cp LICENSE README.md dist/stage-darwin-arm64/
-          tar -czf "dist/zaiq-${TAG}-darwin-arm64.tar.gz" -C dist/stage-darwin-arm64 zaiq LICENSE README.md
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "dist/zaiq-${TAG}-darwin-arm64.tar.gz" -C dist/stage-darwin-arm64 zaiq LICENSE README.md
 
           make clean
           make CC=clang OPT="-O3 -arch x86_64 -mmacosx-version-min=12.0" all
@@ -113,14 +122,23 @@ jobs:
           cp build/zaiq dist/stage-darwin-x86_64/zaiq
           chmod 755 dist/stage-darwin-x86_64/zaiq
           cp LICENSE README.md dist/stage-darwin-x86_64/
-          tar -czf "dist/zaiq-${TAG}-darwin-x86_64.tar.gz" -C dist/stage-darwin-x86_64 zaiq LICENSE README.md
-          ls -lh dist/zaiq-*.tar.gz
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "dist/zaiq-${TAG}-darwin-x86_64.tar.gz" -C dist/stage-darwin-x86_64 zaiq LICENSE README.md
+
+          bash packaging/macos/build_macos_app.sh "$TAG" \
+            dist/stage-darwin-arm64/zaiq \
+            dist/stage-darwin-x86_64/zaiq \
+            dist
+          ls -lh dist/
 
       - name: Upload target archive(s)
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/zaiq-*.tar.gz
+          path: |
+            dist/zaiq-*.tar.gz
+            dist/zaiq_*.deb
+            dist/ZaiQ-*.tar.gz
+            dist/ZaiQ-*.dmg
           if-no-files-found: error
 
   publish-release:
@@ -165,11 +183,16 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          VER="${TAG#v}"
           FILES=(
             "zaiq-${TAG}-linux-x86_64.tar.gz"
             "zaiq-${TAG}-linux-arm64.tar.gz"
+            "zaiq_${VER}_amd64.deb"
+            "zaiq_${VER}_arm64.deb"
             "zaiq-${TAG}-darwin-arm64.tar.gz"
             "zaiq-${TAG}-darwin-x86_64.tar.gz"
+            "ZaiQ-${TAG}-universal.app.tar.gz"
+            "ZaiQ-${TAG}-universal.dmg"
           )
           for f in "${FILES[@]}"; do
             if [[ ! -f "$f" ]]; then
@@ -189,11 +212,16 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
+          VER="${TAG#v}"
           ASSETS=(
             "dist/zaiq-${TAG}-linux-x86_64.tar.gz"
             "dist/zaiq-${TAG}-linux-arm64.tar.gz"
+            "dist/zaiq_${VER}_amd64.deb"
+            "dist/zaiq_${VER}_arm64.deb"
             "dist/zaiq-${TAG}-darwin-arm64.tar.gz"
             "dist/zaiq-${TAG}-darwin-x86_64.tar.gz"
+            "dist/ZaiQ-${TAG}-universal.app.tar.gz"
+            "dist/ZaiQ-${TAG}-universal.dmg"
             "dist/SHA256SUMS.txt"
           )
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
