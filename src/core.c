@@ -618,3 +618,58 @@ bool read_file_range(const char *path, int start_line, int end_line, Buf *out, i
     buf_free(&raw);
     return true;
 }
+
+static bool is_exec_regular_file(const char *p) {
+    if (!p || !p[0]) return false;
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0;
+}
+
+bool core_resolve_exec(const char *cmd, char *out, size_t cap) {
+    if (!cmd || !cmd[0] || !out || cap < 2u) return false;
+    out[0] = '\0';
+    if (strchr(cmd, '/') != NULL) {
+        if (!is_exec_regular_file(cmd)) return false;
+        char rp[4096];
+        const char *src = realpath(cmd, rp) ? rp : cmd;
+        size_t sl = strlen(src);
+        if (sl >= cap) return false;
+        memcpy(out, src, sl + 1u);
+        return true;
+    }
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) return false;
+    size_t clen = strlen(cmd);
+    const char *p = path;
+    while (*p) {
+        const char *col = strchr(p, ':');
+        size_t dl = col ? (size_t)(col - p) : strlen(p);
+        char cand[4096];
+        if (dl == 0) {
+            if (clen + 3u <= sizeof(cand)) {
+                cand[0] = '.';
+                cand[1] = '/';
+                memcpy(cand + 2u, cmd, clen + 1u);
+                if (is_exec_regular_file(cand)) {
+                    char rp[4096];
+                    const char *src = realpath(cand, rp) ? rp : cand;
+                    size_t sl = strlen(src);
+                    if (sl < cap) { memcpy(out, src, sl + 1u); return true; }
+                }
+            }
+        } else if (dl + 1u + clen + 1u <= sizeof(cand)) {
+            memcpy(cand, p, dl);
+            cand[dl] = '/';
+            memcpy(cand + dl + 1u, cmd, clen + 1u);
+            if (is_exec_regular_file(cand)) {
+                char rp[4096];
+                const char *src = realpath(cand, rp) ? rp : cand;
+                size_t sl = strlen(src);
+                if (sl < cap) { memcpy(out, src, sl + 1u); return true; }
+            }
+        }
+        if (!col) break;
+        p = col + 1;
+    }
+    return false;
+}

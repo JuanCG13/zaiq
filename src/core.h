@@ -1,12 +1,23 @@
 #ifndef HARN_CORE_H
 #define HARN_CORE_H
 
-#define ZAIQ_VERSION "1.8.0"
+#define ZAIQ_VERSION "1.9.0"
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+
+/* Thread-safe atomic cancel_flag helpers (avoid C11 cross-thread data races under TSan). */
+static inline bool cancel_flag_is_set(volatile sig_atomic_t *flag) {
+    if (!flag) return false;
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+}
+
+static inline void cancel_flag_set(volatile sig_atomic_t *flag) {
+    if (flag) __atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+}
 
 /* ---- Arena bump allocator (per-turn/per-parse scratch) ---- */
 
@@ -84,5 +95,8 @@ bool    atomic_write_file(const char *path, const void *data, size_t len);
 bool    atomic_write_file_mode(const char *path, const void *data, size_t len, mode_t mode);
 bool    read_file_all(const char *path, Buf *out, size_t max_bytes, bool *truncated_out);
 bool    read_file_range(const char *path, int start_line, int end_line, Buf *out, int *total_lines_out);
+
+/* Resolve an executable regular file (S_ISREG + X_OK) pre-fork() so multi-threaded children call execv/execve. */
+bool    core_resolve_exec(const char *cmd, char *out, size_t cap);
 
 #endif

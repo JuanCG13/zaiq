@@ -16,20 +16,20 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) replaces bloated runtime harnesses with a single **~630 KB pure C11 binary** that compiles in under a second with zero external libraries. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on a wrapper—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes**, hard-caps every turn at **≤128K tokens**, and deterministically rolls working memory down to **≤5K tokens in ~50 µs (zero LLM calls)**.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native desktop app (~895 KB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~50 µs**, indexes monorepos with a native **C11 incremental CodeGraph**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and serves a modern **Pastel-Blue Dark Desktop App (`zaiq app`)** straight from C11.
 
 ### By the Numbers
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size** | **~630 KB** (`0` external deps) | No Node, Python, Electron, or package-tree bloat |
-| **Resident memory (RSS)** | **~2.6 MB** idle | ~30–100× lighter than typical JS/Python agent CLIs |
-| **Build time** | **< 1 second** (`cc` + `make`) | Native install on Linux, macOS, and WSL2 from source |
-| **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000 entries |
-| **Memory Append (`mem_put`)** | **7.05 µs p50** (`109,161 ops/s`) | Append-only JSONL + instant pointer index update |
+| **Binary size (all-in-one)** | **~895 KB** stripped (`0` external deps) | CLI + Desktop HTTP/SSE + CodeGraph + Micro-Browser + Crons + Global Vault |
+| **Resident memory (RSS)** | **~2.6 MB** idle (`0 MB` idle crons) | ~30–100× lighter than Electron/Node/Python agent apps |
+| **O(1) Memory Lookup (`mem_get`)** | **2.31 µs p50** (`280,328 ops/s`) | Single `mmap` offset read + `pread()` across 10,000+ entries |
+| **Global Vault Migration (`engram`)** | **230 ms** (`9,133` obs, `141` skills) | Non-destructive, idempotent import from Engram/Claude/Codex/Antigravity |
+| **Native CodeGraph (44 files / 1k syms)** | **23 ms cold** · **0 ms warm** | Incremental `(mtime, size, hash)` `mmap` CSR index (C/C++/TS/JS/Py/Go/Rust) |
+| **Zero-Idle Cron Tick (`zaiq cron tick`)** | **1.40 ms** (`flock`-safe) | OS-native 1-min tick (`systemd`/`launchd`/`crontab`), `catch_up: false` |
 | **Deterministic Compaction (≤5K)** | **49.94 µs p50** (`0` LLM calls) | Zero summarization tokens, zero latency spikes, pinned facts never dropped |
-| **Context Hard Ceiling** | **≤128K tokens** + **90% auto-roll** | Runs indefinitely without context collapse or broken tool pairs |
-| **Isolated Parallel Subagents** | **Up to 6 workers** (`4` concurrent) | Single `poll()` loop, `O_CLOEXEC` FD hygiene, `setpgid` cleanup |
+| **Embedded Desktop UI (`zaiq app`)** | **12.7 KB gzip** (`127.0.0.1:0`) | 256-bit CSPRNG Bearer auth, strict `Host`/`Origin` anti-CSRF/DNS-rebinding |
 
 > [!WARNING]
 > **Autonomous (YOLO) execution by default.** ZaiQ runs shell commands, atomic file writes, and memory tools without interactive confirmation prompts so long-running loops never stall. Guard unattended runs with `--verify-cmd`, `--max-tokens`, or read-only workers (`--ro`).
@@ -40,8 +40,12 @@
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + dependency tree, slow cold start | **~630 KB pure C11 binary**, ~2.6 MB RSS, compiles in `< 1s` with `cc` + `make` |
-| **Memory lookup** | Scans full JSON/Markdown logs or calls an embedding DB | **O(1) `mmap` index + single `pread()`** (`2.3 µs` p50 across 10,000 entries) |
+| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~895 KB pure C11 all-in-one binary**, ~2.6 MB RSS, zero external deps |
+| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **12.7 KB gzip** pastel-blue dark UI over `127.0.0.1:0` HTTP/1.1 + SSE |
+| **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` project + global `~/.zaiq/global_mem/` vault** (`flock`-safe, cross-project on demand) |
+| **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 incremental CodeGraph (`23 ms` cold / `0 ms` warm)**: `graph_find`, `graph_refs`, `graph_map` |
+| **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick)** |
+| **Ecosystem migration** | Manual copy-paste of skills, MCPs, and memories | **1-command `zaiq migrate all`** from Engram, Claude Code, Codex TOML, and Antigravity (with rollback) |
 | **Compaction** | Slow, lossy LLM summarization calls that cost extra tokens | **Deterministic ≤5K tiered compaction in `~50 µs`** (0 LLM calls, pinned invariants preserved) |
 | **Context runaway** | Silent drift, truncated tool pairs, or broken mid-turn loops | **Hard ≤128K ceiling + 90% auto-roll** preserving intact `assistant(tool_calls)` + `tool` bridges |
 | **Long-running autonomy** | Stops on step limits or loses progress on crashes / `Ctrl+C` | **Unlimited steps by default**, `zaiq goal` + `--verify-cmd`, interrupted-request recovery, `roll/checkpoint` |
@@ -57,13 +61,12 @@ ZaiQ uses a **hexagonal (ports-and-adapters) core in C11**: the memory store, de
 
 ```mermaid
 flowchart LR
-    U["Terminal UI (termios + ANSI 256)<br/>Live /menu · Mid-run Steer · Ctrl+V Images"] --> O["ZaiQ Core Loop (C11)"]
-    O --> C["Deterministic Compactor<br/>≤128K Cap · ≤5K WorkMem · 90% Auto-Roll"]
-    O --> S["Pointer Store (.zaiq/)<br/>mmap mem.idx / blobs.idx + O(1) pread"]
-    O --> H["HTTP / OpenAI-Compatible Port<br/>OpenAI · OpenRouter · Custom / Local APIs"]
-    O --> A["Local CLI Subprocess Port<br/>Codex Device Code · Optional CLI Adapters"]
-    O --> E["Extensions & MCP Gateway<br/>SKILL.md · Plugins · Stdio & HTTP MCP"]
-    O --> W["Native Web + CDP Micro-Browser (C11)<br/>Zero-Key RRF Search · Lightpanda/Chrome · [S#]"]
+    U["Terminal UI & Desktop App (zaiq app)<br/>termios + Pastel-Blue Dark 127.0.0.1 HTTP/SSE"] --> O["ZaiQ Core Loop (C11)"]
+    O --> C["Deterministic Compactor & Native ODD FSM<br/>≤128K Cap · ≤5K WorkMem · Auto --ro Verify"]
+    O --> S["Project + Global mmap Vault (~/.zaiq/global_mem)<br/>O(1) pread · flock() · Multi-Chat sessions.idx"]
+    O --> G["Native Incremental CodeGraph & Docs<br/>mmap CSR graph.idx · Context7 + /llms.txt"]
+    O --> H["Providers & Extensions Port<br/>OpenAI · Codex · OpenRouter · Custom · MCP · Migrator"]
+    O --> W["Native Web + CDP Micro-Browser & Zero-Idle Crons<br/>Zero-Key RRF Search · Lightpanda/Chrome · OS Tick"]
     O --> P["Subagent Pool (Single poll() Loop)<br/>≤6 Isolated Workers · --ro · M#/B# Ingest"]
     W --> S
     P --> S
@@ -259,9 +262,15 @@ make OPT="-O3"
 
 | Command | Purpose |
 | :--- | :--- |
-| `zaiq [chat] [options]` | Interactive REPL (or single-shot with `-p "<prompt>"`) |
+| `zaiq [chat] [options]` | Interactive REPL (or single-shot with `-p "<prompt>"`, `--session <id>`) |
+| `zaiq app [--port P] [--no-open] [--dir D] [--ro]` | Launch ZaiQ Desktop App (`127.0.0.1:0`, 256-bit Bearer auth, frameless `--app` window) |
 | `zaiq goal "<objective>" [options]` | Autonomous loop with `<=5K` rolls, `--verify-cmd`, `--max-iters`, `--max-tokens` |
-| `zaiq auth [status\|set\|search\|clear\|openai-device]` | Configure `0600` LLM/search API keys, custom URLs, or OpenAI Codex Device Code login |
+| `zaiq migrate <all\|engram\|claude\|codex\|antigravity\|rollback>` | Non-destructive migration of skills, rules, MCPs (with `0600` secret extraction), and Engram SQLite memories |
+| `zaiq odd [status\|mode M\|init SLUG TITLE\|classify\|verify]` | Native deterministic ODD workflow FSM (`fast\|auto\|strict`) with automatic `--ro` verifier gate |
+| `zaiq cron <add\|list\|run\|pause\|resume\|logs\|rm\|sync\|tick>` | Zero-idle OS-scheduled automations (`systemd`/`launchd`/`crontab`, `flock`-safe, `catch_up:false`) |
+| `zaiq graph [build\|find SYM\|refs SYM\|map [DIR]]` | Native C11 incremental `mmap` CSR CodeGraph (C/C++/TS/JS/Python/Go/Rust) |
+| `zaiq docs <library> <query...> [--version V] [--no-cache]` | Resilient Context7 REST/MCP library docs with 24h `0600` cache + zero-key `/llms.txt`/GitHub fallback |
+| `zaiq auth [status\|set\|search\|clear\|openai-device]` | Configure `0600` LLM/search/Context7 API keys, custom URLs, or OpenAI Codex Device Code login |
 | `zaiq search <query> [--engine E] [--limit N]` | Zero-key native federated C11 search (`auto\|native\|searxng\|brave\|tavily\|github\|so\|hn\|wiki\|news\|arxiv`, `site:` `llms.txt`) |
 | `zaiq scrape <url> [--selector S] [--render]` | SSRF-hardened Markdown scrape (auto JS SPA micro-browser escalation, `--render`, `--archive`) |
 | `zaiq research <query> [--sources N] [--archive]` | Parallel multi-source search + scrape dossier with grounded `[S#]` citations |
@@ -294,7 +303,11 @@ make OPT="-O3"
 | `/goal <objective>` | Run autonomous goal loop inside the REPL |
 | `/image [paste\|<path>\|list\|rm N\|clear]` | Manage attached images (also `Ctrl+V` or drag-and-drop; alias `/img`) |
 | `/compact` / `/wm` / `/stats` | Roll to `<=5K` working memory, inspect working memory, or print full metrics |
-| `/mem <query>` / `/pin <constraint>` / `/odd <file>` | Search `mmap` index, pin invariant across rolls, or attach ODD spec |
+| `/mem [global\|projects\|review\|get\|query]` / `/pin <constraint>` | Search project (`M#`) or global (`G#`) `mmap` vault, inspect projects, or pin invariant |
+| `/odd [fast\|auto\|strict\|status\|init]` / `/plan` / `/verify` | Native ODD workflow control, read-only planning mode, and `--ro` independent verification |
+| `/cron [list\|add\|run\|pause\|resume\|logs\|sync]` / `/chats` | Manage zero-idle scheduled automations or switch/create/delete multi-chat sessions |
+| `/graph [build\|find\|refs\|map]` / `/docs <lib> <query>` | Query native incremental CodeGraph or fetch resilient Context7 + `/llms.txt` docs |
+| `/migrate [all\|engram\|claude\|codex\|antigravity]` | Preview or apply non-destructive migration into `~/.zaiq/` |
 | `/thinking` / `/continue` (`/c`) / `/resume` | Toggle reasoning display, resume after limit/stop, or reload `session.jsonl` |
 
 ---

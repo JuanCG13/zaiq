@@ -962,6 +962,9 @@ uint32_t odd_classify_git_diff_ro(const char *repo_dir, volatile sig_atomic_t *c
     if (reason_out && reason_cap > 0) reason_out[0] = '\0';
     const char *dir = (repo_dir && repo_dir[0]) ? repo_dir : ".";
 
+    char git_exe[4096];
+    if (!core_resolve_exec("git", git_exe, sizeof(git_exe))) return ODD_RISK_NONE;
+
     int pfd[2];
     if (!pipe_cloexec(pfd, true)) return ODD_RISK_NONE;
 
@@ -985,9 +988,9 @@ uint32_t odd_classify_git_diff_ro(const char *repo_dir, volatile sig_atomic_t *c
         long mfd = sysconf(_SC_OPEN_MAX);
         if (mfd < 0 || mfd > 4096) mfd = 4096;
         for (int fd = 3; fd < (int)mfd; fd++) close(fd);
-        char *argv[] = { "git", "-C", (char *)dir, "-c", "core.quotepath=false",
+        char *argv[] = { git_exe, "-C", (char *)dir, "-c", "core.quotepath=false",
                          "status", "--porcelain", "-z", "-uall", NULL };
-        execvp("git", argv);
+        execv(git_exe, argv);
         _exit(127);
     }
     (void)setpgid(pid, pid);
@@ -999,7 +1002,7 @@ uint32_t odd_classify_git_diff_ro(const char *repo_dir, volatile sig_atomic_t *c
     char tmp[8192];
     bool truncated = false, timed_out = false, cancelled = false, eof = false;
     while (!eof) {
-        if (cancel_flag && *cancel_flag) { cancelled = true; break; }
+        if (cancel_flag_is_set(cancel_flag)) { cancelled = true; break; }
         if (now_mono_ns() >= dl) { timed_out = true; break; }
         struct pollfd fds = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
         int pr = poll(&fds, 1, 100);

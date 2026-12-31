@@ -45,6 +45,7 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/odd",      "/odd [mode|cmd]",   "Native ODD FSM (fast|auto|strict|status|init|<path>)", false },
     { "/verify",   "/verify",           "Classify diff risk & run --ro independent verifier", false },
     { "/cron",     "/cron [cmd]",       "Manage zero-idle scheduled automations (list|add|run|logs|sync)", false },
+    { "/chats",    "/chats [cmd]",      "Manage multi-chat sessions (list|new|switch|rename|pin|rm)", false },
     { "/graph",    "/graph [cmd]",      "Native CodeGraph index & queries (build|find|refs|map)", false },
     { "/docs",     "/docs <lib> <q>",   "Resilient Context7 + /llms.txt library documentation lookup", true  },
     { "/skills",   "/skills [query]",   "List or search installed SKILL.md skills",   false },

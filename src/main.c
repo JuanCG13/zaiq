@@ -12,6 +12,7 @@
 #include "odd.h"
 #include "cron.h"
 #include "codegraph.h"
+#include "desktop.h"
 #include "docs.h"
 #include "session.h"
 #include "store.h"
@@ -22,10 +23,14 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_cancel = 0;
@@ -408,6 +413,8 @@ typedef struct {
     char         saved_key_env_buf[128];
     const char  *key_env;
     const char  *dir;
+    const char  *session_id;
+    const char  *image_path;
     const char  *odd_path;
     const char  *prompt;
     const char  *verify_cmd;
@@ -727,6 +734,7 @@ static void print_usage(void) {
         "\n"
         "Usage:\n"
         "  zaiq [chat] [options]                  Interactive REPL or one-shot (-p)\n"
+        "  zaiq app [--port P] [--no-open] [--dir D] [--ro] Launch ZaiQ Desktop App (127.0.0.1)\n"
         "  zaiq goal <objective> [options]        Autonomous loop with <=5K rolls\n"
         "  zaiq subagent run --task T [options]   Run up to 6 isolated parallel workers\n"
         "  zaiq auth [status|set|search|clear|openai-device] Configure API keys, search keys, or OpenAI login\n"
@@ -763,6 +771,8 @@ static void print_usage(void) {
         "  --effort <level>        agy reasoning effort: none|low|medium|high|xhigh|max\n"
         "  --key-env <VAR>         Env var with API key (overrides provider default and ~/.zaiq/secrets.json)\n"
         "  --dir <path>            Store directory (default: .zaiq)\n"
+        "  --session <id>          Multi-chat session ID (.zaiq/sessions/<id>.jsonl)\n"
+        "  --image <path>          Attach local image to initial prompt\n"
         "  --odd <path>            Active ODD feature markdown file\n"
         "  --resume                Load prior session.jsonl (after latest roll)\n"
         "  --thinking              Request and expand model reasoning blocks\n"
@@ -836,7 +846,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
         copy_single_line_utf8(rt->odd_buf, sizeof(rt->odd_buf), rt->odd.doc_path, strlen(rt->odd.doc_path));
         rt->cfg.odd_path = rt->odd_buf;
     }
-    if (!session_open(&rt->sess, opts->dir)) {
+    if (!session_open_chat(&rt->sess, opts->dir, opts->session_id)) {
         fprintf(stderr, "error: cannot open session file in '%s'\n", opts->dir);
         if (rt->has_gstore) { store_close(&rt->gstore); rt->has_gstore = false; }
         store_close(&rt->store);
@@ -844,6 +854,12 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
         ext_free(&rt->ext);
         ui_steer_destroy(&rt->steer);
         return false;
+    }
+    if (opts->image_path && opts->image_path[0]) {
+        char ierr[256];
+        if (!image_attach_file(&rt->images, opts->dir, opts->image_path, "cli", ierr, sizeof(ierr))) {
+            fprintf(stderr, "warning: could not attach image '%s': %s\n", opts->image_path, ierr);
+        }
     }
 
     if (opts->resume) {
@@ -905,6 +921,56 @@ static void rt_push_turn(RuntimeState *rt, TurnRole role, const char *content,
     }
 }
 
+static size_t drain_steer_file(RuntimeState *rt, Buf *append_out, bool add_prefix) {
+    const char *sf = getenv("ZAIQ_STEER_FILE");
+    if (!sf || !sf[0]) return 0;
+    int sfd = open(sf, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return 0;
+    size_t n = 0;
+    if (flock(sfd, LOCK_EX) == 0) {
+        struct stat st;
+        if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == geteuid() && (st.st_mode & 0077u) == 0 &&
+            st.st_size > 0) {
+            size_t to_read = (st.st_size > 16384) ? 16384u : (size_t)st.st_size;
+            char buf[16385];
+            ssize_t r = pread_all_fd(sfd, buf, to_read, 0);
+            if (ftruncate(sfd, 0) != 0) { /* ignore */ }
+            if (r > 0) {
+                buf[r] = '\0';
+                const char *p = buf;
+                while (*p) {
+                    const char *nl = strchr(p, '\n');
+                    size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+                    char line[UI_STEER_MSG_MAX];
+                    copy_single_line_utf8(line, sizeof(line), p, ll);
+                    if (line[0]) {
+                        char ssum[180], sshort[120];
+                        copy_single_line_utf8(sshort, sizeof(sshort), line, strlen(line));
+                        snprintf(ssum, sizeof(ssum), "[T%u] user (steer): %s", rt->turns.next_id, sshort);
+                        rt_push_turn(rt, TURN_USER, line, ssum, false, 0, NULL, NULL, NULL);
+                        ui_queued_line(&rt->ui, line);
+                        if (append_out) {
+                            if (add_prefix) {
+                                buf_append_f(append_out, "\n[USER STEER] %s\n", line);
+                            } else {
+                                if (append_out->len > 0) buf_append_ch(append_out, '\n');
+                                buf_append_str(append_out, line);
+                            }
+                        }
+                        n++;
+                    }
+                    if (!nl) break;
+                    p = nl + 1;
+                }
+            }
+        }
+        (void)flock(sfd, LOCK_UN);
+    }
+    close(sfd);
+    return n;
+}
+
 static size_t drain_steer(RuntimeState *rt) {
     char msg[UI_STEER_MSG_MAX];
     size_t n = 0;
@@ -916,6 +982,7 @@ static size_t drain_steer(RuntimeState *rt) {
         ui_queued_line(&rt->ui, msg);
         n++;
     }
+    n += drain_steer_file(rt, NULL, false);
     return n;
 }
 
@@ -928,6 +995,7 @@ static size_t drain_steer_to_feedback(RuntimeState *rt, Buf *feedback) {
         ui_queued_line(&rt->ui, msg);
         n++;
     }
+    n += drain_steer_file(rt, feedback, true);
     return n;
 }
 
@@ -1667,6 +1735,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                     ui_queued_line(&rt->ui, smsg);
                     buf_append_f(&cont, "\n[USER STEER] %s\n", smsg);
                 }
+                (void)drain_steer_file(rt, &cont, true);
             }
             buf_clear(&cur_prompt);
             buf_append(&cur_prompt, cont.data, cont.len);
@@ -1820,6 +1889,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                 buf_append_str(&cur_prompt, smsg);
                 st_n++;
             }
+            st_n += drain_steer_file(rt, &cur_prompt, false);
             if (st_n > 0) continue;
         }
         break;
@@ -2146,6 +2216,7 @@ static PromptOutcome run_codex_prompt(RuntimeState *rt, const CliOpts *opts,
                 buf_append_str(&cur_prompt, smsg);
                 st_n++;
             }
+            st_n += drain_steer_file(rt, &cur_prompt, false);
             if (st_n > 0) continue;
         }
         break;
@@ -3283,6 +3354,10 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     }
     if (strcmp(a, "--key-env") == 0 && *i + 1 < argc)    { opts->key_env = argv[++(*i)]; opts->key_env_explicit = true; return true; }
     if (strcmp(a, "--dir") == 0 && *i + 1 < argc)        { opts->dir = argv[++(*i)]; return true; }
+    if ((strcmp(a, "--session") == 0 || strcmp(a, "--chat") == 0) && *i + 1 < argc) {
+        opts->session_id = argv[++(*i)]; return true;
+    }
+    if (strcmp(a, "--image") == 0 && *i + 1 < argc)      { opts->image_path = argv[++(*i)]; return true; }
     if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
     if (strcmp(a, "--verify-cmd") == 0 && *i + 1 < argc) { opts->verify_cmd = argv[++(*i)]; return true; }
     if (strcmp(a, "--max-ctx") == 0 && *i + 1 < argc)    { opts->max_ctx = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
@@ -3553,7 +3628,7 @@ static int cmd_chat(int argc, char **argv) {
     }
     opts_finalize(&opts);
 
-    bool had_prior = !opts.resume && session_exists(opts.dir);
+    bool had_prior = !opts.resume && session_exists_chat(opts.dir, opts.session_id);
     RuntimeState rt;
     if (!rt_open(&rt, &opts)) return 1;
 
@@ -3561,7 +3636,13 @@ static int cmd_chat(int argc, char **argv) {
     if (opts.prompt) {
         g_cancel = 0;
         copy_single_line_utf8(rt.objective, sizeof(rt.objective), opts.prompt, strlen(opts.prompt));
-        PromptOutcome po = run_agent_prompt(&rt, &opts, opts.prompt, false, NULL, NULL);
+        PromptOutcome po = run_agent_prompt_ex(&rt, &opts, opts.prompt,
+                                               rt.images.count > 0 ? &rt.images : NULL,
+                                               false, NULL, NULL);
+        if (!opts.read_only && rt.sess.chat_id[0] && strcmp(rt.sess.chat_id, "default") != 0) {
+            (void)session_reg_touch(rt.ext.home_dir, rt.sess.chat_id, rt.ui.cwd, opts.dir,
+                                    NULL, provider_name(rt.provider), rt.model_buf, 2u);
+        }
         rc = (po == PROMPT_OK) ? 0 : (po == PROMPT_CANCELLED ? 130 : 1);
     } else {
         ui_enter_fullscreen(&rt.ui);
@@ -4590,6 +4671,159 @@ static int cmd_chat(int argc, char **argv) {
                 buf_free(&dout);
                 continue;
             }
+            if (strcmp(line, "/chats") == 0 || strncmp(line, "/chats ", 7) == 0) {
+                const char *arg = (line[6] == ' ') ? (line + 7) : "list";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (strcmp(arg, "list") == 0 || !arg[0] || strncmp(arg, "search ", 7) == 0) {
+                    const char *q = (strncmp(arg, "search ", 7) == 0) ? (arg + 7) : NULL;
+                    if (q) while (*q == ' ' || *q == '\t') q++;
+                    SessionMetaRec recs[32];
+                    size_t nc = 0;
+                    if (!session_reg_list(rt.ext.home_dir, rt.ui.cwd, (q && q[0]) ? q : NULL, recs, 32u, &nc)) {
+                        ui_err(&rt.ui, "failed reading chat registry (~/.zaiq/sessions.idx)");
+                    } else if (nc == 0) {
+                        ui_info(&rt.ui, q ? "no matching chats in this workspace"
+                                          : "no named chats yet (try /chats new <title> or zaiq app)");
+                    } else {
+                        for (size_t i = 0; i < nc; i++) {
+                            printf("  %s%-16s  %-36s  (%u msgs)\n",
+                                   (recs[i].flags & SESS_FLAG_PINNED) ? "* " : "  ",
+                                   recs[i].id, recs[i].title, recs[i].msg_count);
+                        }
+                    }
+                } else if (strncmp(arg, "new", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
+                    if (opts.read_only) {
+                        ui_err(&rt.ui, "blocked in read-only mode (--ro)");
+                        continue;
+                    }
+                    const char *t = (arg[3] == ' ') ? (arg + 4) : "New Chat";
+                    while (*t == ' ' || *t == '\t') t++;
+                    SessionMetaRec rec;
+                    if (session_reg_create(rt.ext.home_dir, rt.ui.cwd, opts.dir,
+                                           t[0] ? t : "New Chat", provider_name(rt.provider), rt.model_buf, &rec)) {
+                        Session ns;
+                        if (session_open_chat(&ns, opts.dir, rec.id)) {
+                            if (rt.dirty_session) {
+                                session_append_meta(&rt.sess, rt.objective, rt.odd_buf, rt.calib.bytes_per_tok,
+                                                    rt.total_in_tok, rt.total_out_tok, rt.goal_iters);
+                            }
+                            session_close(&rt.sess);
+                            rt.sess = ns;
+                            turns_free(&rt.turns); turns_init(&rt.turns);
+                            agy_close(&rt.agy); codex_reset(&rt.codex);
+                            image_list_clear(&rt.images);
+                            rt.objective[0] = '\0';
+                            rt.odd_buf[0] = '\0';
+                            rt.cfg.odd_path = NULL;
+                            rt.total_in_tok = 0;
+                            rt.total_out_tok = 0;
+                            rt.goal_iters = 0;
+                            memset(&rt.last_stats, 0, sizeof(rt.last_stats));
+                            rt.dirty_session = false;
+                            rt.recovered_interrupted = false;
+                            char msg[256];
+                            snprintf(msg, sizeof(msg), "switched to new chat %s (%s)", rec.id, rec.title);
+                            ui_info(&rt.ui, msg);
+                        } else {
+                            (void)session_reg_delete(rt.ext.home_dir, rec.id, opts.dir);
+                            ui_err(&rt.ui, "failed opening new chat session file");
+                        }
+                    } else {
+                        ui_err(&rt.ui, "failed creating new chat session");
+                    }
+                } else if (strncmp(arg, "switch ", 7) == 0) {
+                    const char *cid = arg + 7;
+                    while (*cid == ' ' || *cid == '\t') cid++;
+                    bool is_def = (strcmp(cid, "default") == 0);
+                    SessionMetaRec mrec;
+                    bool known = is_def || session_exists_chat(opts.dir, cid) ||
+                                 session_reg_get(rt.ext.home_dir, cid, &mrec);
+                    Session ns;
+                    bool opened = false;
+                    if (known) {
+                        opened = opts.read_only
+                            ? session_open_chat_ro(&ns, opts.dir, cid)
+                            : session_open_chat(&ns, opts.dir, cid);
+                    }
+                    if (opened) {
+                        if (!opts.read_only && rt.dirty_session) {
+                            session_append_meta(&rt.sess, rt.objective, rt.odd_buf, rt.calib.bytes_per_tok,
+                                                rt.total_in_tok, rt.total_out_tok, rt.goal_iters);
+                        }
+                        session_close(&rt.sess);
+                        rt.sess = ns;
+                        turns_free(&rt.turns); turns_init(&rt.turns);
+                        agy_close(&rt.agy); codex_reset(&rt.codex);
+                        image_list_clear(&rt.images);
+                        rt.objective[0] = '\0';
+                        rt.odd_buf[0] = '\0';
+                        rt.cfg.odd_path = NULL;
+                        rt.total_in_tok = 0;
+                        rt.total_out_tok = 0;
+                        rt.goal_iters = 0;
+                        memset(&rt.last_stats, 0, sizeof(rt.last_stats));
+                        rt.dirty_session = false;
+                        rt.recovered_interrupted = false;
+                        (void)session_load(&rt.sess, &rt.turns, rt.objective, sizeof(rt.objective),
+                                           rt.odd_buf, sizeof(rt.odd_buf), &rt.calib,
+                                           &rt.total_in_tok, &rt.total_out_tok, &rt.goal_iters);
+                        if (rt.odd_buf[0]) rt.cfg.odd_path = rt.odd_buf;
+                        char msg[160];
+                        snprintf(msg, sizeof(msg), "switched to chat '%s' (%zu turns)", cid, rt.turns.len);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, "chat id not found or inaccessible");
+                    }
+                } else if (strncmp(arg, "rename ", 7) == 0) {
+                    if (opts.read_only) {
+                        ui_err(&rt.ui, "blocked in read-only mode (--ro)");
+                        continue;
+                    }
+                    const char *p = arg + 7;
+                    while (*p == ' ' || *p == '\t') p++;
+                    const char *sp = p;
+                    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+                    char cid[64] = {0};
+                    size_t clen = (size_t)(sp - p);
+                    if (clen > 0 && clen < sizeof(cid)) {
+                        memcpy(cid, p, clen);
+                        cid[clen] = '\0';
+                    }
+                    while (*sp == ' ' || *sp == '\t') sp++;
+                    if (!cid[0] || !sp[0]) {
+                        ui_info(&rt.ui, "usage: /chats rename <id> <new title>");
+                    } else if (session_reg_rename(rt.ext.home_dir, cid, sp)) {
+                        ui_info(&rt.ui, "renamed chat session");
+                    } else {
+                        ui_err(&rt.ui, "chat id not found or rename failed");
+                    }
+                } else if (strncmp(arg, "pin ", 4) == 0 || strncmp(arg, "unpin ", 6) == 0) {
+                    if (opts.read_only) {
+                        ui_err(&rt.ui, "blocked in read-only mode (--ro)");
+                        continue;
+                    }
+                    bool do_pin = (strncmp(arg, "pin ", 4) == 0);
+                    const char *cid = arg + (do_pin ? 4 : 6);
+                    while (*cid == ' ' || *cid == '\t') cid++;
+                    if (session_reg_pin(rt.ext.home_dir, cid, do_pin)) {
+                        ui_info(&rt.ui, do_pin ? "pinned chat session" : "unpinned chat session");
+                    } else {
+                        ui_err(&rt.ui, "chat id not found");
+                    }
+                } else if (strncmp(arg, "rm ", 3) == 0) {
+                    if (opts.read_only) {
+                        ui_err(&rt.ui, "blocked in read-only mode (--ro)");
+                        continue;
+                    }
+                    const char *cid = arg + 3;
+                    while (*cid == ' ' || *cid == '\t') cid++;
+                    if (session_reg_delete(rt.ext.home_dir, cid, opts.dir)) ui_info(&rt.ui, "deleted chat session");
+                    else ui_err(&rt.ui, "chat id not found");
+                } else {
+                    ui_info(&rt.ui, "usage: /chats [list | search <q> | new <title> | switch <id> | rename <id> <title> | pin <id> | unpin <id> | rm <id>]");
+                }
+                continue;
+            }
             if (strcmp(line, "/agents") == 0 || strcmp(line, "/sub") == 0 || strcmp(line, "/swarm") == 0) {
                 ui_info(&rt.ui, "usage: /agents [@model] [--ro] <task1> | <task2> ...  (or /agents list)");
                 continue;
@@ -5000,6 +5234,10 @@ static int cmd_chat(int argc, char **argv) {
             PromptOutcome po = run_agent_prompt_ex(&rt, &opts, send_text,
                                                    rt.images.count > 0 ? &rt.images : NULL,
                                                    false, NULL, NULL);
+            if (!opts.read_only && rt.sess.chat_id[0] && strcmp(rt.sess.chat_id, "default") != 0) {
+                (void)session_reg_touch(rt.ext.home_dir, rt.sess.chat_id, rt.ui.cwd, opts.dir,
+                                        NULL, provider_name(rt.provider), rt.model_buf, 2u);
+            }
             buf_free(&skill_expanded);
             image_list_clear(&rt.images);
             if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
@@ -6864,6 +7102,67 @@ static int cmd_sources(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_app(int argc, char **argv, const char *self_exe) {
+    DesktopCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.store_dir = ".zaiq";
+    (void)self_exe;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            puts("usage: zaiq app [--port P] [--no-open] [--dir D] [--cwd DIR] [--ro]");
+            return 0;
+        }
+        if (strcmp(argv[i], "--port") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --port requires a value\n"); return 2; }
+            int p = atoi(argv[++i]);
+            if (p < 0 || p > 65535) { fprintf(stderr, "error: invalid port\n"); return 2; }
+            cfg.port = (uint16_t)p;
+        } else if (strcmp(argv[i], "--dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --dir requires a value\n"); return 2; }
+            cfg.store_dir = argv[++i];
+        } else if (strcmp(argv[i], "--cwd") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --cwd requires a value\n"); return 2; }
+            cfg.cwd = argv[++i];
+        } else if (strcmp(argv[i], "--no-open") == 0) {
+            cfg.no_open = true;
+        } else if (strcmp(argv[i], "--ro") == 0 || strcmp(argv[i], "--read-only") == 0) {
+            cfg.read_only = true;
+        } else {
+            fprintf(stderr, "error: unknown flag '%s' (try zaiq app --help)\n", argv[i]);
+            return 2;
+        }
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+
+    char err[256] = {0};
+    DesktopServer *srv = desktop_server_start(&cfg, err, sizeof(err));
+    if (!srv) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "failed starting ZaiQ Desktop server");
+        return 1;
+    }
+    uint16_t port = desktop_server_port(srv);
+    char lcode[65] = {0};
+    (void)desktop_server_copy_launch_code(srv, lcode, sizeof(lcode));
+    printf("ZaiQ Desktop v%s listening on http://127.0.0.1:%u/\n", ZAIQ_VERSION, (unsigned)port);
+    printf("Open: http://127.0.0.1:%u/#code=%s\n", (unsigned)port, lcode);
+    printf("Security: loopback-only · one-time 256-bit launch code -> Bearer auth · strict Host/Origin guards · Ctrl+C to stop\n");
+    fflush(stdout);
+
+    if (!cfg.no_open && lcode[0]) {
+        (void)desktop_launch_window(port, lcode);
+    }
+    wipe_bytes(lcode, sizeof(lcode));
+
+    desktop_server_wait(srv, &g_cancel);
+    desktop_server_stop(srv);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     install_sigint_handler();
@@ -6877,6 +7176,7 @@ int main(int argc, char **argv) {
         printf("zaiq %s\n", ZAIQ_VERSION);
         return 0;
     }
+    if (strcmp(cmd, "app") == 0 || strcmp(cmd, "desktop") == 0) return cmd_app(argc - 2, argv + 2, argv[0]);
     if (strcmp(cmd, "chat") == 0)     return cmd_chat(argc - 2, argv + 2);
     if (strcmp(cmd, "goal") == 0)     return cmd_goal(argc - 2, argv + 2);
     if (strcmp(cmd, "subagent") == 0 || strcmp(cmd, "agents") == 0) return cmd_subagent(argc - 2, argv + 2);

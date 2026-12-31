@@ -19,6 +19,29 @@
 #include <mach-o/dyld.h>
 #endif
 
+extern char **environ;
+
+static char **cron_build_envp(const char *home_kv) {
+    size_t cnt = 0;
+    if (environ) {
+        while (environ[cnt]) cnt++;
+    }
+    char **envp = (char **)calloc(cnt + 2u, sizeof(char *));
+    if (!envp) return NULL;
+    size_t out = 0;
+    bool replaced = false;
+    for (size_t i = 0; i < cnt; i++) {
+        if (home_kv && home_kv[0] && strncmp(environ[i], "ZAIQ_HOME=", 10u) == 0) {
+            if (!replaced) { envp[out++] = (char *)home_kv; replaced = true; }
+            continue;
+        }
+        envp[out++] = environ[i];
+    }
+    if (home_kv && home_kv[0] && !replaced) envp[out++] = (char *)home_kv;
+    envp[out] = NULL;
+    return envp;
+}
+
 #define CRON_MAX_REG_BYTES   (512u * 1024u)
 #define CRON_MAX_LOG_CAP     (64u * 1024u)
 #define CRON_LOG_CLIP_RAW    8192u         /* UTF-8 safe raw clip; JSON-escaped stays well under 64 KiB */
@@ -470,13 +493,15 @@ time_t cron_next_fire(const CronExpr *e, time_t after_ts) {
 
 /* ---- Registry Locking & Persistence (~/.zaiq/crons.json, 0600) ---- */
 
-static int cron_lock_registry(int zfd, int lock_op) {
-    int ldfd = open_subdir_nofollow(zfd, "cron_locks", true, 0700);
+static int cron_lock_registry(int zfd, int lock_op, bool create) {
+    int ldfd = open_subdir_nofollow(zfd, "cron_locks", create, 0700);
     if (ldfd < 0) return -1;
-    int lfd = openat(ldfd, ".registry.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int lfd = create
+        ? openat(ldfd, ".registry.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)
+        : openat(ldfd, ".registry.lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     close(ldfd);
     if (lfd < 0) return -1;
-    (void)fchmod(lfd, 0600);
+    if (create) (void)fchmod(lfd, 0600);
     while (flock(lfd, lock_op) != 0) {
         if (errno == EINTR) continue;
         close(lfd);
@@ -616,7 +641,7 @@ bool cron_load_all(const char *home_dir, CronList *out, char *err_out, size_t er
         if (err_out && err_cap) snprintf(err_out, err_cap, "~/.zaiq is inaccessible or a symlink (errno=%d)", zerr);
         return false; /* S34-B5: fail closed on ELOOP/EACCES/ENOTDIR! */
     }
-    int lfd = cron_lock_registry(zfd, LOCK_SH);
+    int lfd = cron_lock_registry(zfd, LOCK_SH, false);
     if (lfd < 0) {
         bool ok = cron_load_locked(zfd, out, err_out, err_cap);
         close(zfd);
@@ -668,7 +693,7 @@ bool cron_add(const char *home_dir, const CronJob *job, char *err_out, size_t er
         if (err_out && err_cap) snprintf(err_out, err_cap, "cannot open ~/.zaiq safely (errno=%d)", zerr);
         return false;
     }
-    int lfd = cron_lock_registry(zfd, LOCK_EX);
+    int lfd = cron_lock_registry(zfd, LOCK_EX, true);
     if (lfd < 0) {
         close(zfd);
         if (err_out && err_cap) snprintf(err_out, err_cap, "cannot lock cron registry");
@@ -721,7 +746,7 @@ bool cron_remove(const char *home_dir, const char *id, char *err_out, size_t err
         if (err_out && err_cap) snprintf(err_out, err_cap, "cron job '%s' not found", id);
         return false;
     }
-    int lfd = cron_lock_registry(zfd, LOCK_EX);
+    int lfd = cron_lock_registry(zfd, LOCK_EX, true);
     if (lfd < 0) { close(zfd); return false; }
     CronList list;
     if (!cron_load_locked(zfd, &list, err_out, err_cap)) {
@@ -757,7 +782,7 @@ bool cron_set_enabled(const char *home_dir, const char *id, bool enabled,
         if (err_out && err_cap) snprintf(err_out, err_cap, "cron job '%s' not found", id);
         return false;
     }
-    int lfd = cron_lock_registry(zfd, LOCK_EX);
+    int lfd = cron_lock_registry(zfd, LOCK_EX, true);
     if (lfd < 0) { close(zfd); return false; }
     CronList list;
     if (!cron_load_locked(zfd, &list, err_out, err_cap)) {
@@ -784,7 +809,7 @@ static void cron_update_job_status(const char *home_dir, const char *id, int64_t
                                    uint64_t run_ts, uint64_t dur_ms, const char *status) {
     int zfd = open_zaiq_dir_nofollow(home_dir, true, 0700, NULL);
     if (zfd < 0) return;
-    int lfd = cron_lock_registry(zfd, LOCK_EX);
+    int lfd = cron_lock_registry(zfd, LOCK_EX, true);
     if (lfd < 0) { close(zfd); return; }
     CronList list;
     if (cron_load_locked(zfd, &list, NULL, 0)) {
@@ -909,8 +934,18 @@ static bool exec_locked_job(const char *home_dir, const CronJob *job, const char
     }
     argv[ai] = NULL;
 
+    char home_kv[4120] = {0};
+    if (home_dir && home_dir[0]) snprintf(home_kv, sizeof(home_kv), "ZAIQ_HOME=%s", home_dir);
+    char **child_envp = cron_build_envp(home_kv[0] ? home_kv : NULL);
+    if (!child_envp) {
+        close(pfd[0]); close(pfd[1]);
+        cron_update_job_status(home_dir, job->id, slot_min, ts, 0, "error");
+        return false;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
+        free(child_envp);
         close(pfd[0]); close(pfd[1]);
         cron_update_job_status(home_dir, job->id, slot_min, ts, 0, "error");
         return false;
@@ -931,9 +966,10 @@ static bool exec_locked_job(const char *home_dir, const CronJob *job, const char
         long mfd = sysconf(_SC_OPEN_MAX);
         if (mfd < 0 || mfd > 4096) mfd = 4096;
         for (int fd = 3; fd < (int)mfd; fd++) close(fd);
-        execv(exe_path, (char *const *)argv);
+        execve(exe_path, (char *const *)argv, child_envp);
         _exit(127);
     }
+    free(child_envp);
     (void)setpgid(pid, pid);
     close(pfd[1]);
 
@@ -946,7 +982,7 @@ static bool exec_locked_job(const char *home_dir, const CronJob *job, const char
     bool reaped = false;
 
     while (!eof || !reaped) {
-        if (cancel_flag && *cancel_flag) { cancelled = true; break; }
+        if (cancel_flag_is_set(cancel_flag)) { cancelled = true; break; }
         if (now_mono_ns() >= dl) { timed_out = true; break; }
         if (!eof) {
             struct pollfd fds = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
@@ -1077,7 +1113,7 @@ bool cron_tick(const char *home_dir, time_t now_ts, bool sync_wait,
         if (err_out && err_cap) snprintf(err_out, err_cap, "~/.zaiq is inaccessible or a symlink (errno=%d)", zerr);
         return false; /* S34-B5: fail closed on ELOOP! */
     }
-    int rlock = cron_lock_registry(zfd, LOCK_EX);
+    int rlock = cron_lock_registry(zfd, LOCK_EX, true);
     if (rlock < 0) { close(zfd); return false; }
 
     CronList list;

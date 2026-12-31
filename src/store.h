@@ -100,6 +100,7 @@ typedef struct {
 
     bool     is_global;
     bool     batch_locked;
+    bool     read_only;
 } Store;
 
 uint8_t     mem_kind_from_str(const char *s);
@@ -111,8 +112,11 @@ const char *mem_scope_to_str(uint8_t scope);
 bool store_detect_project_id(const char *cwd, char *out, size_t cap);
 
 bool store_open(Store *s, const char *dir);
+/* Zero-write read-only open (never creates dirs, locks, or index files; returns false if absent/invalid). */
+bool store_open_ro(Store *s, const char *dir);
 /* Open private 0700/0600 global vault at <home_dir>/.zaiq/global_mem. */
 bool store_open_global(Store *s, const char *home_dir);
+bool store_open_global_ro(Store *s, const char *home_dir);
 void store_close(Store *s);
 
 /* Synchronize mmap view against concurrent writers in other ZaiQ processes. */

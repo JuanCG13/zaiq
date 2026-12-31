@@ -12,6 +12,7 @@
 #include "odd.h"
 #include "cron.h"
 #include "codegraph.h"
+#include "desktop.h"
 #include "docs.h"
 #include "session.h"
 #include "store.h"
@@ -21,6 +22,7 @@
 #include "web.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -4218,17 +4220,17 @@ static void test_odd_and_cron(void) {
 typedef struct {
     int  listen_fd;
     int  port;
-    int  mode; /* 0 = C7 REST 200, 1 = C7 503 + llms.txt 200, 2 = C7 REST JSON error + MCP SSE 200,
-                * 3 = C7 REST poisoned ID + MCP isError:true -> fallback */
-    int  c7_hits;
-    int  mcp_hits;
-    bool mcp_got_sid;
-    volatile int stop;
+    _Atomic int mode; /* 0 = C7 REST 200, 1 = C7 503 + llms.txt 200, 2 = C7 REST JSON error + MCP SSE 200,
+                       * 3 = C7 REST poisoned ID + MCP isError:true -> fallback */
+    _Atomic int c7_hits;
+    _Atomic int mcp_hits;
+    _Atomic bool mcp_got_sid;
+    _Atomic int stop;
 } MockDocsServer;
 
 static void *mock_docs_server_thread(void *arg) {
     MockDocsServer *ms = (MockDocsServer *)arg;
-    for (int i = 0; i < 32 && !ms->stop; i++) {
+    for (int i = 0; i < 32 && !atomic_load(&ms->stop); i++) {
         struct pollfd pfd = { .fd = ms->listen_fd, .events = POLLIN, .revents = 0 };
         if (poll(&pfd, 1, 200) <= 0) continue;
         int cfd = accept(ms->listen_fd, NULL, NULL);
@@ -4749,7 +4751,7 @@ static void test_codegraph_and_docs(void) {
     }
     docs_result_free(&dr);
 
-    ms.stop = 1;
+    atomic_store(&ms.stop, 1);
     pthread_join(dtid, NULL);
     close(ms.listen_fd);
 
@@ -4776,6 +4778,593 @@ static void test_codegraph_and_docs(void) {
     g_pass++;
 }
 
+static int raw_loopback_http_bytes(uint16_t port, const char *raw_req, size_t req_len,
+                                   Buf *resp_out, bool read_one_chunk) {
+    buf_clear(resp_out);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
+    size_t off = 0;
+    while (off < req_len) {
+        ssize_t w = send(fd, raw_req + off, req_len - off, MSG_NOSIGNAL);
+        if (w <= 0) { close(fd); return -1; }
+        off += (size_t)w;
+    }
+    char chunk[4096];
+    for (;;) {
+        ssize_t r = recv(fd, chunk, sizeof(chunk), 0);
+        if (r > 0) {
+            buf_append(resp_out, chunk, (size_t)r);
+            if (read_one_chunk && strstr(resp_out->data, "\r\n\r\n") &&
+                strstr(resp_out->data, "event: ready")) break;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    int code = 0;
+    if (resp_out->data) (void)sscanf(resp_out->data, "HTTP/1.%*d %d", &code);
+    return code;
+}
+
+static int raw_loopback_http(uint16_t port, const char *raw_req, Buf *resp_out, bool read_one_chunk) {
+    return raw_loopback_http_bytes(port, raw_req, strlen(raw_req), resp_out, read_one_chunk);
+}
+
+static void test_multichat_and_desktop(void) {
+    char tmp[] = "/tmp/zaiq_v19_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "mkdtemp v19");
+    char home[256], repo[256], sdir[300], p[380];
+    snprintf(home, sizeof(home), "%s/home", tmp);
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(sdir, sizeof(sdir), "%s/repo/.zaiq", tmp);
+    CHECK(mkdir_p(home) && mkdir_p(sdir), "mkdir v19 dirs");
+
+    /* 1. S37 Multi-Chat Session Registry & Isolation */
+    CHECK(session_valid_id("c_a1b2c3d4e5f6") && session_valid_id("chat-1_ok"), "session_valid_id accepts valid IDs");
+    CHECK(!session_valid_id("../evil") && !session_valid_id("-flag") &&
+          !session_valid_id("a/b") && !session_valid_id("UPPER") && !session_valid_id(""),
+          "session_valid_id rejects traversal, leading dash, uppercase, and empty");
+
+    SessionMetaRec r1, r2;
+    CHECK(session_reg_create(home, repo, sdir, "First Chat", "agy", "gemini-4-neon-medium", &r1) &&
+          session_reg_create(home, repo, sdir, "Second Chat", "openai", "gpt-5", &r2) &&
+          strcmp(r1.id, r2.id) != 0,
+          "session_reg_create creates distinct CSPRNG chats in ~/.zaiq/sessions.idx");
+
+    /* Write isolated turns into r1 and r2 + verify legacy session_open stays untouched! */
+    Session s1, s2, sleg;
+    CHECK(session_open_chat(&s1, sdir, r1.id) && session_open_chat(&s2, sdir, r2.id) &&
+          session_open(&sleg, sdir), "open isolated chat1, chat2, and legacy session");
+    TurnMsg m1 = { .turn_id = 1, .role = TURN_USER, .content = "Hello from chat 1" };
+    TurnMsg m2 = { .turn_id = 1, .role = TURN_USER, .content = "Isolated chat 2 prompt" };
+    CHECK(session_append_turn(&s1, &m1) && session_append_turn(&s2, &m2), "append isolated turns");
+    session_close(&s1); session_close(&s2); session_close(&sleg);
+
+    Buf mj1, mj2; buf_init(&mj1); buf_init(&mj2);
+    CHECK(session_export_messages_json(sdir, r1.id, 50u, &mj1) &&
+          session_export_messages_json(sdir, r2.id, 50u, &mj2) &&
+          strstr(mj1.data, "Hello from chat 1") != NULL && strstr(mj1.data, "Isolated chat 2") == NULL &&
+          strstr(mj2.data, "Isolated chat 2") != NULL && strstr(mj2.data, "Hello from chat 1") == NULL,
+          "multi-chat sessions remain strictly isolated");
+    buf_free(&mj1); buf_free(&mj2);
+
+    /* Pin, rename, search, list ordering, and delete (removes file + registry entry) */
+    CHECK(session_reg_pin(home, r2.id, true) && session_reg_rename(home, r2.id, "Pinned Alpha"),
+          "pin and rename chat 2");
+    SessionMetaRec list[8];
+    size_t nlist = 0;
+    CHECK(session_reg_list(home, NULL, NULL, list, 8u, &nlist) && nlist == 2u &&
+          strcmp(list[0].id, r2.id) == 0 && (list[0].flags & SESS_FLAG_PINNED) != 0,
+          "pinned chat sorts first in session_reg_list");
+    CHECK(session_reg_list(home, NULL, "Alpha", list, 8u, &nlist) && nlist == 1u &&
+          strcmp(list[0].id, r2.id) == 0, "session_reg_list search query filters by title");
+    char f2[380];
+    snprintf(f2, sizeof(f2), "%s/sessions/%s.jsonl", sdir, r2.id);
+    CHECK(access(f2, F_OK) == 0 && session_reg_delete(home, r2.id, sdir) && access(f2, F_OK) != 0,
+          "session_reg_delete removes registry record and .jsonl file");
+
+    /* S37-B1 regressions: wide store_dir (>80B), fail-closed corrupt/non-0600 index, ANSI/C1 stripping */
+    {
+        char long_repo[320], long_sdir[360], long_file[440];
+        snprintf(long_repo, sizeof(long_repo),
+                 "%s/very_long_workspace_segment_for_s37_b1_regression_0123456789abcdef", tmp);
+        snprintf(long_sdir, sizeof(long_sdir), "%s/.zaiq_custom_store", long_repo);
+        CHECK(mkdir_p(long_sdir), "mkdir long_sdir");
+        SessionMetaRec rlong;
+        CHECK(session_reg_create(home, long_repo, long_sdir,
+                                 "Title \x1b]52;c;evil\x07\xc2\x9b" "clean",
+                                 "openai", "gpt-5", &rlong) &&
+              strcmp(rlong.store_dir, long_sdir) == 0 &&
+              memchr(rlong.title, 0x1b, strlen(rlong.title)) == NULL &&
+              strstr(rlong.title, "\xc2\x9b") == NULL,
+              "S37-B1: wide store_dir preserved & ANSI/OSC/C1 stripped on create");
+        Session slong;
+        CHECK(session_open_chat(&slong, long_sdir, rlong.id), "open long_sdir chat");
+        TurnMsg ml = { .turn_id = 1, .role = TURN_USER, .content = "Long path test" };
+        CHECK(session_append_turn(&slong, &ml), "append turn in long_sdir");
+        session_close(&slong);
+        snprintf(long_file, sizeof(long_file), "%s/sessions/%s.jsonl", long_sdir, rlong.id);
+        CHECK(access(long_file, F_OK) == 0 &&
+              session_reg_delete(home, rlong.id, NULL) &&
+              access(long_file, F_OK) != 0,
+              "S37-B1: session_reg_delete(..., NULL) unlinks wide store_dir .jsonl without truncation");
+
+        /* Non-0600 sessions.idx MUST fail closed and NEVER wipe existing records! */
+        char idx_path[380];
+        snprintf(idx_path, sizeof(idx_path), "%s/.zaiq/sessions.idx", home);
+        CHECK(chmod(idx_path, 0644) == 0, "chmod sessions.idx 0644");
+        SessionMetaRec dummy;
+        CHECK(!session_reg_list(home, NULL, NULL, list, 8u, &nlist) &&
+              !session_reg_create(home, repo, sdir, "Should Fail", "agy", "m", &dummy),
+              "S37-B1: non-0600 sessions.idx fails closed without wiping");
+        CHECK(chmod(idx_path, 0600) == 0, "restore sessions.idx 0600");
+        CHECK(session_reg_list(home, NULL, NULL, list, 8u, &nlist) && nlist == 1u &&
+              strcmp(list[0].id, r1.id) == 0,
+              "S37-B1: existing chat survives fail-closed non-0600 rejection");
+
+        /* Bad-version/corrupt sessions.idx fails closed and leaves bytes untouched! */
+        char bad_home[300], bad_zdir[340], bad_idx[380];
+        snprintf(bad_home, sizeof(bad_home), "%s/bad_home", tmp);
+        snprintf(bad_zdir, sizeof(bad_zdir), "%s/.zaiq", bad_home);
+        snprintf(bad_idx, sizeof(bad_idx), "%s/sessions.idx", bad_zdir);
+        CHECK(mkdir_p(bad_zdir), "mkdir bad_home/.zaiq");
+        const char *corrupt = "CORRUPT_HEADER_BYTES_DO_NOT_OVERWRITE";
+        CHECK(atomic_write_file_mode(bad_idx, corrupt, strlen(corrupt), 0600), "seed corrupt sessions.idx");
+        CHECK(!session_reg_list(bad_home, NULL, NULL, list, 8u, &nlist) &&
+              !session_reg_create(bad_home, repo, sdir, "Nope", "agy", "m", &dummy),
+              "S37-B1: corrupt sessions.idx fails closed");
+        Buf cb; buf_init(&cb);
+        CHECK(read_file_all(bad_idx, &cb, 1024u, NULL) && cb.len == strlen(corrupt) &&
+              memcmp(cb.data, corrupt, cb.len) == 0,
+              "S37-B1: corrupt sessions.idx was NOT silently wiped");
+        buf_free(&cb);
+
+        /* S37-R2-B2(a): Symlinked ~/.zaiq MUST fail closed in session_reg_list (NOT empty true)! */
+        char sym_home[300], sym_decoy[320], sym_z[340];
+        snprintf(sym_home, sizeof(sym_home), "%s/sym_home", tmp);
+        snprintf(sym_decoy, sizeof(sym_decoy), "%s/sym_decoy", tmp);
+        snprintf(sym_z, sizeof(sym_z), "%s/.zaiq", sym_home);
+        CHECK(mkdir_p(sym_home) && mkdir_p(sym_decoy) && symlink(sym_decoy, sym_z) == 0, "setup symlink ~/.zaiq");
+        CHECK(!session_reg_list(sym_home, NULL, NULL, list, 8u, &nlist),
+              "S37-R2-B2(a): symlinked ~/.zaiq fails closed in session_reg_list");
+
+        /* S37-R2-B2(b)+(c): Overlong UTF-8 / surrogate / C1 sanitized on create -> readable via get;
+         * AND corrupt record inside valid-header sessions.idx fails closed without wiping! */
+        SessionMetaRec rutf;
+        CHECK(session_reg_create(home, repo, sdir,
+                                 "Ok \xE0\x80\x80\xED\xA0\x80\xF4\x90\x80\x80\xC2\x9B" "X",
+                                 "openai", "gpt-5", &rutf),
+              "S37-R2-B2(c): create chat with overlong/surrogate/C1 bytes");
+        SessionMetaRec rgot;
+        CHECK(session_reg_get(home, rutf.id, &rgot) && strcmp(rgot.id, rutf.id) == 0,
+              "S37-R2-B2(c): sanitized record passes sess_rec_valid and survives reload");
+        CHECK(session_reg_delete(home, rutf.id, sdir), "clean up rutf");
+
+        char mix_home[300], mix_z[340], mix_idx[380];
+        snprintf(mix_home, sizeof(mix_home), "%s/mix_home", tmp);
+        snprintf(mix_z, sizeof(mix_z), "%s/.zaiq", mix_home);
+        snprintf(mix_idx, sizeof(mix_idx), "%s/sessions.idx", mix_z);
+        CHECK(mkdir_p(mix_z), "mkdir mix_home/.zaiq");
+        {
+            SessionIdxHeader mh;
+            memset(&mh, 0, sizeof(mh));
+            mh.magic = SESS_IDX_MAGIC; mh.version = SESS_IDX_VERSION; mh.count = 2u;
+            SessionMetaRec recs2[2];
+            memset(recs2, 0, sizeof(recs2));
+            strcpy(recs2[0].id, "c_valid0000001"); strcpy(recs2[0].title, "Good");
+            strcpy(recs2[1].id, "c_bad000000002");
+            recs2[1].title[0] = '\x1b'; recs2[1].title[1] = 'X';
+            uint8_t raw2[sizeof(mh) + sizeof(recs2)];
+            memcpy(raw2, &mh, sizeof(mh));
+            memcpy(raw2 + sizeof(mh), recs2, sizeof(recs2));
+            CHECK(atomic_write_file_mode(mix_idx, raw2, sizeof(raw2), 0600), "seed mixed valid+corrupt sessions.idx");
+            CHECK(!session_reg_list(mix_home, NULL, NULL, list, 8u, &nlist) &&
+                  !session_reg_create(mix_home, repo, sdir, "NoWipe", "agy", "m", &dummy),
+                  "S37-R2-B2(b): invalid record in valid-header sessions.idx fails closed without wiping");
+        }
+
+        /* S37-R2-B3: session_open_chat_ro refuses missing chat without creating sessions/ or .jsonl! */
+        char ro_cdir[320], ro_sess_dir[360];
+        snprintf(ro_cdir, sizeof(ro_cdir), "%s/ro_chat_store", tmp);
+        snprintf(ro_sess_dir, sizeof(ro_sess_dir), "%s/sessions", ro_cdir);
+        CHECK(mkdir_p(ro_cdir), "mkdir ro_chat_store");
+        Session sro;
+        CHECK(!session_open_chat_ro(&sro, ro_cdir, "c_nonexistent1") &&
+              access(ro_sess_dir, F_OK) != 0,
+              "S37-R2-B3: session_open_chat_ro creates zero dirs/files on missing chat");
+
+        /* S38-R2-B4(a): core_resolve_exec MUST reject executable directories! */
+        char dir_bin[320], res_bin[320];
+        snprintf(dir_bin, sizeof(dir_bin), "%s/fake_exec_dir", tmp);
+        CHECK(mkdir_p(dir_bin) && chmod(dir_bin, 0755) == 0, "create executable dir");
+        CHECK(!core_resolve_exec(dir_bin, res_bin, sizeof(res_bin)),
+              "S38-R2-B4(a): core_resolve_exec rejects directories even with +x");
+    }
+
+    /* Seed 1 memory & 1 source file for Desktop API verification */
+    {
+        Store st;
+        CHECK(store_open(&st, sdir), "open store for desktop test");
+        CHECK(store_mem_put(&st, MEM_KIND_DECISION, "desk/key", "Desktop Seed", "Remembered value 42", NULL, true) == 1u,
+              "seed M1 for desktop memory API");
+        store_close(&st);
+        snprintf(p, sizeof(p), "%s/desk_sample.c", repo);
+        const char *code = "int desk_sym(int x) { return x * 2; }\nint desk_caller(void) { return desk_sym(5); }\n";
+        CHECK(atomic_write_file(p, code, strlen(code)), "seed desk_sample.c for desktop CodeGraph API");
+    }
+
+    /* 2. S38 ZaiQ Desktop Loopback Server: Security Perimeter + Full API + SSE */
+    DesktopCfg dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.cwd = repo;
+    dcfg.store_dir = sdir;
+    dcfg.home_dir = home;
+    dcfg.port = 0;
+    dcfg.no_open = true;
+    char derr[256] = {0};
+    DesktopServer *srv = desktop_server_start(&dcfg, derr, sizeof(derr));
+    CHECK(srv != NULL && desktop_server_port(srv) > 0 && strlen(desktop_server_token(srv)) == 64u,
+          "desktop_server_start binds ephemeral 127.0.0.1 port with 256-bit CSPRNG token");
+
+    uint16_t port = desktop_server_port(srv);
+    const char *tok = desktop_server_token(srv);
+    Buf resp; buf_init(&resp);
+    char req[2048];
+
+    /* Security Gate 1: DNS rebinding Host rejection (403) + duplicate Host rejection (403) */
+    snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n");
+    CHECK(raw_loopback_http(port, req, &resp, false) == 403, "DNS rebinding Host: evil.com blocked with 403");
+    snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nHost: evil.com\r\n\r\n", (unsigned)port);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 403, "duplicate Host header blocked with 403");
+
+    /* Security Gate 2: Static UI GET / returns gzip HTML with strict SHA-256 CSP + XFO + Referrer-Policy */
+    snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept-Encoding: gzip\r\n\r\n", (unsigned)port);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+          strstr(resp.data, "Content-Encoding: gzip") != NULL &&
+          strstr(resp.data, "X-Frame-Options: DENY") != NULL &&
+          strstr(resp.data, "script-src 'sha256-") != NULL &&
+          strstr(resp.data, "Referrer-Policy: no-referrer") != NULL,
+          "GET / serves hardened gzipped ZaiQ Desktop UI with SHA-256 CSP/XFO/Referrer-Policy");
+
+    /* Security Gate 2b (S38-B6): Single-use launch_code -> POST /api/auth/exchange -> burned on replay */
+    {
+        char lcode[65] = {0};
+        CHECK(desktop_server_copy_launch_code(srv, lcode, sizeof(lcode)) &&
+              strlen(lcode) == 64u && strcmp(lcode, tok) != 0,
+              "S38-B6: distinct 256-bit single-use launch code copied thread-safely");
+        char xbody[160];
+        snprintf(xbody, sizeof(xbody), "{\"code\":\"%s\"}", lcode);
+        snprintf(req, sizeof(req),
+                 "POST /api/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, (unsigned)port, strlen(xbody), xbody);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 200 &&
+              strstr(resp.data, tok) != NULL,
+              "S38-B6: POST /api/auth/exchange redeems single-use launch code for Bearer token");
+        CHECK(raw_loopback_http(port, req, &resp, false) == 401,
+              "S38-B6: replaying consumed launch code returns 401");
+        CHECK(!desktop_server_copy_launch_code(srv, lcode, sizeof(lcode)),
+              "S38-B6: consumed launch code cannot be copied again");
+        const char *bad_x = "{\"code\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+        snprintf(req, sizeof(req),
+                 "POST /api/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, strlen(bad_x), bad_x);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 401,
+              "S38-B6: wrong launch code returns 401");
+    }
+
+    /* Security Gate 3: Unauthenticated & wrong-token /api/state rejected with 401 */
+    snprintf(req, sizeof(req), "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)port);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 401, "unauthenticated /api/state rejected with 401");
+    snprintf(req, sizeof(req),
+             "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer 0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n",
+             (unsigned)port);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 401, "wrong Bearer token rejected with 401");
+
+    /* Security Gate 4: Cross-origin CSRF & Sec-Fetch-Site rejected with 403; GET mutation rejected with 405; TE smuggling 400 */
+    snprintf(req, sizeof(req),
+             "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://evil.com\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 403, "cross-origin POST blocked with 403 (CSRF guard)");
+    snprintf(req, sizeof(req),
+             "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 403, "Sec-Fetch-Site: cross-site blocked with 403");
+    snprintf(req, sizeof(req),
+             "GET /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 405, "GET on POST-only mutation blocked with 405");
+    snprintf(req, sizeof(req),
+             "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 400, "Transfer-Encoding request smuggling rejected with 400");
+
+    /* Security Gate 4b (S38-B3): RFC 9110 strict HTTP framing, duplicate headers, NUL byte, obs-fold/SP-before-colon, malformed query */
+    {
+        /* Embedded NUL in Host header */
+        char nul_req[256];
+        int nl1 = snprintf(nul_req, sizeof(nul_req), "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u", (unsigned)port);
+        nul_req[nl1++] = '\0';
+        int nl2 = snprintf(nul_req + nl1, sizeof(nul_req) - (size_t)nl1, ".evil\r\nAuthorization: Bearer %s\r\n\r\n", tok);
+        CHECK(raw_loopback_http_bytes(port, nul_req, (size_t)(nl1 + nl2), &resp, false) == 400,
+              "S38-B3: embedded NUL byte in HTTP headers rejected with 400");
+
+        /* Bare LF without CR */
+        snprintf(req, sizeof(req), "GET /api/state HTTP/1.1\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: bare LF in HTTP framing rejected with 400");
+
+        /* Whitespace before header colon */
+        snprintf(req, sizeof(req), "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin : https://evil.com\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: whitespace before colon rejected with 400");
+
+        /* Duplicate Origin / Sec-Fetch-Site / Authorization / Content-Length */
+        snprintf(req, sizeof(req),
+                 "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\nOrigin: https://evil.com\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+                 (unsigned)port, (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: duplicate Origin rejected with 400");
+
+        snprintf(req, sizeof(req),
+                 "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: duplicate Sec-Fetch-Site rejected with 400");
+
+        snprintf(req, sizeof(req),
+                 "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: duplicate Authorization rejected with 400");
+
+        snprintf(req, sizeof(req),
+                 "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: duplicate Content-Length rejected with 400");
+
+        /* Bogus HTTP version */
+        snprintf(req, sizeof(req), "GET /api/state HTTP/9.9\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: invalid HTTP version rejected with 400");
+
+        /* Malformed %XX / %00 query encoding */
+        snprintf(req, sizeof(req), "GET /api/memory?q=bad%%ZZ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: malformed %ZZ query rejected with 400");
+        snprintf(req, sizeof(req), "GET /api/memory?q=a%%00b HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400, "S38-B3: NUL %00 query rejected with 400");
+    }
+
+    /* Security Gate 4c (S38-B5): Symlinked <store_dir>/images -> victim_dir MUST return 400 and write 0 files! */
+    {
+        char vic_dir[320], img_link[360];
+        snprintf(vic_dir, sizeof(vic_dir), "%s/img_victim", tmp);
+        snprintf(img_link, sizeof(img_link), "%s/images", sdir);
+        CHECK(mkdir_p(vic_dir), "mkdir img_victim");
+        unlink(img_link);
+        CHECK(symlink(vic_dir, img_link) == 0, "plant symlink <store>/images -> img_victim");
+        const char *img_body =
+            "{\"prompt\":\"hi\",\"image_data_url\":\"data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\"}";
+        snprintf(req, sizeof(req),
+                 "POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, (unsigned)port, tok, strlen(img_body), img_body);
+        CHECK(raw_loopback_http(port, req, &resp, false) == 400,
+              "S38-B5: symlinked images dir fails with 400 on pasted image");
+        DIR *vd = opendir(vic_dir);
+        int vfiles = 0;
+        if (vd) {
+            struct dirent *de;
+            while ((de = readdir(vd)) != NULL) {
+                if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) vfiles++;
+            }
+            closedir(vd);
+        }
+        CHECK(vfiles == 0, "S38-B5: zero files written into symlink victim dir");
+        unlink(img_link);
+    }
+
+    /* Authenticated Functional APIs: state, chats, memory, graph, crons, odd, extensions, SSE! */
+    snprintf(req, sizeof(req),
+             "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"1.9.0\"") != NULL,
+          "authenticated GET /api/state returns v1.9.0 JSON");
+
+    snprintf(req, sizeof(req),
+             "GET /api/memory?q=Desktop&scope=project HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "Desktop Seed") != NULL,
+          "GET /api/memory searches project mmap vault");
+
+    snprintf(req, sizeof(req),
+             "GET /api/memory/item?id=M1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "Remembered value 42") != NULL,
+          "GET /api/memory/item serves O(1) pread payload");
+
+    snprintf(req, sizeof(req),
+             "POST /api/graph/build HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+             (unsigned)port, (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"files\":1") != NULL,
+          "POST /api/graph/build builds CodeGraph index via API");
+
+    snprintf(req, sizeof(req),
+             "GET /api/graph/refs?sym=desk_sym&depth=2 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "desk_caller") != NULL,
+          "GET /api/graph/refs returns exact callers JSON");
+
+    const char *cron_body = "{\"id\":\"desk_cron\",\"expr\":\"@daily\",\"prompt\":\"check status\",\"read_only\":true}";
+    snprintf(req, sizeof(req),
+             "POST /api/crons/add HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+             (unsigned)port, tok, strlen(cron_body), cron_body);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200, "POST /api/crons/add creates cron job");
+    snprintf(req, sizeof(req),
+             "GET /api/crons HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "desk_cron") != NULL,
+          "GET /api/crons lists saved cron job");
+
+    const char *odd_body = "{\"mode\":\"strict\"}";
+    snprintf(req, sizeof(req),
+             "POST /api/odd/mode HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+             (unsigned)port, tok, strlen(odd_body), odd_body);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200, "POST /api/odd/mode sets strict mode");
+    snprintf(req, sizeof(req),
+             "GET /api/odd HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, false) == 200 && strstr(resp.data, "\"strict\"") != NULL,
+          "GET /api/odd reflects updated strict mode");
+
+    /* SSE stream verification + S38-B1 churn & open-client shutdown safety */
+    snprintf(req, sizeof(req),
+             "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+             (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req, &resp, true) == 200 &&
+          strstr(resp.data, "text/event-stream") != NULL &&
+          strstr(resp.data, "event: ready") != NULL,
+          "GET /api/events establishes authenticated SSE stream");
+
+    /* Open live SSE client, broadcast event while open, keep connected during desktop_server_stop (S38-B1)! */
+    int live_sse_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (live_sse_fd >= 0) {
+        struct timeval stv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(live_sse_fd, SOL_SOCKET, SO_RCVTIMEO, &stv, sizeof(stv));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons(port);
+        if (connect(live_sse_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            (void)send(live_sse_fd, req, strlen(req), MSG_NOSIGNAL);
+            char sb[256];
+            (void)recv(live_sse_fd, sb, sizeof(sb), 0);
+            /* Broadcast an event to the live SSE subscriber from another connection! */
+            const char *odd_m2 = "{\"mode\":\"auto\"}";
+            snprintf(req, sizeof(req),
+                     "POST /api/odd/mode HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     (unsigned)port, tok, strlen(odd_m2), odd_m2);
+            CHECK(raw_loopback_http(port, req, &resp, false) == 200, "S38-B1: broadcast while SSE subscriber active");
+        }
+    }
+
+    /* S38-R2-B1: Aborted partial POST body (Content-Length 65536, only 4096 sent then EOF) MUST NOT leak under LSan! */
+    {
+        int afd = socket(AF_INET, SOCK_STREAM, 0);
+        if (afd >= 0) {
+            struct sockaddr_in aa;
+            memset(&aa, 0, sizeof(aa));
+            aa.sin_family = AF_INET;
+            aa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            aa.sin_port = htons(port);
+            if (connect(afd, (struct sockaddr *)&aa, sizeof(aa)) == 0) {
+                char hdr[256];
+                int hl = snprintf(hdr, sizeof(hdr),
+                                  "POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 65536\r\n\r\n",
+                                  (unsigned)port, tok);
+                (void)send(afd, hdr, (size_t)hl, MSG_NOSIGNAL);
+                char junk[4096];
+                memset(junk, 'A', sizeof(junk));
+                (void)send(afd, junk, sizeof(junk), MSG_NOSIGNAL);
+            }
+            close(afd);
+        }
+    }
+
+    /* Security Gate 5 (S38-B4 + S38-R2-B2): Strict read_only DesktopServer blocks ALL mutations (403) and writes zero disk files
+     * EVEN when empty ~/.zaiq and empty <store_dir> already exist! */
+    {
+        char ro_home[300], ro_hz[320], ro_sdir[340], ro_gmem[360], ro_clocks[360], ro_slock[360];
+        snprintf(ro_home, sizeof(ro_home), "%s/ro_home", tmp);
+        snprintf(ro_hz, sizeof(ro_hz), "%s/.zaiq", ro_home);
+        snprintf(ro_sdir, sizeof(ro_sdir), "%s/ro_empty_store", tmp);
+        snprintf(ro_gmem, sizeof(ro_gmem), "%s/.zaiq/global_mem", ro_home);
+        snprintf(ro_clocks, sizeof(ro_clocks), "%s/.zaiq/cron_locks", ro_home);
+        snprintf(ro_slock, sizeof(ro_slock), "%s/.store.lock", ro_sdir);
+        CHECK(mkdir_p(ro_hz) && mkdir_p(ro_sdir), "mkdir pre-existing empty ro dirs");
+        DesktopCfg rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.cwd = repo;
+        rcfg.store_dir = ro_sdir;
+        rcfg.home_dir = ro_home;
+        rcfg.port = 0;
+        rcfg.no_open = true;
+        rcfg.read_only = true;
+        DesktopServer *rsrv = desktop_server_start(&rcfg, derr, sizeof(derr));
+        CHECK(rsrv != NULL, "S38-B4: start read-only DesktopServer");
+        uint16_t rport = desktop_server_port(rsrv);
+        const char *rtok = desktop_server_token(rsrv);
+
+        /* GET /api/memory + GET /api/crons + dry-run migrate on pre-existing empty dirs MUST write ZERO files! */
+        snprintf(req, sizeof(req), "GET /api/memory?scope=project HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)rport, rtok);
+        CHECK(raw_loopback_http(rport, req, &resp, false) == 200 && access(ro_slock, F_OK) != 0,
+              "S38-R2-B2: ro GET /api/memory?scope=project creates zero files even when dir exists");
+        snprintf(req, sizeof(req), "GET /api/memory?scope=global HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)rport, rtok);
+        CHECK(raw_loopback_http(rport, req, &resp, false) == 200 && access(ro_gmem, F_OK) != 0,
+              "S38-R2-B2: ro GET /api/memory?scope=global creates zero vault files");
+        snprintf(req, sizeof(req), "GET /api/crons HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)rport, rtok);
+        CHECK(raw_loopback_http(rport, req, &resp, false) == 200 && access(ro_clocks, F_OK) != 0,
+              "S38-R2-B2: ro GET /api/crons creates zero cron_locks dirs/files");
+
+        static const struct { const char *path; const char *body; } RO_MUT[] = {
+            { "/api/chats/new",    "{\"title\":\"blocked\"}" },
+            { "/api/chats/rename", "{\"id\":\"c_1\",\"title\":\"x\"}" },
+            { "/api/chats/pin",    "{\"id\":\"c_1\",\"pinned\":true}" },
+            { "/api/chats/delete", "{\"id\":\"c_1\"}" },
+            { "/api/chat/send",    "{\"prompt\":\"text only blocked too\"}" },
+            { "/api/chat/steer",   "{\"message\":\"hi\"}" },
+            { "/api/config",       "{\"provider\":\"openai\"}" },
+            { "/api/subagents/run","{\"tasks\":[\"a:b\"],\"read_only\":false}" },
+            { "/api/memory/review","{\"id\":\"G1\"}" },
+            { "/api/crons/add",    "{\"id\":\"c1\",\"expr\":\"@daily\",\"prompt\":\"p\"}" },
+            { "/api/crons/toggle", "{\"id\":\"c1\",\"enabled\":false}" },
+            { "/api/crons/run",    "{\"id\":\"c1\"}" },
+            { "/api/crons/rm",     "{\"id\":\"c1\"}" },
+            { "/api/odd/mode",     "{\"mode\":\"strict\"}" },
+            { "/api/odd/init",     "{\"slug\":\"s\",\"title\":\"t\"}" },
+            { "/api/migrate/run",  "{\"source\":\"all\",\"apply\":true}" },
+            { "/api/chat/send",    "{\"prompt\":\"hi\",\"image_data_url\":\"data:image/png;base64,iVBORw0KGgo=\"}" },
+            { NULL, NULL }
+        };
+        bool all_ro_403 = true;
+        for (int i = 0; RO_MUT[i].path; i++) {
+            snprintf(req, sizeof(req),
+                     "POST %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                     RO_MUT[i].path, (unsigned)rport, rtok, strlen(RO_MUT[i].body), RO_MUT[i].body);
+            int code = raw_loopback_http(rport, req, &resp, false);
+            if (code != 403) {
+                fprintf(stderr, "FAIL: ro %s expected 403 got %d\n", RO_MUT[i].path, code);
+                all_ro_403 = false;
+            }
+        }
+        CHECK(all_ro_403, "S38-B4/R2-B2: all 17 mutating endpoints (incl. text /api/chat/send) return 403 in read-only mode");
+        desktop_server_stop(rsrv);
+    }
+
+    /* /chats slash command registered and does not shadow /c -> /continue! */
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/c", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/continue") == 0 &&
+          ui_filter_cmds("/ch", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/chats") == 0,
+          "/chats slash command registered without shadowing /c -> /continue");
+
+    desktop_server_stop(srv);
+    if (live_sse_fd >= 0) close(live_sse_fd);
+    buf_free(&resp);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -4791,6 +5380,7 @@ int main(void) {
     test_global_memory_and_migrator();
     test_odd_and_cron();
     test_codegraph_and_docs();
+    test_multichat_and_desktop();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

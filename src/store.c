@@ -253,12 +253,14 @@ static bool map_mem_idx(Store *s, uint32_t min_cap, bool allow_grow) {
     uint64_t fsz = file_size_fd(s->mem_idx_fd);
     uint64_t need = sizeof(MemIdxHeader) + (uint64_t)min_cap * sizeof(MemIdxEntry);
     if (fsz < need) {
-        if (!allow_grow) return false;
+        if (!allow_grow || s->read_only) return false;
         if (ftruncate(s->mem_idx_fd, (off_t)need) != 0) return false;
         fsz = need;
     }
     unmap_mem(s);
-    void *m = mmap(NULL, (size_t)fsz, PROT_READ | PROT_WRITE, MAP_SHARED, s->mem_idx_fd, 0);
+    int prot = s->read_only ? PROT_READ : (PROT_READ | PROT_WRITE);
+    int flags = s->read_only ? MAP_PRIVATE : MAP_SHARED;
+    void *m = mmap(NULL, (size_t)fsz, prot, flags, s->mem_idx_fd, 0);
     if (m == MAP_FAILED) return false;
     s->mem_map = m;
     s->mem_map_bytes = (size_t)fsz;
@@ -529,7 +531,7 @@ static bool store_mem_rebuild_unlocked(Store *s) {
 }
 
 bool store_mem_rebuild(Store *s) {
-    if (!s || s->mem_idx_fd < 0) return false;
+    if (!s || s->read_only || s->mem_idx_fd < 0) return false;
     bool need_lock = !s->batch_locked;
     if (need_lock && !store_lock(s, LOCK_EX)) return false;
     bool ok = store_mem_rebuild_unlocked(s);
@@ -565,6 +567,7 @@ static bool store_mem_sync_locked(Store *s, bool *holds_ex_inout) {
             return map_mem_idx(s, h.count, false);
         }
     }
+    if (s->read_only) return false;
 
     /* Rebuild requires LOCK_EX; if caller only held LOCK_SH, upgrade safely and re-check. */
     if (!(*holds_ex_inout)) {
@@ -675,7 +678,7 @@ static bool store_blob_rebuild_unlocked(Store *s) {
 }
 
 bool store_blob_rebuild(Store *s) {
-    if (!s || s->blob_idx_fd < 0) return false;
+    if (!s || s->read_only || s->blob_idx_fd < 0) return false;
     bool need_lock = !s->batch_locked;
     if (need_lock && !store_lock(s, LOCK_EX)) return false;
     bool ok = store_blob_rebuild_unlocked(s);
@@ -800,13 +803,80 @@ bool store_open_global(Store *s, const char *home_dir) {
     return ok;
 }
 
+static bool store_open_ro_dirfd(Store *s, int dfd, const char *dir_label, bool is_global) {
+    memset(s, 0, sizeof(*s));
+    s->lock_fd = -1;
+    s->mem_log_fd = -1;
+    s->mem_idx_fd = -1;
+    s->blob_log_fd = -1;
+    s->blob_idx_fd = -1;
+    s->is_global = is_global;
+    s->read_only = true;
+    if (!dir_label || !dir_label[0] || strlen(dir_label) >= sizeof(s->dir)) return false;
+    strcpy(s->dir, dir_label);
+
+    s->lock_fd     = openat(dfd, ".store.lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    s->mem_log_fd  = openat(dfd, "mem.jsonl",   O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    s->mem_idx_fd  = openat(dfd, "mem.idx",     O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (s->mem_log_fd < 0 || s->mem_idx_fd < 0) {
+        store_close(s);
+        return false;
+    }
+    struct stat st1, st2;
+    if (fstat(s->mem_log_fd, &st1) != 0 || !S_ISREG(st1.st_mode) ||
+        fstat(s->mem_idx_fd, &st2) != 0 || !S_ISREG(st2.st_mode)) {
+        store_close(s);
+        return false;
+    }
+    if (!store_lock(s, LOCK_SH)) { store_close(s); return false; }
+    s->mem_log_size = file_size_fd(s->mem_log_fd);
+    bool ok = false;
+    if (mem_idx_is_valid(s)) {
+        MemIdxHeader h;
+        if (pread_all_fd(s->mem_idx_fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h)) {
+            ok = map_mem_idx(s, h.count, false);
+        }
+    }
+    store_unlock(s);
+    if (!ok) { store_close(s); return false; }
+    return true;
+}
+
+bool store_open_ro(Store *s, const char *dir) {
+    if (!s || !dir || !dir[0]) return false;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return false;
+    bool ok = store_open_ro_dirfd(s, dfd, dir, false);
+    close(dfd);
+    return ok;
+}
+
+bool store_open_global_ro(Store *s, const char *home_dir) {
+    const char *h = (home_dir && home_dir[0]) ? home_dir : getenv("ZAIQ_HOME");
+    if (!h || !h[0]) h = getenv("HOME");
+    if (!h || !h[0]) return false;
+    char zdir[4096], gdir[4096];
+    if (!path_join(zdir, sizeof(zdir), h, ".zaiq") ||
+        !path_join(gdir, sizeof(gdir), zdir, "global_mem")) return false;
+    int zfd = open(zdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (zfd < 0) return false;
+    int gfd = openat(zfd, "global_mem", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(zfd);
+    if (gfd < 0) return false;
+    bool ok = store_open_ro_dirfd(s, gfd, gdir, true);
+    close(gfd);
+    return ok;
+}
+
 void store_close(Store *s) {
     if (s->batch_locked) store_mem_batch_end(s);
-    if (s->mem_map && s->mem_map != MAP_FAILED) {
-        msync(s->mem_map, s->mem_map_bytes, MS_ASYNC);
-    }
-    if (s->blob_map && s->blob_map != MAP_FAILED) {
-        msync(s->blob_map, s->blob_map_bytes, MS_ASYNC);
+    if (!s->read_only) {
+        if (s->mem_map && s->mem_map != MAP_FAILED) {
+            msync(s->mem_map, s->mem_map_bytes, MS_ASYNC);
+        }
+        if (s->blob_map && s->blob_map != MAP_FAILED) {
+            msync(s->blob_map, s->blob_map_bytes, MS_ASYNC);
+        }
     }
     unmap_mem(s);
     unmap_blob(s);
@@ -822,7 +892,7 @@ uint64_t store_mem_put_ex(Store *s, uint8_t kind, const char *key, const char *t
                           const char *body, const char *ref,
                           const char *project, uint8_t scope, uint32_t flags,
                           uint64_t ts_override) {
-    if (!s || s->mem_log_fd < 0) return 0;
+    if (!s || s->read_only || s->mem_log_fd < 0) return 0;
 
     bool need_lock = !s->batch_locked;
     bool holds_ex = true;

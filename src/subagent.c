@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,42 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+
+extern char **environ;
+
+static char **sub_build_envp(const char *depth_kv, const char *home_kv) {
+    size_t cnt = 0;
+    if (environ) {
+        while (environ[cnt]) cnt++;
+    }
+    char **envp = (char **)calloc(cnt + 3u, sizeof(char *));
+    if (!envp) return NULL;
+    size_t out = 0;
+    bool rep_d = false, rep_h = false;
+    for (size_t i = 0; i < cnt; i++) {
+        if (strncmp(environ[i], "ZAIQ_SUBAGENT_DEPTH=", 20u) == 0) {
+            if (!rep_d) { envp[out++] = (char *)depth_kv; rep_d = true; }
+            continue;
+        }
+        if (home_kv && home_kv[0] && strncmp(environ[i], "ZAIQ_HOME=", 10u) == 0) {
+            if (!rep_h) { envp[out++] = (char *)home_kv; rep_h = true; }
+            continue;
+        }
+        envp[out++] = environ[i];
+    }
+    if (!rep_d) envp[out++] = (char *)depth_kv;
+    if (home_kv && home_kv[0] && !rep_h) envp[out++] = (char *)home_kv;
+    envp[out] = NULL;
+    return envp;
+}
+
+static bool sub_safe_arg(const char *s) {
+    if (!s || !s[0] || s[0] == '-') return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7Fu) return false;
+    }
+    return true;
+}
 
 typedef struct {
     pid_t    pid;
@@ -196,8 +233,10 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
 
     const char *model = (spec->model[0]) ? spec->model
                       : (cfg->model && cfg->model[0] ? cfg->model : "");
-    if (model[0] == '-') {
-        snprintf(res->err, sizeof(res->err), "invalid worker model name");
+    if ((model[0] && !sub_safe_arg(model)) ||
+        (cfg->provider && cfg->provider[0] && !sub_safe_arg(cfg->provider)) ||
+        (cfg->effort && cfg->effort[0] && !sub_safe_arg(cfg->effort))) {
+        snprintf(res->err, sizeof(res->err), "invalid worker provider/model/effort");
         res->state = SUB_STATE_ERR;
         return false;
     }
@@ -239,9 +278,85 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
     snprintf(to_s, sizeof(to_s), "%d", timeout_sec > 0 ? timeout_sec : 0);
     snprintf(tok_s, sizeof(tok_s), "%llu", (unsigned long long)cfg->max_tokens);
     snprintf(depth_s, sizeof(depth_s), "%d", child_depth);
+    char depth_kv[48];
+    snprintf(depth_kv, sizeof(depth_kv), "ZAIQ_SUBAGENT_DEPTH=%s", depth_s);
+
+    char exec_bin[PATH_MAX];
+    if (!core_resolve_exec(bin, exec_bin, sizeof(exec_bin))) {
+        buf_free(&brief);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        snprintf(res->err, sizeof(res->err), "cannot resolve executable '%.200s'", bin);
+        res->state = SUB_STATE_ERR;
+        return false;
+    }
+    char home_kv[4120] = {0};
+    if (cfg->home_dir && cfg->home_dir[0]) snprintf(home_kv, sizeof(home_kv), "ZAIQ_HOME=%s", cfg->home_dir);
+    char **child_envp = sub_build_envp(depth_kv, home_kv[0] ? home_kv : NULL);
+    if (!child_envp) {
+        buf_free(&brief);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        snprintf(res->err, sizeof(res->err), "oom building child envp");
+        res->state = SUB_STATE_ERR;
+        return false;
+    }
+
+    char *argv[40];
+    int ai = 0;
+    argv[ai++] = exec_bin;
+    argv[ai++] = "chat";
+    argv[ai++] = "-p";
+    argv[ai++] = brief.data ? brief.data : "";
+    argv[ai++] = "--dir";
+    argv[ai++] = (char *)work_dir;
+    if (cfg->provider && cfg->provider[0]) {
+        argv[ai++] = "--provider";
+        argv[ai++] = (char *)cfg->provider;
+    }
+    if (model[0]) {
+        argv[ai++] = "--model";
+        argv[ai++] = (char *)model;
+    }
+    if (cfg->effort && cfg->effort[0]) {
+        argv[ai++] = "--effort";
+        argv[ai++] = (char *)cfg->effort;
+    }
+    if (cfg->url && cfg->url[0] && cfg->provider &&
+        (strcmp(cfg->provider, "openrouter") == 0 ||
+         strcmp(cfg->provider, "openai") == 0 ||
+         strcmp(cfg->provider, "custom") == 0)) {
+        argv[ai++] = "--url";
+        argv[ai++] = (char *)cfg->url;
+    }
+    if (cfg->key_env && cfg->key_env[0]) {
+        argv[ai++] = "--key-env";
+        argv[ai++] = (char *)cfg->key_env;
+    }
+    if (cfg->odd_path && cfg->odd_path[0]) {
+        argv[ai++] = "--odd";
+        argv[ai++] = (char *)cfg->odd_path;
+    }
+    argv[ai++] = "--max-ctx";
+    argv[ai++] = ctx_s;
+    argv[ai++] = "--max-workmem";
+    argv[ai++] = wm_s;
+    argv[ai++] = "--max-steps";
+    argv[ai++] = steps_s;
+    argv[ai++] = "--timeout";
+    argv[ai++] = to_s;
+    if (cfg->max_tokens > 0) {
+        argv[ai++] = "--max-tokens";
+        argv[ai++] = tok_s;
+    }
+    if (spec->read_only) {
+        argv[ai++] = "--ro";
+    }
+    argv[ai] = NULL;
 
     pid_t pid = fork();
     if (pid < 0) {
+        free(child_envp);
         buf_free(&brief);
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
@@ -251,6 +366,7 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
     }
     if (pid == 0) {
         (void)setpgid(0, 0);
+        if (cfg->cwd && cfg->cwd[0] && chdir(cfg->cwd) != 0) _exit(126);
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) {
             if (devnull != STDIN_FILENO) (void)dup2(devnull, STDIN_FILENO);
@@ -260,69 +376,15 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
         if (err_p[1] != STDERR_FILENO) (void)dup2(err_p[1], STDERR_FILENO);
         close(out_p[0]); if (out_p[1] != STDOUT_FILENO) close(out_p[1]);
         close(err_p[0]); if (err_p[1] != STDERR_FILENO) close(err_p[1]);
-        /* Defensively close any inherited non-CLOEXEC FDs > stderr before exec. */
         long maxfd = sysconf(_SC_OPEN_MAX);
         if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
         for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
-
-        (void)setenv("ZAIQ_SUBAGENT_DEPTH", depth_s, 1);
-
-        char *argv[40];
-        int ai = 0;
-        argv[ai++] = (char *)bin;
-        argv[ai++] = "chat";
-        argv[ai++] = "-p";
-        argv[ai++] = brief.data ? brief.data : "";
-        argv[ai++] = "--dir";
-        argv[ai++] = (char *)work_dir;
-        if (cfg->provider && cfg->provider[0]) {
-            argv[ai++] = "--provider";
-            argv[ai++] = (char *)cfg->provider;
-        }
-        if (model[0]) {
-            argv[ai++] = "--model";
-            argv[ai++] = (char *)model;
-        }
-        if (cfg->effort && cfg->effort[0]) {
-            argv[ai++] = "--effort";
-            argv[ai++] = (char *)cfg->effort;
-        }
-        if (cfg->url && cfg->url[0] && cfg->provider &&
-            (strcmp(cfg->provider, "openrouter") == 0 ||
-             strcmp(cfg->provider, "openai") == 0 ||
-             strcmp(cfg->provider, "custom") == 0)) {
-            argv[ai++] = "--url";
-            argv[ai++] = (char *)cfg->url;
-        }
-        if (cfg->key_env && cfg->key_env[0]) {
-            argv[ai++] = "--key-env";
-            argv[ai++] = (char *)cfg->key_env;
-        }
-        if (cfg->odd_path && cfg->odd_path[0]) {
-            argv[ai++] = "--odd";
-            argv[ai++] = (char *)cfg->odd_path;
-        }
-        argv[ai++] = "--max-ctx";
-        argv[ai++] = ctx_s;
-        argv[ai++] = "--max-workmem";
-        argv[ai++] = wm_s;
-        argv[ai++] = "--max-steps";
-        argv[ai++] = steps_s;
-        argv[ai++] = "--timeout";
-        argv[ai++] = to_s;
-        if (cfg->max_tokens > 0) {
-            argv[ai++] = "--max-tokens";
-            argv[ai++] = tok_s;
-        }
-        if (spec->read_only) {
-            argv[ai++] = "--ro";
-        }
-        argv[ai] = NULL;
-        execvp(bin, argv);
+        execve(exec_bin, argv, child_envp);
         _exit(errno == ENOENT ? 127 : 126);
     }
 
     (void)setpgid(pid, pid);
+    free(child_envp);
     buf_free(&brief);
     close(out_p[1]);
     close(err_p[1]);
@@ -558,7 +620,7 @@ bool subagent_run_batch(const SubagentCfg *cfg,
     size_t active = 0u;
 
     while (next_idx < n || active > 0u) {
-        if (cancel_flag && *cancel_flag) {
+        if (cancel_flag_is_set(cancel_flag)) {
             for (size_t i = 0; i < n; i++) {
                 if (results_out[i].state == SUB_STATE_RUNNING) {
                     kill_and_reap_worker(&procs[i]);

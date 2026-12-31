@@ -42,6 +42,8 @@ typedef struct {
     const char *url;          /* OpenRouter URL if applicable */
     const char *key_env;      /* API key env var name */
     const char *store_dir;    /* Parent store dir (temp worker dirs created under <store_dir>/subagents/) */
+    const char *home_dir;     /* Optional ZAIQ_HOME override propagated pre-fork() to child workers */
+    const char *cwd;          /* Optional child working directory */
     const char *odd_path;     /* Optional ODD path */
     size_t      max_ctx;
     size_t      max_workmem;

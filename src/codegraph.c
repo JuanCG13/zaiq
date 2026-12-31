@@ -1090,7 +1090,7 @@ static bool cgb_append_file_result(CgBuilder *b, const CgFileRec *fr_in,
 
 static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int depth) {
     if (depth > CG_MAX_DEPTH || b->file_len >= CG_MAX_FILES) return;
-    if (b->cancel && *b->cancel) return;
+    if (cancel_flag_is_set(b->cancel)) return;
 
     int dupfd = fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
     if (dupfd < 0) return;
@@ -1099,7 +1099,7 @@ static void cgb_scan_dir(CgBuilder *b, int dirfd, const char *rel_prefix, int de
 
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (b->cancel && *b->cancel) break;
+        if (cancel_flag_is_set(b->cancel)) break;
         if (b->file_len >= CG_MAX_FILES) break;
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
@@ -1356,7 +1356,7 @@ bool codegraph_build(CodeGraph *cg, const char *repo_dir, const char *store_dir,
     close(root_fd);
     codegraph_close(&prev);
 
-    if (cancel_flag && *cancel_flag) {
+    if (cancel_flag_is_set(cancel_flag)) {
         cgb_free(&b);
         if (err_out && err_cap) snprintf(err_out, err_cap, "codegraph build cancelled");
         return false;

@@ -1351,18 +1351,26 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
     }
 
     Store gstore;
-    if (!store_open_global(&gstore, dst_home)) {
-        snprintf(rep->err, sizeof(rep->err), "failed opening ~/.zaiq/global_mem");
-        return false;
+    memset(&gstore, 0, sizeof(gstore));
+    bool has_gstore = false;
+    if (opts->dry_run) {
+        /* S38-R2-B2(d): Dry-run MUST NOT create ~/.zaiq/global_mem/ when absent! */
+        has_gstore = store_open_global_ro(&gstore, dst_home);
+    } else {
+        if (!store_open_global(&gstore, dst_home)) {
+            snprintf(rep->err, sizeof(rep->err), "failed opening ~/.zaiq/global_mem");
+            return false;
+        }
+        has_gstore = true;
+        (void)store_mem_sync_now(&gstore);
     }
-    (void)store_mem_sync_now(&gstore);
 
-    uint32_t existing_n = store_mem_count(&gstore);
+    uint32_t existing_n = has_gstore ? store_mem_count(&gstore) : 0u;
     HashSet64 seen_keys, seen_projs;
     if (!hs_init(&seen_keys, (size_t)existing_n + 16384u) || !hs_init(&seen_projs, 256u)) {
         hs_free(&seen_keys);
         hs_free(&seen_projs);
-        store_close(&gstore);
+        if (has_gstore) store_close(&gstore);
         snprintf(rep->err, sizeof(rep->err), "out of memory initializing dedupe table");
         return false;
     }
@@ -1421,11 +1429,20 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
         "    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + '\\n')\n"
         "con.close()\n";
 
+    char py_exe[4096];
+    if (!core_resolve_exec("python3", py_exe, sizeof(py_exe))) {
+        hs_free(&seen_keys);
+        hs_free(&seen_projs);
+        if (has_gstore) store_close(&gstore);
+        snprintf(rep->err, sizeof(rep->err), "python3 executable not found in PATH");
+        return false;
+    }
+
     int pfd[2];
     if (!pipe_cloexec(pfd, true)) {
         hs_free(&seen_keys);
         hs_free(&seen_projs);
-        store_close(&gstore);
+        if (has_gstore) store_close(&gstore);
         snprintf(rep->err, sizeof(rep->err), "pipe failed");
         return false;
     }
@@ -1435,7 +1452,7 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
         close(pfd[0]); close(pfd[1]);
         hs_free(&seen_keys);
         hs_free(&seen_projs);
-        store_close(&gstore);
+        if (has_gstore) store_close(&gstore);
         snprintf(rep->err, sizeof(rep->err), "fork python3 failed");
         return false;
     }
@@ -1455,8 +1472,8 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
         long max_fd = sysconf(_SC_OPEN_MAX);
         if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
         for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
-        char *argv[] = { "python3", "-I", "-c", (char *)PY_EXPORT, db_path, NULL };
-        execvp("python3", argv);
+        char *argv[] = { py_exe, "-I", "-c", (char *)PY_EXPORT, db_path, NULL };
+        execv(py_exe, argv);
         _exit(127);
     }
     (void)setpgid(pid, pid);
@@ -1476,7 +1493,7 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
     uint64_t dl = now_mono_ns() + 30000000000ULL;
 
     while (!io_err && now_mono_ns() < dl) {
-        if (cancel_flag && *cancel_flag) { io_err = true; break; }
+        if (cancel_flag_is_set(cancel_flag)) { io_err = true; break; }
         struct pollfd fds = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
         int pr = poll(&fds, 1, 100);
         if (pr == 0) continue;
@@ -1578,13 +1595,13 @@ static bool migrate_from_engram(const char *dst_home, const char *src_home, cons
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!opts->dry_run && batch_ok) store_mem_batch_end(&gstore);
+    if (!opts->dry_run && has_gstore && batch_ok) store_mem_batch_end(&gstore);
 
     arena_free(&a);
     buf_free(&line);
     hs_free(&seen_keys);
     hs_free(&seen_projs);
-    store_close(&gstore);
+    if (has_gstore) store_close(&gstore);
 
     if (io_err || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         snprintf(rep->err, sizeof(rep->err), "engram read-only export failed (python3 sqlite3 exit=%d)",

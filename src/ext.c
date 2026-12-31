@@ -946,6 +946,12 @@ static bool write_global_config(const char *home_dir, const ConfigMap *cmap,
     }
     ok = ok && buf_append_str(&out, "\n}\n");
 
+    struct stat cfg_st;
+    if (lstat(cfg_path, &cfg_st) == 0 && !S_ISREG(cfg_st.st_mode)) {
+        buf_free(&out);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "refusing non-regular config file %s", cfg_path);
+        return false;
+    }
     if (!ok || !atomic_write_file(cfg_path, out.data, out.len)) {
         buf_free(&out);
         if (err_out && err_cap) snprintf(err_out, err_cap, "failed writing %s", cfg_path);

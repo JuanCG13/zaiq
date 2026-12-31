@@ -111,7 +111,7 @@ void web_sanitize_text(const char *src, size_t len, Buf *out) {
             }
             continue;
         }
-        /* Preserve valid UTF-8 multibyte characters intact. */
+        /* Preserve strictly valid RFC 3629 UTF-8 multibyte sequences intact (no overlong/surrogate/>U+10FFFF). */
         if (c >= 0xC2u && c <= 0xDFu) {
             if (i + 1u < len && ((unsigned char)src[i + 1u] & 0xC0u) == 0x80u) {
                 (void)buf_append(out, src + i, 2u);
@@ -122,24 +122,34 @@ void web_sanitize_text(const char *src, size_t len, Buf *out) {
             continue;
         }
         if (c >= 0xE0u && c <= 0xEFu) {
-            if (i + 2u < len &&
-                ((unsigned char)src[i + 1u] & 0xC0u) == 0x80u &&
-                ((unsigned char)src[i + 2u] & 0xC0u) == 0x80u) {
-                (void)buf_append(out, src + i, 3u);
-                i += 3u;
-                continue;
+            if (i + 2u < len) {
+                unsigned char b1 = (unsigned char)src[i + 1u];
+                unsigned char b2 = (unsigned char)src[i + 2u];
+                bool ok3 = ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u);
+                if (c == 0xE0u && b1 < 0xA0u) ok3 = false; /* overlong */
+                if (c == 0xEDu && b1 > 0x9Fu) ok3 = false; /* UTF-16 surrogate */
+                if (ok3) {
+                    (void)buf_append(out, src + i, 3u);
+                    i += 3u;
+                    continue;
+                }
             }
             i++;
             continue;
         }
         if (c >= 0xF0u && c <= 0xF4u) {
-            if (i + 3u < len &&
-                ((unsigned char)src[i + 1u] & 0xC0u) == 0x80u &&
-                ((unsigned char)src[i + 2u] & 0xC0u) == 0x80u &&
-                ((unsigned char)src[i + 3u] & 0xC0u) == 0x80u) {
-                (void)buf_append(out, src + i, 4u);
-                i += 4u;
-                continue;
+            if (i + 3u < len) {
+                unsigned char b1 = (unsigned char)src[i + 1u];
+                unsigned char b2 = (unsigned char)src[i + 2u];
+                unsigned char b3 = (unsigned char)src[i + 3u];
+                bool ok4 = ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u);
+                if (c == 0xF0u && b1 < 0x90u) ok4 = false; /* overlong */
+                if (c == 0xF4u && b1 > 0x8Fu) ok4 = false; /* > U+10FFFF */
+                if (ok4) {
+                    (void)buf_append(out, src + i, 4u);
+                    i += 4u;
+                    continue;
+                }
             }
             i++;
             continue;
