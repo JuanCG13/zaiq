@@ -44,6 +44,8 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd [mode|cmd]",   "Native ODD FSM (fast|auto|strict|status|init|<path>)", false },
     { "/rlm",      "/rlm [cmd]",        "Toggle persistent Python RLM REPL (on|off|vars|reset|verify)", false },
+    { "/refine",   "/refine [cmd]",     "Continual Harness state (status|list|snapshot|rollback)", false },
+    { "/eval",     "/eval [cmd]",       "Run or compare sandbox evaluation suites (compare A B)", false },
     { "/verify",   "/verify",           "Classify diff risk & run --ro independent verifier", false },
     { "/cron",     "/cron [cmd]",       "Manage zero-idle scheduled automations (list|add|run|logs|sync)", false },
     { "/chats",    "/chats [cmd]",      "Manage multi-chat sessions (list|new|switch|rename|pin|rm)", false },

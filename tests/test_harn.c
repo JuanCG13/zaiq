@@ -15,6 +15,7 @@
 #include "desktop.h"
 #include "docs.h"
 #include "projects.h"
+#include "refine.h"
 #include "rlm.h"
 #include "session.h"
 #include "store.h"
@@ -7440,6 +7441,288 @@ static void test_s49_rlm_repl_and_strata(void) {
     g_pass++;
 }
 
+static void test_s50_continual_harness_refine_eval(void) {
+    unsetenv("ZAIQ_HARNESS_STATE");
+    unsetenv("ZAIQ_HARNESS_RO");
+
+    /* 1. Validators & slash registration */
+    CHECK(refine_valid_slug("linux-build_v2") && !refine_valid_slug("../evil") &&
+          !refine_valid_slug("UpperCase") && !refine_valid_slug("-dash") && !refine_valid_slug(""),
+          "S50: refine_valid_slug rules");
+    CHECK(refine_valid_snap_id("snap_20270101_120000_000001_abcd") &&
+          !refine_valid_snap_id("../snap_bad") && !refine_valid_snap_id("bad"),
+          "S50: refine_valid_snap_id rules");
+    size_t idx[8];
+    CHECK(ui_filter_cmds("/ref", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/refine") == 0,
+          "S50: /refine slash command registered");
+    CHECK(ui_filter_cmds("/ev", idx, 8) >= 1 && strcmp(ui_cmd_at(idx[0])->cmd, "/eval") == 0,
+          "S50: /eval slash command registered");
+
+    char tmp[] = "/tmp/zaiq_s50_XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL, "S50: mkdtemp");
+    char err[256] = {0};
+
+    /* 2. Mechanical anti-leakage freeze (ZAIQ_HARNESS_RO=1): writes blocked with ZERO files created */
+    setenv("ZAIQ_HARNESS_RO", "1", 1);
+    CHECK(refine_is_frozen(false, false), "S50: ZAIQ_HARNESS_RO=1 freezes state");
+    CHECK(!refine_upsert_playbook(tmp, false, "docker-fix", "docker,build", "test", "Always check exit codes.", err, sizeof(err)) &&
+          strstr(err, "frozen") != NULL,
+          "S50: frozen state blocks playbook write");
+    char sdir_check[4096];
+    CHECK(path_join(sdir_check, sizeof(sdir_check), tmp, ".zaiq/harness_state") &&
+          access(sdir_check, F_OK) != 0,
+          "S50: frozen refusal creates zero directories or lockfiles");
+    unsetenv("ZAIQ_HARNESS_RO");
+
+    /* 3. Upsert playbooks, patterns, templates + 0700/0600 perms (B5) + cap enforcement + progressive disclosure */
+    char huge[1200];
+    memset(huge, 'x', sizeof(huge) - 1u);
+    huge[sizeof(huge) - 1u] = '\0';
+    CHECK(!refine_upsert_playbook(tmp, false, "too-big", "huge", "test", huge, err, sizeof(err)),
+          "S50: playbook > 250 tokens / 1000B rejected");
+    CHECK(refine_upsert_playbook(tmp, false, "docker-build", "docker,container,build", "tb2-train",
+                                 "Inspect Dockerfile layers and verify binary exit code after install.", err, sizeof(err)),
+          "S50: upsert playbook 1");
+    {
+        char zdir_p[4096];
+        struct stat zst;
+        CHECK(path_join(zdir_p, sizeof(zdir_p), tmp, ".zaiq") &&
+              stat(zdir_p, &zst) == 0 && (zst.st_mode & 0777u) == 0700u,
+              "S50-B5: parent .zaiq created with strict 0700 permissions");
+    }
+    CHECK(refine_upsert_pattern(tmp, false, "python", "ModuleNotFoundError pytest", "missing editable install",
+                                "Run pip install -e . or set PYTHONPATH before pytest.", err, sizeof(err)),
+          "S50: upsert failure pattern");
+    CHECK(refine_upsert_template(tmp, false, "log-slice", "rlm", "logs,grep,traceback",
+                                 "lines = zaiq.blob('B1').splitlines(); print([l for l in lines if 'ERROR' in l][:10])",
+                                 err, sizeof(err)),
+          "S50: upsert RLM template");
+
+    /* Progressive disclosure: unmatched task emits 0 bytes; matching task emits bounded <= 1600B */
+    Buf pb; buf_init(&pb);
+    refine_append_system_block(tmp, "Completely unrelated culinary recipe", true, &pb);
+    CHECK(pb.len == 0, "S50: unmatched task emits 0 bytes progressive disclosure");
+    refine_append_system_block(tmp, "Fix docker build container and pytest ModuleNotFoundError in logs", true, &pb);
+    CHECK(pb.len > 40u && pb.len <= REFINE_PROMPT_MAX_BYTES &&
+          strstr(pb.data, "docker-build") != NULL &&
+          strstr(pb.data, "PYTHONPATH") != NULL &&
+          strstr(pb.data, "log-slice") != NULL,
+          "S50: matching task discloses playbook + pattern + RLM template within <= 400 tok cap");
+    setenv("ZAIQ_HARNESS_RO", "1", 1);
+    buf_clear(&pb);
+    refine_append_system_block(tmp, "Fix docker container build", false, &pb);
+    CHECK(strstr(pb.data, "docker-build") != NULL && strstr(pb.data, "log-slice") == NULL,
+          "S50: frozen mode reads playbooks cleanly and omits RLM template when rlm_mode=false");
+    unsetenv("ZAIQ_HARNESS_RO");
+    buf_free(&pb);
+
+    /* 4. B4: Fail-closed on corrupt failure_patterns.jsonl & rlm_templates.json (zero wipe!) */
+    {
+        char pat_p[4096], tpl_p[4096];
+        Buf orig_p, orig_t, chk;
+        buf_init(&orig_p); buf_init(&orig_t); buf_init(&chk);
+        CHECK(path_join(pat_p, sizeof(pat_p), sdir_check, "failure_patterns.jsonl") &&
+              path_join(tpl_p, sizeof(tpl_p), sdir_check, "rlm_templates.json") &&
+              read_file_all(pat_p, &orig_p, 65536u, NULL) &&
+              read_file_all(tpl_p, &orig_t, 65536u, NULL),
+              "S50-B4: backup valid pattern/template files");
+        CHECK(atomic_write_file_mode(pat_p, "{corrupt_line\n", 14u, 0600) &&
+              atomic_write_file_mode(tpl_p, "{corrupt_json", 13u, 0600),
+              "S50-B4: write corrupt json/jsonl");
+        CHECK(!refine_upsert_pattern(tmp, false, "sh", "p", "c", "r", err, sizeof(err)) &&
+              !refine_upsert_template(tmp, false, "n", "d", "k", "s", err, sizeof(err)),
+              "S50-B4: upserts fail closed on corrupt pattern/template files");
+        CHECK(read_file_all(tpl_p, &chk, 1024u, NULL) && chk.len == 13u && memcmp(chk.data, "{corrupt_json", 13u) == 0,
+              "S50-B4: corrupt rlm_templates.json preserved untouched");
+        CHECK(atomic_write_file_mode(pat_p, orig_p.data, orig_p.len, 0600) &&
+              atomic_write_file_mode(tpl_p, orig_t.data, orig_t.len, 0600),
+              "S50-B4: restore valid pattern/template files");
+        buf_free(&orig_p); buf_free(&orig_t); buf_free(&chk);
+    }
+
+    /* 5. B5: FIFO on eval_runs.jsonl rejected immediately without deadlocking! */
+    {
+        char ledger_p[4096];
+        RefineEvalReport dummy_r;
+        refine_eval_report_init(&dummy_r);
+        CHECK(path_join(ledger_p, sizeof(ledger_p), sdir_check, "eval_runs.jsonl") &&
+              mkfifo(ledger_p, 0600) == 0,
+              "S50-B5: create readerless FIFO eval_runs.jsonl");
+        uint64_t t0 = now_mono_ns();
+        CHECK(!refine_eval_append_ledger(tmp, false, &dummy_r, err, sizeof(err)) &&
+              ((now_mono_ns() - t0) / 1000000ULL) < 1000ULL,
+              "S50-B5: eval_runs.jsonl FIFO fails immediately without blocking");
+        CHECK(unlink(ledger_p) == 0, "S50-B5: remove FIFO");
+    }
+
+    /* 6. B3: SHA-256 Snapshot, tamper rejection, symlink destination pre-check (ZERO wipe!), and clean Rollback */
+    char snap1[64] = {0}, restored[64] = {0};
+    CHECK(refine_snapshot_create(tmp, false, "baseline-h1", snap1, sizeof(snap1), err, sizeof(err)) &&
+          refine_valid_snap_id(snap1),
+          "S50: snapshot create H1");
+    CHECK(refine_upsert_playbook(tmp, false, "extra-bad", "bad", "test", "Bad temporary rule.", err, sizeof(err)),
+          "S50: add post-snapshot playbook");
+    RefineStatus st;
+    CHECK(refine_load_status(tmp, false, &st) && st.playbook_count == 2u,
+          "S50: status shows 2 playbooks before rollback");
+
+    /* B3: Symlink on live failure_patterns.jsonl MUST reject rollback BEFORE deleting extra-bad! */
+    {
+        char pat_p[4096], sym_t[4096];
+        Buf orig_p; buf_init(&orig_p);
+        CHECK(path_join(pat_p, sizeof(pat_p), sdir_check, "failure_patterns.jsonl") &&
+              path_join(sym_t, sizeof(sym_t), tmp, "sym_victim.txt") &&
+              read_file_all(pat_p, &orig_p, 65536u, NULL) &&
+              atomic_write_file_mode(sym_t, "KEEP", 4u, 0600) &&
+              unlink(pat_p) == 0 && symlink(sym_t, pat_p) == 0,
+              "S50-B3: replace live failure_patterns.jsonl with symlink");
+        CHECK(!refine_snapshot_rollback(tmp, false, snap1, restored, sizeof(restored), err, sizeof(err)),
+              "S50-B3: rollback refuses symlink destination");
+        CHECK(refine_load_status(tmp, false, &st) && st.playbook_count == 2u,
+              "S50-B3: failed rollback preserved ALL live playbooks untouched (non-destructive)");
+        CHECK(unlink(pat_p) == 0 && atomic_write_file_mode(pat_p, orig_p.data, orig_p.len, 0600),
+              "S50-B3: restore regular failure_patterns.jsonl");
+        buf_free(&orig_p);
+    }
+
+    /* Tamper snapshot file -> rollback MUST fail closed on SHA-256 mismatch without wiping live playbooks! */
+    char tam_path[4096];
+    snprintf(tam_path, sizeof(tam_path), "%.3900s/snapshots/%.60s/playbooks/docker-build.md", sdir_check, snap1);
+    Buf orig_snap_file; buf_init(&orig_snap_file);
+    CHECK(read_file_all(tam_path, &orig_snap_file, 8192u, NULL), "S50: read snapshot file");
+    CHECK(atomic_write_file_mode(tam_path, "TAMPERED_BYTES\n", 15u, 0600), "S50: tamper snapshot file");
+    CHECK(!refine_snapshot_rollback(tmp, false, snap1, restored, sizeof(restored), err, sizeof(err)) &&
+          strstr(err, "SHA-256") != NULL,
+          "S50: tampered snapshot rejected fail-closed on SHA-256 mismatch");
+    CHECK(refine_load_status(tmp, false, &st) && st.playbook_count == 2u,
+          "S50: failed SHA-256 rollback left live state intact");
+    CHECK(atomic_write_file_mode(tam_path, orig_snap_file.data, orig_snap_file.len, 0600), "S50: restore snapshot file");
+    buf_free(&orig_snap_file);
+    CHECK(refine_snapshot_rollback(tmp, false, snap1, restored, sizeof(restored), err, sizeof(err)) &&
+          strcmp(restored, snap1) == 0,
+          "S50: clean rollback to H1 succeeded");
+    CHECK(refine_load_status(tmp, false, &st) && st.playbook_count == 1u && st.pattern_count == 1u && st.template_count == 1u,
+          "S50: rollback removed post-snapshot extra-bad playbook and restored H1 exact counts");
+
+    /* 7. Proposal parser + B6 Verifiable Gate (0/N reject, missing-task reject, zero-regression invariant!) */
+    RefineProposal prop;
+    const char *fenced = "Here is the update:\n```json\n{\"kind\":\"pattern\",\"domain\":\"shell\",\"pattern\":\"sed macos\",\"cause\":\"BSD sed -i\",\"remedy\":\"Use python3 for portable in-place edits\",\"rationale\":\"fixes portability\"}\n```";
+    CHECK(refine_parse_proposal_json(fenced, &prop, err, sizeof(err)) &&
+          prop.kind == REFINE_PROP_PATTERN && strcmp(prop.domain, "shell") == 0,
+          "S50: parses markdown-fenced JSON proposal");
+    CHECK(refine_apply_proposal(tmp, false, &prop, err, sizeof(err)), "S50: apply parsed proposal");
+
+    RefineEvalReport ra, rb;
+    refine_eval_report_init(&ra); refine_eval_report_init(&rb);
+    ra.total = 3; ra.passed = 1; ra.total_tokens = 10000; ra.task_len = 3;
+    rb.total = 3; rb.passed = 2; rb.total_tokens = 10000; rb.task_len = 3;
+    ra.tasks = (RefineEvalTaskRes *)calloc(3, sizeof(RefineEvalTaskRes));
+    rb.tasks = (RefineEvalTaskRes *)calloc(3, sizeof(RefineEvalTaskRes));
+    strcpy(ra.tasks[0].id, "t1"); ra.tasks[0].passed = true;
+    strcpy(ra.tasks[1].id, "t2"); ra.tasks[1].passed = false;
+    strcpy(ra.tasks[2].id, "t3"); ra.tasks[2].passed = false;
+    strcpy(rb.tasks[0].id, "t1"); rb.tasks[0].passed = true;
+    strcpy(rb.tasks[1].id, "t2"); rb.tasks[1].passed = true;
+    strcpy(rb.tasks[2].id, "t3"); rb.tasks[2].passed = false;
+    size_t regs = 0; char greason[256];
+    CHECK(refine_gate_should_promote(&ra, &rb, &regs, greason, sizeof(greason)) && regs == 0,
+          "S50: gate promotes +1 win with 0 regressions");
+    /* Any regression rejected even when net passes increase */
+    rb.tasks[0].passed = false; rb.tasks[1].passed = true; rb.tasks[2].passed = true; rb.passed = 2;
+    CHECK(!refine_gate_should_promote(&ra, &rb, &regs, greason, sizeof(greason)) && regs == 1,
+          "S50: gate rejects ANY regression on previously passing task");
+    /* B6: 0/3 -> 0/3 with fewer or 0 tokens MUST REJECT! */
+    ra.tasks[0].passed = false; ra.passed = 0;
+    rb.tasks[0].passed = false; rb.tasks[1].passed = false; rb.tasks[2].passed = false; rb.passed = 0; rb.total_tokens = 0;
+    CHECK(!refine_gate_should_promote(&ra, &rb, &regs, greason, sizeof(greason)),
+          "S50-B6: gate rejects 0/N -> 0/N even with lower/zero tokens");
+    /* B6: Missing previously-passing task counts as regression! */
+    ra.tasks[0].passed = true; ra.passed = 1;
+    strcpy(rb.tasks[0].id, "t99"); rb.tasks[0].passed = true; rb.tasks[1].passed = true; rb.passed = 2; rb.total_tokens = 9000;
+    CHECK(!refine_gate_should_promote(&ra, &rb, &regs, greason, sizeof(greason)) && regs == 1,
+          "S50-B6: omitted previously-passing task counts as regression");
+    /* Equal pass rate (>0) + 15% fewer tokens (>0) + 0 regressions -> PROMOTE! */
+    strcpy(rb.tasks[0].id, "t1"); rb.tasks[0].passed = true; rb.tasks[1].passed = false; rb.tasks[2].passed = false; rb.passed = 1; rb.total_tokens = 8500;
+    CHECK(refine_gate_should_promote(&ra, &rb, &regs, greason, sizeof(greason)) && regs == 0,
+          "S50: gate promotes equal pass rate (>0) with >=5% token savings and 0 regressions");
+
+    /* 8. Eval report roundtrip + B7 structural SFT exporter (rejects failed zaiq goal mentioning 'goal_done'!) */
+    char rep_path[4096], tr_dir[4096], tr_pass[4096], tr_fail[4096], sft_out[4096];
+    CHECK(path_join(rep_path, sizeof(rep_path), tmp, "rep.json"), "S50: rep path");
+    snprintf(rb.run_id, sizeof(rb.run_id), "eval_test_1");
+    snprintf(rb.mode, sizeof(rb.mode), "rlm+verify+ro");
+    CHECK(refine_eval_save_report(rep_path, &rb, err, sizeof(err)), "S50: save eval report");
+    RefineEvalReport rloaded;
+    CHECK(refine_eval_load_report(rep_path, &rloaded, err, sizeof(err)) &&
+          rloaded.passed == 1 && rloaded.total == 3 && rloaded.task_len == 3 && rloaded.total_tokens == 8500,
+          "S50: load eval report roundtrip");
+    Buf cmp; buf_init(&cmp);
+    refine_eval_format_compare(&ra, &rloaded, &cmp);
+    CHECK(strstr(cmp.data, "PROMOTE") != NULL, "S50: eval compare formatting");
+    buf_free(&cmp);
+    refine_eval_report_free(&rloaded);
+    refine_eval_report_free(&ra);
+    refine_eval_report_free(&rb);
+
+    CHECK(path_join(tr_dir, sizeof(tr_dir), tmp, "traces") && mkdir_p(tr_dir) &&
+          path_join(tr_pass, sizeof(tr_pass), tr_dir, "pass.jsonl") &&
+          path_join(tr_fail, sizeof(tr_fail), tr_dir, "fail.jsonl") &&
+          path_join(sft_out, sizeof(sft_out), tmp, "sft.jsonl"),
+          "S50: trace paths");
+    const char *p_jsonl =
+        "{\"type\":\"turn\",\"role\":\"user\",\"content\":\"Call goal_done(summary) once verified.\"}\n"
+        "{\"type\":\"turn\",\"role\":\"assistant\",\"content\":\"Fixed build cleanly.\"}\n"
+        "{\"type\":\"goal_verified\",\"iter\":1,\"ts\":1,\"summary\":\"fixed\"}\n";
+    /* B7: Failed session STILL contains 'goal_done' & 'FINAL(' in prompt/rejected text -> MUST NOT be exported! */
+    const char *f_jsonl =
+        "{\"type\":\"turn\",\"role\":\"user\",\"content\":\"Call goal_done(summary) or FINAL() once verified.\"}\n"
+        "{\"type\":\"turn\",\"role\":\"assistant\",\"content\":\"goal_done REJECTED — failed\"}\n";
+    CHECK(atomic_write_file(tr_pass, p_jsonl, strlen(p_jsonl)) &&
+          atomic_write_file(tr_fail, f_jsonl, strlen(f_jsonl)),
+          "S50: write pass & fail traces");
+    Buf dig; buf_init(&dig);
+    CHECK(refine_analyze_traces(tr_dir, &dig, err, sizeof(err)) &&
+          strstr(dig.data, "passed=1 failed=1") != NULL,
+          "S50: analyze_traces counts passed=1 failed=1");
+    buf_free(&dig);
+    size_t exp_n = 0;
+    CHECK(refine_export_sft(tr_dir, sft_out, &exp_n, err, sizeof(err)) && exp_n == 1u,
+          "S50-B7: export_sft exports ONLY structurally goal_verified sessions (rejects failed mentioning goal_done)");
+    CHECK(!refine_export_sft("/tmp/definitely_missing_sft_path_9999", sft_out, &exp_n, err, sizeof(err)),
+          "S50-B7: export_sft fails closed on missing trace path");
+
+    /* 9. B9: refine_snapshot_create fails closed on symlinked playbooks & leaks 0 FDs on error */
+    char b9_home[4096], b9_state[4096], b9_fp[4096], b9_pb[4096], b9_ext[4096], b9_snap[64];
+    CHECK(path_join(b9_home, sizeof(b9_home), tmp, "b9_home") && mkdir_p(b9_home) &&
+          path_join(b9_ext, sizeof(b9_ext), tmp, "b9_ext") && mkdir_p(b9_ext) &&
+          refine_resolve_state_dir(b9_home, b9_state, sizeof(b9_state)) &&
+          refine_upsert_playbook(b9_home, false, "b9-pb", "B9", "keep", "body", err, sizeof(err)),
+          "S50-B9: setup isolated state with playbook");
+    CHECK(path_join(b9_fp, sizeof(b9_fp), b9_state, "failure_patterns.jsonl") &&
+          path_join(b9_pb, sizeof(b9_pb), b9_state, "playbooks"),
+          "S50-B9: paths");
+    CHECK(symlink("/etc/hosts", b9_fp) == 0, "S50-B9: create failure_patterns symlink");
+    int fd_before = dup(0);
+    CHECK(fd_before >= 0, "S50-B9: probe fd before");
+    close(fd_before);
+    for (int i = 0; i < 6; i++) {
+        CHECK(!refine_snapshot_create(b9_home, false, "b9-fail", b9_snap, sizeof(b9_snap), err, sizeof(err)),
+              "S50-B9: snapshot fails closed on symlinked failure_patterns");
+    }
+    int fd_after = dup(0);
+    CHECK(fd_after >= 0, "S50-B9: probe fd after");
+    close(fd_after);
+    CHECK(fd_after == fd_before, "S50-B9: failed refine_snapshot_create leaks 0 FDs");
+    unlink(b9_fp);
+    rm_tree_cmd(b9_pb);
+    CHECK(symlink(b9_ext, b9_pb) == 0, "S50-B9: replace playbooks with symlink");
+    CHECK(!refine_snapshot_create(b9_home, false, "b9-sym-pb", b9_snap, sizeof(b9_snap), err, sizeof(err)),
+          "S50-B9: snapshot fails closed when playbooks is a symlink");
+
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -7462,6 +7745,7 @@ int main(void) {
     test_s47_projects_and_chat_org();
     test_s48_folder_reorder_and_dnd_api();
     test_s49_rlm_repl_and_strata();
+    test_s50_continual_harness_refine_eval();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

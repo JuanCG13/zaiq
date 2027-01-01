@@ -59,6 +59,7 @@ bool session_append_meta(Session *sess, const char *objective, const char *odd_p
                          double bpt, uint64_t in_tok, uint64_t out_tok, uint32_t goal_iters);
 bool session_append_turn(Session *sess, const TurnMsg *m);
 bool session_append_roll(Session *sess, uint32_t iter_num, const char *summary);
+bool session_append_goal_verified(Session *sess, uint32_t iter_num, const char *summary);
 
 bool session_load(const Session *sess, TurnList *turns,
                   char *objective, size_t obj_cap,

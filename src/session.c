@@ -425,6 +425,20 @@ bool session_append_roll(Session *sess, uint32_t iter_num, const char *summary) 
     return ok;
 }
 
+bool session_append_goal_verified(Session *sess, uint32_t iter_num, const char *summary) {
+    if (!sess || sess->fd < 0) return false;
+    const char *s = summary ? summary : "";
+    Buf line;
+    buf_init(&line);
+    bool ok = buf_append_f(&line, "{\"type\":\"goal_verified\",\"iter\":%u,\"ts\":%llu,\"summary\":",
+                           iter_num, (unsigned long long)now_unix_sec()) &&
+              buf_append_json_str(&line, s, strlen(s)) &&
+              buf_append_str(&line, "}\n") &&
+              session_write_line(sess, &line);
+    buf_free(&line);
+    return ok;
+}
+
 static void session_load_apply_line(const char *ldata, size_t llen, Arena *a, TurnList *turns,
                                     char *objective, size_t obj_cap,
                                     char *odd_path, size_t odd_cap,

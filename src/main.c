@@ -14,6 +14,7 @@
 #include "codegraph.h"
 #include "desktop.h"
 #include "docs.h"
+#include "refine.h"
 #include "rlm.h"
 #include "session.h"
 #include "store.h"
@@ -23,8 +24,10 @@
 #include "web.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +35,13 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
+
+extern char **environ;
 
 static volatile sig_atomic_t g_cancel = 0;
 
@@ -436,6 +445,7 @@ typedef struct {
     bool         rlm_mode;
     bool         rlm_verify;
     bool         rlm_verify_explicit;
+    bool         harness_ro;
 } CliOpts;
 
 typedef struct {
@@ -474,6 +484,7 @@ typedef struct {
     RlmSession     rlm;
     bool           rlm_mode;
     bool           rlm_verify;
+    bool           harness_ro;
 } RuntimeState;
 
 typedef struct {
@@ -756,6 +767,8 @@ static void print_usage(void) {
         "  zaiq mcp [list|tools|call|trust|refresh]       Manage/call MCP servers\n"
         "  zaiq migrate <all|engram|claude|codex|antigravity|list|rollback> [--dry-run|--apply]\n"
         "  zaiq odd [status|mode M|init SLUG TITLE|phase P|classify|verify] [--json]\n"
+        "  zaiq refine <status|list|snapshot|rollback|add-playbook|add-pattern|add-template|analyze|propose|export-sft>\n"
+        "  zaiq eval <--suite S [--rlm] [--harness-ro] [--out F] | compare A B>\n"
         "  zaiq cron <add|list|run|pause|resume|logs|rm|sync|tick> [opts]\n"
         "  zaiq graph [build|find SYM|refs SYM|map [DIR]] [--repo R] [--dir D] [--ro] [--json]\n"
         "  zaiq docs <library> <query> [--version V] [--no-cache] [--ro] [--json]\n"
@@ -796,6 +809,7 @@ static void print_usage(void) {
         "  --rlm                   Enable persistent Python RLM workbench (rlm_exec + rlm.spawn/map)\n"
         "  --rlm-verify            Require blind --ro verifier pass before goal_done/FINAL (default with --rlm)\n"
         "  --no-rlm-verify         Disable automatic blind --ro verifier in --rlm goal runs\n"
+        "  --harness-ro            Freeze ~/.zaiq/harness_state read-only (anti-leakage; env: ZAIQ_HARNESS_RO=1)\n"
         "  --timeout <sec>         HTTP timeout (120s); agy idle (0=off in chat, 600s in goal/-p)\n"
         "  --ro, --read-only       Block mutating tools (for safe read-only workers)\n"
         "  --verbose               Log token budget, retries, and tool timings to stderr"
@@ -819,6 +833,7 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     rlm_init(&rt->rlm);
     rt->rlm_mode = opts->rlm_mode && !opts->read_only;
     rt->rlm_verify = opts->rlm_verify_explicit ? opts->rlm_verify : rt->rlm_mode;
+    rt->harness_ro = refine_is_frozen(opts->harness_ro, opts->read_only);
     rt->provider = opts->provider;
     if (opts->url && opts->url[0]) {
         copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), opts->url, strlen(opts->url));
@@ -1183,6 +1198,7 @@ static void build_subagent_cfg(const RuntimeState *rt, const CliOpts *opts,
     cfg->max_tokens   = opts->max_tokens;
     cfg->timeout_sec  = (timeout_override < 0) ? -1
                       : (timeout_override > 0 ? timeout_override : SUBAGENT_DEFAULT_TIMEOUT);
+    cfg->harness_ro   = rt->harness_ro;
 }
 
 static void format_subagent_handoff(const SubagentResult *res, size_t n, Buf *out) {
@@ -1707,6 +1723,7 @@ static PromptOutcome run_agy_prompt(RuntimeState *rt, const CliOpts *opts,
                                "or `[GOAL_BLOCKED] <reason>` if stuck.\n");
             }
             ext_append_system_block(&rt->ext, &rt->calib, true, &wire);
+            refine_append_system_block(rt->ext.home_dir, eff_prompt, rt->rlm_mode, &wire);
             buf_append_str(&wire, "\n[USER]\n");
             buf_free(&wm);
             rt->agy.seeded = true;
@@ -2154,6 +2171,7 @@ static PromptOutcome run_codex_prompt(RuntimeState *rt, const CliOpts *opts,
                                "or `[GOAL_BLOCKED] <reason>` if stuck.\n");
             }
             ext_append_system_block(&rt->ext, &rt->calib, true, &wire);
+            refine_append_system_block(rt->ext.home_dir, eff_prompt, rt->rlm_mode, &wire);
             buf_append_str(&wire, "\n[USER]\n");
             buf_free(&wm);
         } else if (goal_mode) {
@@ -2390,6 +2408,14 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     buf_append_str(&sys_buf, DEFAULT_SYSTEM);
     odd_build_prompt_block(&rt->odd, &sys_buf);
     if (rt->rlm_mode && !opts->read_only) rlm_append_system_block(&sys_buf, opts->read_only);
+    {
+        Buf hctx;
+        buf_init(&hctx);
+        if (rt->objective[0]) { buf_append_str(&hctx, rt->objective); buf_append_ch(&hctx, '\n'); }
+        if (eff_prompt && eff_prompt[0]) buf_append_str(&hctx, eff_prompt);
+        if (hctx.len > 0) refine_append_system_block(rt->ext.home_dir, hctx.data, rt->rlm_mode, &sys_buf);
+        buf_free(&hctx);
+    }
     ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
     mcp_append_system_block(&rt->mcp, false, &sys_buf);
     const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
@@ -3434,6 +3460,7 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
             }
             const char *sum = sig_text.data && sig_text.data[0] ? sig_text.data : "completed";
             printf("[GOAL DONE] %s\n", sum);
+            (void)session_append_goal_verified(&rt->sess, rt->goal_iters, sum);
             if (rt->odd_buf[0]) {
                 Buf loge;
                 buf_init(&loge);
@@ -3510,6 +3537,8 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
         buf_free(&last_msg);
     }
 
+    fprintf(stderr, "[zaiq goal] finish rc=%d iters=%u (tok=%llu)\n",
+            rc, rt->goal_iters, (unsigned long long)(rt->total_in_tok + rt->total_out_tok));
     buf_free(&feedback);
     return rc;
 }
@@ -3563,6 +3592,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--rlm") == 0)                         { opts->rlm_mode = true; return true; }
     if (strcmp(a, "--rlm-verify") == 0)                  { opts->rlm_verify = true; opts->rlm_verify_explicit = true; return true; }
     if (strcmp(a, "--no-rlm-verify") == 0)               { opts->rlm_verify = false; opts->rlm_verify_explicit = true; return true; }
+    if (strcmp(a, "--harness-ro") == 0)                  { opts->harness_ro = true; return true; }
     if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
     if (strcmp(a, "--thinking") == 0)                    { opts->thinking = true; return true; }
     if (strcmp(a, "--verbose") == 0)                     { opts->verbose = true; return true; }
@@ -3592,6 +3622,7 @@ static int cmd_goal(int argc, char **argv) {
     }
 
     opts_finalize(&opts);
+    if (refine_is_frozen(opts.harness_ro, opts.read_only)) (void)setenv("ZAIQ_HARNESS_RO", "1", 1);
     RuntimeState rt;
     if (!rt_open(&rt, &opts)) return 1;
     int rc = run_goal_loop(&rt, &opts, objective);
@@ -3821,6 +3852,7 @@ static int cmd_chat(int argc, char **argv) {
         }
     }
     opts_finalize(&opts);
+    if (refine_is_frozen(opts.harness_ro, opts.read_only)) (void)setenv("ZAIQ_HARNESS_RO", "1", 1);
 
     bool had_prior = !opts.resume && session_exists_chat(opts.dir, opts.session_id);
     RuntimeState rt;
@@ -4666,6 +4698,88 @@ static int cmd_chat(int argc, char **argv) {
                     ui_info(&rt.ui, rt.rlm_verify ? "RLM blind --ro verifier = on" : "RLM blind --ro verifier = off");
                 } else {
                     ui_info(&rt.ui, "usage: /rlm [status|on|off|vars|reset|verify]");
+                }
+                continue;
+            }
+            if (strcmp(line, "/refine") == 0 || strncmp(line, "/refine ", 8) == 0) {
+                const char *arg = (line[7] == ' ') ? (line + 8) : "status";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "status") == 0) {
+                    RefineStatus st;
+                    if (refine_load_status(rt.ext.home_dir, rt.harness_ro, &st)) {
+                        char msg[512];
+                        snprintf(msg, sizeof(msg),
+                                 "Harness H (%s) · playbooks=%zu · patterns=%zu · templates=%zu · snaps=%zu · snap=%s · %zu B",
+                                 st.frozen ? "FROZEN --harness-ro" : "mutable",
+                                 st.playbook_count, st.pattern_count, st.template_count,
+                                 st.snapshot_count, st.active_snap[0] ? st.active_snap : "none", st.total_bytes);
+                        ui_info(&rt.ui, msg);
+                    }
+                } else if (strcmp(arg, "list") == 0 || strncmp(arg, "list ", 5) == 0) {
+                    const char *sec = (arg[4] == ' ') ? (arg + 5) : "all";
+                    while (*sec == ' ' || *sec == '\t') sec++;
+                    Buf lb; buf_init(&lb);
+                    (void)refine_list(rt.ext.home_dir, sec, false, &lb);
+                    printf("%s", lb.data ? lb.data : "");
+                    buf_free(&lb);
+                } else if (strcmp(arg, "snapshot") == 0 || strncmp(arg, "snapshot ", 9) == 0) {
+                    const char *note = (arg[8] == ' ') ? (arg + 9) : "repl snapshot";
+                    while (*note == ' ' || *note == '\t') note++;
+                    char sid[64], rerr[256];
+                    if (refine_snapshot_create(rt.ext.home_dir, rt.harness_ro, note, sid, sizeof(sid), rerr, sizeof(rerr))) {
+                        char msg[160];
+                        snprintf(msg, sizeof(msg), "created snapshot %s", sid);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, rerr[0] ? rerr : "snapshot failed");
+                    }
+                } else if (strcmp(arg, "rollback") == 0 || strncmp(arg, "rollback ", 9) == 0) {
+                    const char *sid = (arg[8] == ' ') ? (arg + 9) : "latest";
+                    while (*sid == ' ' || *sid == '\t') sid++;
+                    char rest[64], rerr[256];
+                    if (refine_snapshot_rollback(rt.ext.home_dir, rt.harness_ro, sid, rest, sizeof(rest), rerr, sizeof(rerr))) {
+                        char msg[160];
+                        snprintf(msg, sizeof(msg), "rolled back harness state to %s", rest);
+                        ui_info(&rt.ui, msg);
+                    } else {
+                        ui_err(&rt.ui, rerr[0] ? rerr : "rollback failed");
+                    }
+                } else {
+                    ui_info(&rt.ui, "usage: /refine [status|list|snapshot [note]|rollback [id|latest]] (use `zaiq refine propose` for gated updates)");
+                }
+                continue;
+            }
+            if (strcmp(line, "/eval") == 0 || strncmp(line, "/eval ", 6) == 0) {
+                const char *arg = (line[5] == ' ') ? (line + 6) : "";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (strncmp(arg, "compare ", 8) == 0) {
+                    const char *p = arg + 8;
+                    while (*p == ' ' || *p == '\t') p++;
+                    char fa[512], fb[512];
+                    size_t i = 0;
+                    while (p[i] && p[i] != ' ' && p[i] != '\t' && i + 1u < sizeof(fa)) { fa[i] = p[i]; i++; }
+                    fa[i] = '\0';
+                    const char *q = p + i;
+                    while (*q == ' ' || *q == '\t') q++;
+                    copy_single_line_utf8(fb, sizeof(fb), q, strlen(q));
+                    RefineEvalReport ra, rb;
+                    refine_eval_report_init(&ra);
+                    refine_eval_report_init(&rb);
+                    char eerr[256] = {0};
+                    if (fa[0] && fb[0] &&
+                        refine_eval_load_report(fa, &ra, eerr, sizeof(eerr)) &&
+                        refine_eval_load_report(fb, &rb, eerr, sizeof(eerr))) {
+                        Buf cmp; buf_init(&cmp);
+                        refine_eval_format_compare(&ra, &rb, &cmp);
+                        printf("%s", cmp.data ? cmp.data : "");
+                        buf_free(&cmp);
+                    } else {
+                        ui_err(&rt.ui, eerr[0] ? eerr : "usage: /eval compare <reportA.json> <reportB.json>");
+                    }
+                    refine_eval_report_free(&ra);
+                    refine_eval_report_free(&rb);
+                } else {
+                    ui_info(&rt.ui, "usage: /eval compare <A.json> <B.json>  (run full suites via `zaiq eval --suite <file.json>`)");
                 }
                 continue;
             }
@@ -5789,6 +5903,7 @@ static int cmd_subagent(int argc, char **argv) {
         return 2;
     }
     opts_finalize(&opts);
+    if (refine_is_frozen(opts.harness_ro, opts.read_only)) (void)setenv("ZAIQ_HARNESS_RO", "1", 1);
     for (size_t i = 0; i < ntasks; i++) {
         specs[i].read_only = specs[i].read_only || opts.read_only;
     }
@@ -5824,6 +5939,7 @@ static int cmd_subagent(int argc, char **argv) {
     scfg.max_tokens   = opts.max_tokens;
     scfg.timeout_sec  = opts.timeout_explicit ? (opts.timeout_sec == 0 ? -1 : opts.timeout_sec)
                                               : SUBAGENT_DEFAULT_TIMEOUT;
+    scfg.harness_ro   = refine_is_frozen(opts.harness_ro, opts.read_only);
 
     SubagentResult res[SUBAGENT_MAX_WORKERS];
     subagent_results_init(res, ntasks);
@@ -7342,6 +7458,882 @@ static int cmd_sources(int argc, char **argv) {
     return 0;
 }
 
+/* ---- Phase 2: Native /eval sandbox runner & verifiable Continual Harness /refine ---- */
+
+static void eval_rm_tree_fd(int dirfd, int depth) {
+    /* Takes ownership of dirfd via fdopendir (1 FD per recursion level, depth-capped <= 64, Note 4). */
+    if (dirfd < 0) return;
+    if (depth > 64) { close(dirfd); return; }
+    DIR *d = fdopendir(dirfd);
+    if (!d) { close(dirfd); return; }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int sub = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0) eval_rm_tree_fd(sub, depth + 1);
+            (void)unlinkat(dirfd, de->d_name, AT_REMOVEDIR);
+        } else {
+            (void)unlinkat(dirfd, de->d_name, 0);
+        }
+    }
+    closedir(d);
+}
+
+static void eval_rm_tree(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) eval_rm_tree_fd(fd, 0);
+    (void)rmdir(path);
+}
+
+static bool eval_resolve_self(const char *argv0, char *out, size_t cap) {
+#ifdef __linux__
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1u);
+    if (n > 0 && (size_t)n < cap) {
+        out[n] = '\0';
+        return true;
+    }
+#endif
+    return core_resolve_exec(argv0 && argv0[0] ? argv0 : "zaiq", out, cap);
+}
+
+/* Pre-fork environment builder so child never calls async-signal-unsafe setenv() (B2). */
+static char **eval_build_envp(bool set_harness_ro) {
+    size_t n = 0;
+    if (environ) {
+        while (environ[n]) n++;
+    }
+    char **envp = (char **)calloc(n + 4u, sizeof(char *));
+    if (!envp) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *e = environ[i];
+        if (strncmp(e, "NO_COLOR=", 9u) == 0) continue;
+        if (set_harness_ro && strncmp(e, "ZAIQ_HARNESS_RO=", 16u) == 0) continue;
+        envp[out++] = (char *)e;
+    }
+    envp[out++] = (char *)"NO_COLOR=1";
+    if (set_harness_ro) envp[out++] = (char *)"ZAIQ_HARNESS_RO=1";
+    envp[out] = NULL;
+    return envp;
+}
+
+static void eval_kill_pgrp(pid_t pid) {
+    if (kill(-pid, SIGKILL) != 0 && errno == ESRCH) {
+        (void)kill(pid, SIGKILL);
+    }
+}
+
+static int eval_run_child(const char *exe, char *const argv_child[], const char *cwd,
+                          bool set_harness_ro, int timeout_sec,
+                          Buf *out_buf, bool *timed_out_out) {
+    if (timed_out_out) *timed_out_out = false;
+    if (out_buf) buf_clear(out_buf);
+    /* Blocking pipe initially so child stdout/stderr NEVER inherit O_NONBLOCK (B2)! */
+    int pfd[2] = { -1, -1 };
+    if (!pipe_cloexec(pfd, false)) return -1;
+    int rfl = fcntl(pfd[0], F_GETFL, 0);
+    if (rfl < 0 || fcntl(pfd[0], F_SETFL, rfl | O_NONBLOCK) < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return -1;
+    }
+    char **child_envp = eval_build_envp(set_harness_ro);
+    if (!child_envp) {
+        close(pfd[0]); close(pfd[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(child_envp);
+        close(pfd[0]); close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
+        int wfd = pfd[1];
+        if (wfd <= STDERR_FILENO) {
+            int lifted = fcntl(wfd, F_DUPFD_CLOEXEC, 3);
+            if (lifted < 0) _exit(125);
+            wfd = lifted;
+        }
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0) _exit(125);
+        if (dup2(devnull, STDIN_FILENO) < 0) _exit(125);
+        if (dup2(wfd, STDOUT_FILENO) < 0 || dup2(wfd, STDERR_FILENO) < 0) _exit(125);
+        (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+        (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+        (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+#endif
+        {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 1024) max_fd = 1024;
+            if (max_fd > 65536) max_fd = 65536;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        }
+        execve(exe, argv_child, child_envp);
+        _exit(127);
+    }
+
+    /* Race-free pgrp creation in parent too (B2). */
+    (void)setpgid(pid, pid);
+    free(child_envp);
+    close(pfd[1]);
+
+    uint64_t deadline = now_mono_ns() + (uint64_t)(timeout_sec > 0 ? timeout_sec : 120) * 1000000000ULL;
+    bool eof = false, killed = false;
+    while (!eof) {
+        if (cancel_flag_is_set(&g_cancel)) {
+            eval_kill_pgrp(pid);
+            killed = true;
+            break;
+        }
+        uint64_t now = now_mono_ns();
+        if (now >= deadline) {
+            if (timed_out_out) *timed_out_out = true;
+            eval_kill_pgrp(pid);
+            killed = true;
+            break;
+        }
+        int wms = 50;
+        uint64_t rem = (deadline - now) / 1000000ULL;
+        if ((int)rem < wms) wms = (int)rem + 1;
+        struct pollfd fds = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&fds, 1, wms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (fds.revents & (POLLIN | POLLHUP)) {
+            char chunk[8192];
+            ssize_t r = read(pfd[0], chunk, sizeof(chunk));
+            if (r > 0) {
+                if (out_buf) {
+                    /* Retain rolling 256 KiB tail if output exceeds 512 KiB so end telemetry is never lost (Note 5). */
+                    if (out_buf->len + (size_t)r > 512u * 1024u) {
+                        size_t keep = out_buf->len > 256u * 1024u ? 256u * 1024u : out_buf->len;
+                        memmove(out_buf->data, out_buf->data + (out_buf->len - keep), keep);
+                        out_buf->len = keep;
+                        out_buf->data[keep] = '\0';
+                    }
+                    (void)buf_append(out_buf, chunk, (size_t)r);
+                }
+            } else if (r == 0) {
+                eof = true;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                eof = true;
+            }
+        } else if (fds.revents & (POLLERR | POLLNVAL)) {
+            eof = true;
+        }
+    }
+    close(pfd[0]);
+
+    /* Wait without reaping via waitid(WNOWAIT), kill entire pgrp before reaping to prevent PID-reuse/orphans (B2). */
+    if (!killed) {
+        for (;;) {
+            siginfo_t si;
+            memset(&si, 0, sizeof(si));
+            int wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
+            if (wr == 0 && si.si_pid == pid) break;
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (cancel_flag_is_set(&g_cancel) || now_mono_ns() >= deadline) {
+                if (!cancel_flag_is_set(&g_cancel) && timed_out_out) *timed_out_out = true;
+                killed = true;
+                break;
+            }
+            struct pollfd dummy = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&dummy, 1, 20);
+        }
+    }
+    eval_kill_pgrp(pid);
+
+    int status = 0;
+    bool reaped = false;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, 0);
+        if (r == pid) { reaped = true; break; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (!reaped) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 1);
+}
+
+static void parse_eval_log_telemetry(const char *log, RefineEvalTaskRes *tr) {
+    if (!log || !tr) return;
+    const char *p = log;
+    while ((p = strstr(p, "[zaiq goal] --- iter ")) != NULL) {
+        p += 21;
+        uint32_t it = (uint32_t)strtoul(p, NULL, 10);
+        if (it > tr->iters) tr->iters = it;
+        const char *tp = strstr(p, "(tok=");
+        if (tp && tp - p < 32) {
+            uint64_t tk = strtoull(tp + 5, NULL, 10);
+            if (tk > tr->total_tokens) tr->total_tokens = tk;
+        }
+    }
+    /* Parse final cumulative token line emitted at run_goal_loop exit (B6). */
+    p = log;
+    while ((p = strstr(p, "[zaiq goal] finish ")) != NULL) {
+        p += 19;
+        const char *ip = strstr(p, "iters=");
+        if (ip && ip - p < 32) {
+            uint32_t it = (uint32_t)strtoul(ip + 6, NULL, 10);
+            if (it > tr->iters) tr->iters = it;
+        }
+        const char *tp = strstr(p, "(tok=");
+        if (tp && tp - p < 64) {
+            uint64_t tk = strtoull(tp + 5, NULL, 10);
+            if (tk > tr->total_tokens) tr->total_tokens = tk;
+        }
+    }
+    p = log;
+    while ((p = strstr(p, "RLM verifier FAILED")) != NULL) { tr->verify_rejects++; p += 19; }
+    p = log;
+    while ((p = strstr(p, "goal_done REJECTED")) != NULL) { tr->verify_rejects++; p += 18; }
+    p = log;
+    while ((p = strstr(p, "rlm_exec")) != NULL) { tr->rlm_cells++; p += 8; }
+    const char *done = strstr(log, "[GOAL DONE] ");
+    if (done) {
+        const char *nl = strchr(done + 12, '\n');
+        size_t sl = nl ? (size_t)(nl - (done + 12)) : strlen(done + 12);
+        copy_single_line_utf8(tr->summary, sizeof(tr->summary), done + 12, sl);
+    }
+}
+
+static bool eval_run_suite_internal(const char *self_exe, const char *suite_path,
+                                    const CliOpts *opts, bool freeze_harness,
+                                    const char *mode_label, RefineEvalReport *rep_out,
+                                    char *err_out, size_t err_cap) {
+    refine_eval_report_init(rep_out);
+    RefineEvalTask *tasks = NULL;
+    size_t ntasks = 0;
+    if (!refine_eval_load_suite(suite_path, &tasks, &ntasks, err_out, err_cap)) return false;
+
+    char self_bin[4096];
+    if (!eval_resolve_self(self_exe, self_bin, sizeof(self_bin))) {
+        free(tasks);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "cannot resolve zaiq binary path");
+        return false;
+    }
+
+    char hdir[4096] = {0};
+    (void)ext_resolve_home(hdir, sizeof(hdir));
+    RefineStatus rst;
+    if (refine_load_status(hdir, freeze_harness, &rst) && rst.active_snap[0]) {
+        copy_single_line_utf8(rep_out->snap_id, sizeof(rep_out->snap_id), rst.active_snap, strlen(rst.active_snap));
+    }
+
+    char rhex[9];
+    if (!random_hex_token(rhex, 4u)) snprintf(rhex, sizeof(rhex), "%08x", (unsigned)(now_mono_ns() & 0xffffffffu));
+    snprintf(rep_out->run_id, sizeof(rep_out->run_id), "eval_%llu_%s", (unsigned long long)now_unix_sec(), rhex);
+    const char *sbase = strrchr(suite_path, '/');
+    copy_single_line_utf8(rep_out->suite, sizeof(rep_out->suite), sbase ? sbase + 1 : suite_path,
+                          strlen(sbase ? sbase + 1 : suite_path));
+    copy_single_line_utf8(rep_out->mode, sizeof(rep_out->mode), mode_label ? mode_label : "eval",
+                          strlen(mode_label ? mode_label : "eval"));
+    rep_out->ts = now_unix_sec();
+    rep_out->total = ntasks;
+    rep_out->tasks = (RefineEvalTaskRes *)calloc(ntasks, sizeof(RefineEvalTaskRes));
+    if (!rep_out->tasks) { free(tasks); return false; }
+    rep_out->task_len = ntasks;
+
+    Buf out_buf;
+    buf_init(&out_buf);
+    bool cancelled = false;
+    for (size_t i = 0; i < ntasks; i++) {
+        if (cancel_flag_is_set(&g_cancel)) { cancelled = true; break; }
+        const RefineEvalTask *t = &tasks[i];
+        RefineEvalTaskRes *tr = &rep_out->tasks[i];
+        copy_single_line_utf8(tr->id, sizeof(tr->id), t->id, strlen(t->id));
+
+        char sandbox[] = "/tmp/zaiq_eval_XXXXXX";
+        if (!mkdtemp(sandbox)) {
+            snprintf(tr->summary, sizeof(tr->summary), "mkdtemp failed");
+            continue;
+        }
+        uint64_t t0 = now_mono_ns();
+
+        /* 1. Optional deterministic task setup inside isolated sandbox (fail task if setup fails, Note 5). */
+        if (t->setup_cmd[0]) {
+            char *sh_argv[] = { (char *)"/bin/sh", (char *)"-c", (char *)t->setup_cmd, NULL };
+            bool sto = false;
+            int src = eval_run_child("/bin/sh", sh_argv, sandbox, false, 60, &out_buf, &sto);
+            if (cancel_flag_is_set(&g_cancel)) {
+                eval_rm_tree(sandbox);
+                cancelled = true;
+                break;
+            }
+            if (sto || src != 0) {
+                tr->timed_out = sto;
+                tr->passed = false;
+                tr->wall_ms = (now_mono_ns() - t0) / 1000000ULL;
+                snprintf(tr->summary, sizeof(tr->summary), "setup_cmd failed (rc=%d)", src);
+                rep_out->total_wall_ms += tr->wall_ms;
+                eval_rm_tree(sandbox);
+                continue;
+            }
+        }
+
+        /* 2. Run headless zaiq goal in sandbox (with ZAIQ_HARNESS_RO=1 when frozen) */
+        char sdir[4096], it_s[24], st_s[24], to_s[24];
+        snprintf(sdir, sizeof(sdir), "%s/.zaiq", sandbox);
+        snprintf(it_s, sizeof(it_s), "%d", t->max_iters);
+        snprintf(st_s, sizeof(st_s), "%d", t->max_steps);
+        snprintf(to_s, sizeof(to_s), "%d", opts->timeout_sec > 0 ? opts->timeout_sec : 120);
+
+        char *argv_z[36];
+        int na = 0;
+        argv_z[na++] = self_bin;
+        argv_z[na++] = (char *)"goal";
+        argv_z[na++] = (char *)"--dir";       argv_z[na++] = sdir;
+        argv_z[na++] = (char *)"--provider";  argv_z[na++] = (char *)provider_name(opts->provider);
+        if (opts->url && opts->url[0]) {
+            argv_z[na++] = (char *)"--url";   argv_z[na++] = (char *)opts->url;
+        }
+        if (opts->model && opts->model[0]) {
+            argv_z[na++] = (char *)"--model"; argv_z[na++] = (char *)opts->model;
+        }
+        if (opts->key_env_explicit && opts->key_env && opts->key_env[0]) {
+            argv_z[na++] = (char *)"--key-env"; argv_z[na++] = (char *)opts->key_env;
+        }
+        argv_z[na++] = (char *)"--max-iters"; argv_z[na++] = it_s;
+        argv_z[na++] = (char *)"--max-steps"; argv_z[na++] = st_s;
+        argv_z[na++] = (char *)"--timeout";   argv_z[na++] = to_s;
+        if (opts->rlm_mode) argv_z[na++] = (char *)"--rlm";
+        if (opts->rlm_verify_explicit) {
+            argv_z[na++] = (char *)(opts->rlm_verify ? "--rlm-verify" : "--no-rlm-verify");
+        } else if (opts->rlm_mode) {
+            argv_z[na++] = (char *)"--rlm-verify";
+        }
+        if (freeze_harness) argv_z[na++] = (char *)"--harness-ro";
+        argv_z[na++] = (char *)"--";
+        argv_z[na++] = (char *)t->prompt;
+        argv_z[na] = NULL;
+
+        bool ato = false;
+        (void)eval_run_child(self_bin, argv_z, sandbox, freeze_harness, t->timeout_sec, &out_buf, &ato);
+        if (cancel_flag_is_set(&g_cancel)) {
+            eval_rm_tree(sandbox);
+            cancelled = true;
+            break;
+        }
+        tr->timed_out = ato;
+        parse_eval_log_telemetry(out_buf.data ? out_buf.data : "", tr);
+
+        /* 3. Run ground-truth deterministic verifier command inside sandbox */
+        char *ver_argv[] = { (char *)"/bin/sh", (char *)"-c", (char *)t->verify_cmd, NULL };
+        bool vto = false;
+        int vrc = eval_run_child("/bin/sh", ver_argv, sandbox, false, 60, &out_buf, &vto);
+        if (cancel_flag_is_set(&g_cancel)) {
+            eval_rm_tree(sandbox);
+            cancelled = true;
+            break;
+        }
+        tr->passed = (!vto && vrc == 0);
+        tr->wall_ms = (now_mono_ns() - t0) / 1000000ULL;
+        if (!tr->summary[0]) {
+            snprintf(tr->summary, sizeof(tr->summary), "%s",
+                     tr->passed ? "verify_cmd passed" : (tr->timed_out ? "timed out" : "verify_cmd failed"));
+        }
+
+        if (tr->passed) rep_out->passed++;
+        rep_out->total_tokens += tr->total_tokens;
+        rep_out->total_wall_ms += tr->wall_ms;
+        rep_out->total_verify_rejects += tr->verify_rejects;
+
+        fprintf(stderr, "[zaiq eval] (%zu/%zu) %-24s %s  iters=%u rlm=%u tok=%llu %llums\n",
+                i + 1u, ntasks, tr->id, tr->passed ? "PASS" : "FAIL",
+                tr->iters, tr->rlm_cells, (unsigned long long)tr->total_tokens, (unsigned long long)tr->wall_ms);
+
+        eval_rm_tree(sandbox);
+    }
+    buf_free(&out_buf);
+    free(tasks);
+    if (cancelled) {
+        refine_eval_report_free(rep_out);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "evaluation cancelled by SIGINT");
+        return false;
+    }
+    return true;
+}
+
+static int cmd_eval(int argc, char **argv, const char *self_exe) {
+    if (argc < 1 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
+        puts("usage:\n"
+             "  zaiq eval --suite <suite.json> [--rlm] [--rlm-verify|--no-rlm-verify] [--provider P --model M --url U --key-env E] [--out <report.json>] [--no-harness-ro]\n"
+             "  zaiq eval compare <reportA.json> <reportB.json>");
+        return argc < 1 ? 2 : 0;
+    }
+    if (strcmp(argv[0], "compare") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: zaiq eval compare <reportA.json> <reportB.json>\n");
+            return 2;
+        }
+        RefineEvalReport ra, rb;
+        refine_eval_report_init(&ra);
+        refine_eval_report_init(&rb);
+        char err[256] = {0};
+        if (!refine_eval_load_report(argv[1], &ra, err, sizeof(err)) ||
+            !refine_eval_load_report(argv[2], &rb, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed loading reports");
+            refine_eval_report_free(&ra);
+            refine_eval_report_free(&rb);
+            return 1;
+        }
+        Buf cmp; buf_init(&cmp);
+        refine_eval_format_compare(&ra, &rb, &cmp);
+        printf("%s", cmp.data ? cmp.data : "");
+        buf_free(&cmp);
+        refine_eval_report_free(&ra);
+        refine_eval_report_free(&rb);
+        return 0;
+    }
+
+    CliOpts opts;
+    opts_init(&opts);
+    const char *suite_path = NULL;
+    const char *out_path = NULL;
+    bool freeze_harness = true; /* Default frozen anti-leakage for eval! */
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) { suite_path = argv[++i]; continue; }
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
+        if (strcmp(argv[i], "--no-harness-ro") == 0) { freeze_harness = false; continue; }
+        if (parse_common_opt(argc, argv, &i, &opts)) continue;
+        fprintf(stderr, "error: unknown eval option '%s'\n", argv[i]);
+        return 2;
+    }
+    if (!suite_path || !suite_path[0]) {
+        fprintf(stderr, "error: --suite <suite.json> is required\n");
+        return 2;
+    }
+    opts_finalize(&opts);
+    if (refine_is_frozen(opts.harness_ro, opts.read_only)) freeze_harness = true;
+
+    char mode[64];
+    snprintf(mode, sizeof(mode), "%s%s%s",
+             opts.rlm_mode ? "rlm" : "base",
+             (opts.rlm_mode && (!opts.rlm_verify_explicit || opts.rlm_verify)) ? "+verify" : "",
+             freeze_harness ? "+ro" : "");
+
+    RefineEvalReport rep;
+    char err[256];
+    if (!eval_run_suite_internal(self_exe, suite_path, &opts, freeze_harness, mode, &rep, err, sizeof(err))) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "eval suite failed");
+        return 1;
+    }
+    if (out_path && out_path[0]) {
+        if (!refine_eval_save_report(out_path, &rep, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed saving eval report");
+            refine_eval_report_free(&rep);
+            return 1;
+        }
+    }
+    if (!freeze_harness) {
+        (void)refine_eval_append_ledger(NULL, false, &rep, NULL, 0);
+    }
+    double pct = rep.total > 0 ? (100.0 * (double)rep.passed / (double)rep.total) : 0.0;
+    printf("[EVAL %s] mode=%s passed=%zu/%zu (%.1f%%) tokens=%llu wall=%llums verify_rejects=%u%s%s\n",
+           rep.run_id, rep.mode, rep.passed, rep.total, pct,
+           (unsigned long long)rep.total_tokens, (unsigned long long)rep.total_wall_ms,
+           rep.total_verify_rejects,
+           out_path ? " out=" : "", out_path ? out_path : "");
+    refine_eval_report_free(&rep);
+    return 0;
+}
+
+static bool refine_llm_propose(const CliOpts *opts, const char *home_dir,
+                               const char *trace_digest, RefineProposal *prop_out,
+                               char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!provider_is_http(opts->provider)) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "refine propose requires an HTTP OpenAI-compatible provider (custom|openai|openrouter)");
+        return false;
+    }
+    char api_key_buf[1024] = {0};
+    ExtUserPrefs kprefs;
+    memset(&kprefs, 0, sizeof(kprefs));
+    char saved_custom_norm[512] = {0};
+    if (opts->provider == PROVIDER_CUSTOM) {
+        (void)ext_prefs_load(home_dir, &kprefs);
+        if (kprefs.custom_url[0]) {
+            (void)ext_normalize_chat_url(kprefs.custom_url, saved_custom_norm, sizeof(saved_custom_norm));
+        }
+    }
+    bool has_key = resolve_provider_api_key(home_dir, opts->provider,
+                                            opts->url, saved_custom_norm,
+                                            opts->key_env, opts->key_env_explicit,
+                                            api_key_buf, sizeof(api_key_buf), NULL, 0);
+
+    Buf cur_state;
+    buf_init(&cur_state);
+    (void)refine_list(home_dir, "all", true, &cur_state);
+
+    const char *sys_prompt =
+        "You are ZaiQ's Continual Harness Optimizer. Given verified failure traces from DISJOINT training tasks "
+        "and the current mutable harness state H, propose ONE minimal, general, non-overfitted update (<=150 tokens) "
+        "that fixes a recurring root cause without touching immutable core safety rules. "
+        "Return ONLY one valid JSON object matching one of these exact schemas:\n"
+        "1) {\"kind\":\"playbook\",\"slug\":\"lowercase-slug\",\"keywords\":\"k1,k2,k3\",\"body\":\"<=150 tok concise rule\",\"rationale\":\"why\"}\n"
+        "2) {\"kind\":\"pattern\",\"domain\":\"shell|python|build|git\",\"pattern\":\"trigger keywords\",\"cause\":\"root cause\",\"remedy\":\"concrete fix\",\"rationale\":\"why\"}\n"
+        "3) {\"kind\":\"template\",\"name\":\"short_name\",\"domain\":\"rlm\",\"keywords\":\"k1,k2\",\"snippet\":\"compact python RLM recipe\",\"rationale\":\"why\"}";
+
+    Buf user_msg, req_body;
+    buf_init(&user_msg);
+    buf_init(&req_body);
+    buf_append_f(&user_msg, "Current state H:\n%.*s\n\n%s\n\nEmit ONLY the single JSON proposal object.",
+                 (int)(cur_state.len > 2048u ? 2048u : cur_state.len),
+                 cur_state.data ? cur_state.data : "{}",
+                 trace_digest ? trace_digest : "");
+    buf_free(&cur_state);
+
+    buf_append_str(&req_body, "{\"model\":");
+    buf_append_json_str(&req_body, opts->model, strlen(opts->model));
+    buf_append_str(&req_body, ",\"temperature\":0.2,\"max_tokens\":512,\"messages\":[{\"role\":\"system\",\"content\":");
+    buf_append_json_str(&req_body, sys_prompt, strlen(sys_prompt));
+    buf_append_str(&req_body, "},{\"role\":\"user\",\"content\":");
+    buf_append_json_str(&req_body, user_msg.data, user_msg.len);
+    buf_append_str(&req_body, "}]}");
+    buf_free(&user_msg);
+
+    HttpResp hr;
+    http_resp_init(&hr);
+    int tmo = opts->timeout_sec > 0 ? opts->timeout_sec : 120;
+    bool hok = http_post_json_retry(opts->url, has_key ? api_key_buf : NULL,
+                                    req_body.data, req_body.len, tmo, 2, &g_cancel, &hr);
+    zero_secret_buf(api_key_buf, sizeof(api_key_buf));
+    buf_free(&req_body);
+    if (!hok || hr.status < 200 || hr.status >= 300) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "LLM proposal request failed (status=%d %.180s)", hr.status, hr.err);
+        http_resp_free(&hr);
+        return false;
+    }
+
+    Arena a;
+    arena_init(&a, 32768u);
+    const JsonVal *root = json_parse(hr.body.data ? hr.body.data : "", hr.body.len, &a, NULL);
+    const JsonVal *choices = root ? json_get(root, "choices") : NULL;
+    const JsonVal *c0 = (choices && json_arr_len(choices) > 0) ? json_arr_get(choices, 0) : NULL;
+    const JsonVal *msg = c0 ? json_get(c0, "message") : NULL;
+    const char *content = msg ? json_get_str(msg, "content", "") : "";
+    bool pok = refine_parse_proposal_json(content, prop_out, err_out, err_cap);
+    arena_free(&a);
+    http_resp_free(&hr);
+    return pok;
+}
+
+static int cmd_refine(int argc, char **argv, const char *self_exe) {
+    if (argc < 1 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
+        puts("usage:\n"
+             "  zaiq refine status [--json] [--harness-ro]\n"
+             "  zaiq refine list [playbooks|patterns|templates|snapshots] [--json]\n"
+             "  zaiq refine snapshot [--note TEXT]\n"
+             "  zaiq refine rollback [snap_id|latest]\n"
+             "  zaiq refine add-playbook --slug S [--keywords K] [--origin O] --body B\n"
+             "  zaiq refine add-pattern [--domain D] --pattern P [--cause C] --remedy R\n"
+             "  zaiq refine add-template --name N [--domain D] [--keywords K] --snippet S\n"
+             "  zaiq refine analyze <trace_path>\n"
+             "  zaiq refine propose --traces <path> [--apply] [--gate-suite <suite.json>] [--rlm] [--provider P --model M --url U --key-env E]\n"
+             "  zaiq refine export-sft --traces <path> --out <out.jsonl>");
+        return argc < 1 ? 2 : 0;
+    }
+
+    const char *sub = argv[0];
+    char hdir[4096] = {0};
+    (void)ext_resolve_home(hdir, sizeof(hdir));
+    char err[256] = {0};
+
+    if (strcmp(sub, "status") == 0) {
+        bool as_json = false, cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) as_json = true;
+            else if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+        }
+        RefineStatus st;
+        if (!refine_load_status(hdir, cli_ro, &st)) {
+            fprintf(stderr, "error: failed loading harness state\n");
+            return 1;
+        }
+        if (as_json) {
+            Buf jb; buf_init(&jb);
+            buf_append_str(&jb, "{\"state_dir\":");
+            buf_append_json_str(&jb, st.state_dir, strlen(st.state_dir));
+            buf_append_str(&jb, ",\"active_snap\":");
+            buf_append_json_str(&jb, st.active_snap, strlen(st.active_snap));
+            buf_append_f(&jb, ",\"frozen\":%s,\"playbooks\":%zu,\"patterns\":%zu,\"templates\":%zu,\"snapshots\":%zu,\"total_bytes\":%zu}\n",
+                         st.frozen ? "true" : "false", st.playbook_count, st.pattern_count,
+                         st.template_count, st.snapshot_count, st.total_bytes);
+            fputs(jb.data, stdout);
+            buf_free(&jb);
+        } else {
+            printf("Harness State H: %s (%s)\n  playbooks=%zu/%u · patterns=%zu/%u · templates=%zu/%u · snapshots=%zu · active=%s · bytes=%zu\n",
+                   st.state_dir, st.frozen ? "FROZEN read-only" : "mutable",
+                   st.playbook_count, (unsigned)REFINE_MAX_PLAYBOOKS,
+                   st.pattern_count, (unsigned)REFINE_MAX_PATTERNS,
+                   st.template_count, (unsigned)REFINE_MAX_TEMPLATES,
+                   st.snapshot_count, st.active_snap[0] ? st.active_snap : "none", st.total_bytes);
+        }
+        return 0;
+    }
+
+    if (strcmp(sub, "list") == 0) {
+        const char *sec = "all";
+        bool as_json = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) as_json = true;
+            else if (argv[i][0] != '-') sec = argv[i];
+        }
+        Buf out; buf_init(&out);
+        if (!refine_list(hdir, sec, as_json, &out)) { buf_free(&out); return 1; }
+        fputs(out.data ? out.data : "", stdout);
+        if (as_json) putchar('\n');
+        buf_free(&out);
+        return 0;
+    }
+
+    if (strcmp(sub, "snapshot") == 0) {
+        const char *note = "manual snapshot";
+        bool cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--note") == 0 && i + 1 < argc) note = argv[++i];
+            else if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+        }
+        char sid[64] = {0};
+        if (!refine_snapshot_create(hdir, cli_ro, note, sid, sizeof(sid), err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "snapshot failed");
+            return 1;
+        }
+        printf("snapshot created: %s\n", sid);
+        return 0;
+    }
+
+    if (strcmp(sub, "rollback") == 0) {
+        const char *target = "latest";
+        bool cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+            else if (argv[i][0] != '-') target = argv[i];
+        }
+        char rest[64] = {0};
+        if (!refine_snapshot_rollback(hdir, cli_ro, target, rest, sizeof(rest), err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "rollback failed");
+            return 1;
+        }
+        printf("rolled back harness state to: %s\n", rest);
+        return 0;
+    }
+
+    if (strcmp(sub, "add-playbook") == 0) {
+        const char *slug = NULL, *kw = NULL, *orig = "manual", *body = NULL;
+        bool cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--slug") == 0 && i + 1 < argc) slug = argv[++i];
+            else if (strcmp(argv[i], "--keywords") == 0 && i + 1 < argc) kw = argv[++i];
+            else if (strcmp(argv[i], "--origin") == 0 && i + 1 < argc) orig = argv[++i];
+            else if (strcmp(argv[i], "--body") == 0 && i + 1 < argc) body = argv[++i];
+            else if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+        }
+        if (!refine_upsert_playbook(hdir, cli_ro, slug, kw, orig, body, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "add-playbook failed");
+            return 1;
+        }
+        printf("playbook saved: %s\n", slug);
+        return 0;
+    }
+
+    if (strcmp(sub, "add-pattern") == 0) {
+        const char *dom = "general", *pat = NULL, *cau = "", *rem = NULL;
+        bool cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--domain") == 0 && i + 1 < argc) dom = argv[++i];
+            else if (strcmp(argv[i], "--pattern") == 0 && i + 1 < argc) pat = argv[++i];
+            else if (strcmp(argv[i], "--cause") == 0 && i + 1 < argc) cau = argv[++i];
+            else if (strcmp(argv[i], "--remedy") == 0 && i + 1 < argc) rem = argv[++i];
+            else if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+        }
+        if (!refine_upsert_pattern(hdir, cli_ro, dom, pat, cau, rem, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "add-pattern failed");
+            return 1;
+        }
+        printf("pattern saved: [%s] %s\n", dom, pat);
+        return 0;
+    }
+
+    if (strcmp(sub, "add-template") == 0) {
+        const char *name = NULL, *dom = "rlm", *kw = NULL, *snip = NULL;
+        bool cli_ro = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) name = argv[++i];
+            else if (strcmp(argv[i], "--domain") == 0 && i + 1 < argc) dom = argv[++i];
+            else if (strcmp(argv[i], "--keywords") == 0 && i + 1 < argc) kw = argv[++i];
+            else if (strcmp(argv[i], "--snippet") == 0 && i + 1 < argc) snip = argv[++i];
+            else if (strcmp(argv[i], "--harness-ro") == 0 || strcmp(argv[i], "--ro") == 0) cli_ro = true;
+        }
+        if (!refine_upsert_template(hdir, cli_ro, name, dom, kw, snip, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "add-template failed");
+            return 1;
+        }
+        printf("template saved: %s\n", name);
+        return 0;
+    }
+
+    if (strcmp(sub, "analyze") == 0) {
+        if (argc < 2) { fprintf(stderr, "usage: zaiq refine analyze <trace_path>\n"); return 2; }
+        Buf dig; buf_init(&dig);
+        if (!refine_analyze_traces(argv[1], &dig, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "trace analysis failed");
+            buf_free(&dig);
+            return 1;
+        }
+        fputs(dig.data ? dig.data : "", stdout);
+        buf_free(&dig);
+        return 0;
+    }
+
+    if (strcmp(sub, "export-sft") == 0) {
+        const char *traces = NULL, *out_p = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--traces") == 0 && i + 1 < argc) traces = argv[++i];
+            else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_p = argv[++i];
+        }
+        size_t cnt = 0;
+        if (!refine_export_sft(traces, out_p, &cnt, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "export-sft failed");
+            return 1;
+        }
+        printf("exported %zu verified passing trajectories -> %s\n", cnt, out_p);
+        return 0;
+    }
+
+    if (strcmp(sub, "propose") == 0) {
+        CliOpts opts;
+        opts_init(&opts);
+        const char *traces = NULL;
+        const char *gate_suite = NULL;
+        bool do_apply = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--traces") == 0 && i + 1 < argc) { traces = argv[++i]; continue; }
+            if (strcmp(argv[i], "--gate-suite") == 0 && i + 1 < argc) { gate_suite = argv[++i]; continue; }
+            if (strcmp(argv[i], "--apply") == 0) { do_apply = true; continue; }
+            if (parse_common_opt(argc, argv, &i, &opts)) continue;
+            fprintf(stderr, "error: unknown refine propose option '%s'\n", argv[i]);
+            return 2;
+        }
+        if (!traces || !traces[0]) {
+            fprintf(stderr, "error: --traces <path> is required\n");
+            return 2;
+        }
+        opts_finalize(&opts);
+        bool frozen = refine_is_frozen(opts.harness_ro, opts.read_only);
+        if (do_apply && frozen) {
+            fprintf(stderr, "error: harness state is frozen read-only (ZAIQ_HARNESS_RO=1 / --harness-ro)\n");
+            return 1;
+        }
+
+        Buf dig; buf_init(&dig);
+        if (!refine_analyze_traces(traces, &dig, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "trace analysis failed");
+            buf_free(&dig);
+            return 1;
+        }
+        RefineProposal prop;
+        if (!refine_llm_propose(&opts, hdir, dig.data ? dig.data : "", &prop, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "proposal generation failed");
+            buf_free(&dig);
+            return 1;
+        }
+        buf_free(&dig);
+
+        const char *kname = prop.kind == REFINE_PROP_PLAYBOOK ? "playbook"
+                          : (prop.kind == REFINE_PROP_PATTERN ? "pattern" : "template");
+        printf("[REFINE PROPOSAL] kind=%s target=%s rationale=%s\n",
+               kname,
+               prop.kind == REFINE_PROP_PLAYBOOK ? prop.slug : (prop.kind == REFINE_PROP_PATTERN ? prop.pattern : prop.name),
+               prop.rationale);
+        if (!do_apply) return 0;
+
+        char snap_before[64] = {0};
+        if (!refine_snapshot_create(hdir, false, "pre-refine-gate", snap_before, sizeof(snap_before), err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed creating pre-refine snapshot");
+            return 1;
+        }
+        if (!gate_suite || !gate_suite[0]) {
+            if (!refine_apply_proposal(hdir, false, &prop, err, sizeof(err))) {
+                fprintf(stderr, "error: %s\n", err[0] ? err : "failed applying proposal");
+                return 1;
+            }
+            char snap_after[64] = {0};
+            (void)refine_snapshot_create(hdir, false, "refine-applied", snap_after, sizeof(snap_after), NULL, 0);
+            printf("[REFINE APPLIED] pre=%s post=%s\n", snap_before, snap_after);
+            return 0;
+        }
+
+        /* Full Verifiable Gate: eval H_{t-1} -> apply -> eval H_candidate -> promote OR auto-rollback! */
+        RefineEvalReport before_rep, after_rep;
+        if (!eval_run_suite_internal(self_exe, gate_suite, &opts, true, "gate-before", &before_rep, err, sizeof(err))) {
+            fprintf(stderr, "error: baseline gate eval failed: %s\n", err);
+            return 1;
+        }
+        if (!refine_apply_proposal(hdir, false, &prop, err, sizeof(err))) {
+            fprintf(stderr, "error: %s\n", err[0] ? err : "failed applying candidate proposal");
+            refine_eval_report_free(&before_rep);
+            return 1;
+        }
+        if (!eval_run_suite_internal(self_exe, gate_suite, &opts, true, "gate-after", &after_rep, err, sizeof(err))) {
+            fprintf(stderr, "error: candidate gate eval failed: %s — rolling back to %s\n", err, snap_before);
+            char rb_err[256] = {0};
+            if (!refine_snapshot_rollback(hdir, false, snap_before, NULL, 0, rb_err, sizeof(rb_err))) {
+                fprintf(stderr, "error: auto-rollback FAILED (%s)\n", rb_err);
+            }
+            refine_eval_report_free(&before_rep);
+            return 1;
+        }
+
+        size_t regs = 0;
+        char reason[256] = {0};
+        bool promote = refine_gate_should_promote(&before_rep, &after_rep, &regs, reason, sizeof(reason));
+        Buf cmp; buf_init(&cmp);
+        refine_eval_format_compare(&before_rep, &after_rep, &cmp);
+        fputs(cmp.data ? cmp.data : "", stdout);
+        buf_free(&cmp);
+
+        int rc = 0;
+        if (promote) {
+            char snap_after[64] = {0};
+            (void)refine_snapshot_create(hdir, false, "gate-promoted", snap_after, sizeof(snap_after), NULL, 0);
+            copy_single_line_utf8(after_rep.snap_id, sizeof(after_rep.snap_id), snap_after, strlen(snap_after));
+            (void)refine_eval_append_ledger(hdir, false, &after_rep, NULL, 0);
+            printf("[REFINE GATE: PROMOTED] snap=%s (%s)\n", snap_after, reason);
+        } else {
+            char restored[64] = {0};
+            if (!refine_snapshot_rollback(hdir, false, snap_before, restored, sizeof(restored), err, sizeof(err))) {
+                fprintf(stderr, "error: auto-rollback FAILED (%s)\n", err);
+            } else {
+                printf("[REFINE GATE: AUTO-ROLLED BACK] restored=%s (%s)\n", restored, reason);
+            }
+            rc = 1;
+        }
+        refine_eval_report_free(&before_rep);
+        refine_eval_report_free(&after_rep);
+        return rc;
+    }
+
+    fprintf(stderr, "error: unknown refine subcommand '%s' (try zaiq refine --help)\n", sub);
+    return 2;
+}
+
 static int cmd_app(int argc, char **argv, const char *self_exe) {
     DesktopCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -7442,6 +8434,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "browser") == 0)  return cmd_browser(argc - 2, argv + 2);
     if (strcmp(cmd, "migrate") == 0)  return cmd_migrate(argc - 2, argv + 2);
     if (strcmp(cmd, "odd") == 0)      return cmd_odd(argc - 2, argv + 2);
+    if (strcmp(cmd, "refine") == 0)   return cmd_refine(argc - 2, argv + 2, argv[0]);
+    if (strcmp(cmd, "eval") == 0)     return cmd_eval(argc - 2, argv + 2, argv[0]);
     if (strcmp(cmd, "cron") == 0)     return cmd_cron(argc - 2, argv + 2);
     if (strcmp(cmd, "graph") == 0)    return cmd_graph(argc - 2, argv + 2);
     if (strcmp(cmd, "docs") == 0)     return cmd_docs(argc - 2, argv + 2);

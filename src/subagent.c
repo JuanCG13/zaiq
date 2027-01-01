@@ -352,6 +352,9 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
     if (spec->read_only) {
         argv[ai++] = "--ro";
     }
+    if (cfg->harness_ro) {
+        argv[ai++] = "--harness-ro";
+    }
     argv[ai] = NULL;
 
     pid_t pid = fork();

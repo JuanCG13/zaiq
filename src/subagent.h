@@ -51,6 +51,7 @@ typedef struct {
     int         max_steps;    /* Per-worker step cap (<=0 uses SUBAGENT_DEFAULT_STEPS) */
     uint64_t    max_tokens;   /* Per-worker token budget (0 = unlimited) */
     int         timeout_sec;  /* Per-worker wall timeout (<=0 uses SUBAGENT_DEFAULT_TIMEOUT; -1 = off) */
+    bool        harness_ro;   /* Propagate --harness-ro anti-leakage freeze to child workers */
 } SubagentCfg;
 
 typedef struct {
