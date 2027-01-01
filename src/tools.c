@@ -21,12 +21,14 @@ bool tools_is_mutating(const char *name) {
     return strcmp(name, "write_atomic") == 0 ||
            strcmp(name, "shell_exec") == 0 ||
            strcmp(name, "odd_log") == 0 ||
-           strcmp(name, "web_act") == 0;
+           strcmp(name, "web_act") == 0 ||
+           strcmp(name, "rlm_exec") == 0;
 }
 
-void tools_schema_json_ext(Buf *out, bool include_goal_tools,
-                           bool include_subagents, bool include_skills,
-                           bool include_mcp, bool read_only) {
+void tools_schema_json_full(Buf *out, bool include_goal_tools,
+                            bool include_subagents, bool include_skills,
+                            bool include_mcp, bool include_rlm,
+                            bool read_only) {
     buf_append_str(out,
         "["
         "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
@@ -253,6 +255,17 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
             "},\"required\":[\"server\",\"tool\"]}}}"
         );
     }
+    if (include_rlm && !read_only) {
+        buf_append_str(out,
+            ",{\"type\":\"function\",\"function\":{\"name\":\"rlm_exec\","
+            "\"description\":\"Execute Python inside the persistent ZaiQ-RLM REPL (variables survive across turns). Preloaded: zaiq.blob(id), zaiq.mem(q_or_id), zaiq.mem_put(k,t,b), zaiq.read(path,s,e), zaiq.graph(sym), zaiq.sh(cmd), rlm.spawn(prompt), rlm.map(prompts), FINAL(ans), FINAL_VAR(name).\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"code\":{\"type\":\"string\",\"description\":\"Python code to execute in the persistent RLM namespace.\"},"
+            "\"reset\":{\"type\":\"boolean\",\"description\":\"Restart the Python REPL worker cleanly before running code.\"},"
+            "\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Wall-clock timeout in seconds (default 120, max 600).\"}"
+            "},\"required\":[\"code\"]}}}"
+        );
+    }
     if (include_goal_tools) {
         buf_append_str(out,
             ",{\"type\":\"function\",\"function\":{\"name\":\"goal_done\","
@@ -269,6 +282,13 @@ void tools_schema_json_ext(Buf *out, bool include_goal_tools,
         );
     }
     buf_append_ch(out, ']');
+}
+
+void tools_schema_json_ext(Buf *out, bool include_goal_tools,
+                           bool include_subagents, bool include_skills,
+                           bool include_mcp, bool read_only) {
+    tools_schema_json_full(out, include_goal_tools, include_subagents,
+                           include_skills, include_mcp, false, read_only);
 }
 
 void tools_schema_json_opts(Buf *out, bool include_goal_tools,

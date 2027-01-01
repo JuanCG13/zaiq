@@ -43,6 +43,7 @@ static const UiCmd ZAIQ_CMDS[] = {
     { "/migrate",  "/migrate [src]",    "Migrate Engram/Claude/Codex/Antigravity into ZaiQ", false },
     { "/pin",      "/pin <constraint>", "Pin an invariant across rolls and resumes",  true  },
     { "/odd",      "/odd [mode|cmd]",   "Native ODD FSM (fast|auto|strict|status|init|<path>)", false },
+    { "/rlm",      "/rlm [cmd]",        "Toggle persistent Python RLM REPL (on|off|vars|reset|verify)", false },
     { "/verify",   "/verify",           "Classify diff risk & run --ro independent verifier", false },
     { "/cron",     "/cron [cmd]",       "Manage zero-idle scheduled automations (list|add|run|logs|sync)", false },
     { "/chats",    "/chats [cmd]",      "Manage multi-chat sessions (list|new|switch|rename|pin|rm)", false },

@@ -14,6 +14,7 @@
 #include "codegraph.h"
 #include "desktop.h"
 #include "docs.h"
+#include "rlm.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -90,6 +91,7 @@ static const OpenAiPreset OPENAI_PRESETS[] = {
     { "xai",       "https://api.x.ai/v1/chat/completions",                   "grok-3",                                "XAI_API_KEY",       "xAI Grok API" },
     { "mistral",   "https://api.mistral.ai/v1/chat/completions",             "mistral-large-latest",                  "MISTRAL_API_KEY",   "Mistral AI" },
     { "ollama",    "http://127.0.0.1:11434/v1/chat/completions",             "qwen2.5-coder:14b",                     "",                  "Local Ollama server (no API key needed)" },
+    { "strata",    "http://127.0.0.1:8004/v1/chat/completions",              "qwen4-fable5-strata",                   "STRATA_API_KEY",    "Local Colab L4 Strata Qwen4-35B proxy (127.0.0.1:8004)" },
 };
 #define OPENAI_PRESET_COUNT (sizeof(OPENAI_PRESETS) / sizeof(OPENAI_PRESETS[0]))
 
@@ -431,6 +433,9 @@ typedef struct {
     bool         thinking;
     bool         verbose;
     bool         read_only;
+    bool         rlm_mode;
+    bool         rlm_verify;
+    bool         rlm_verify_explicit;
 } CliOpts;
 
 typedef struct {
@@ -466,6 +471,9 @@ typedef struct {
     McpPool        mcp;
     BrowserSession browser;
     OddEngine      odd;
+    RlmSession     rlm;
+    bool           rlm_mode;
+    bool           rlm_verify;
 } RuntimeState;
 
 typedef struct {
@@ -785,6 +793,9 @@ static void print_usage(void) {
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
+        "  --rlm                   Enable persistent Python RLM workbench (rlm_exec + rlm.spawn/map)\n"
+        "  --rlm-verify            Require blind --ro verifier pass before goal_done/FINAL (default with --rlm)\n"
+        "  --no-rlm-verify         Disable automatic blind --ro verifier in --rlm goal runs\n"
         "  --timeout <sec>         HTTP timeout (120s); agy idle (0=off in chat, 600s in goal/-p)\n"
         "  --ro, --read-only       Block mutating tools (for safe read-only workers)\n"
         "  --verbose               Log token budget, retries, and tool timings to stderr"
@@ -805,6 +816,9 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     agy_init(&rt->agy);
     codex_init(&rt->codex);
     browser_session_init(&rt->browser);
+    rlm_init(&rt->rlm);
+    rt->rlm_mode = opts->rlm_mode && !opts->read_only;
+    rt->rlm_verify = opts->rlm_verify_explicit ? opts->rlm_verify : rt->rlm_mode;
     rt->provider = opts->provider;
     if (opts->url && opts->url[0]) {
         copy_single_line_utf8(rt->url_buf, sizeof(rt->url_buf), opts->url, strlen(opts->url));
@@ -899,6 +913,7 @@ static void rt_close(RuntimeState *rt) {
     }
     agy_close(&rt->agy);
     codex_reset(&rt->codex);
+    rlm_close(&rt->rlm);
     browser_session_close(&rt->browser);
     mcp_free(&rt->mcp);
     ext_free(&rt->ext);
@@ -1157,7 +1172,7 @@ static void build_subagent_cfg(const RuntimeState *rt, const CliOpts *opts,
     cfg->model        = rt->model_buf;
     cfg->effort       = rt->effort_buf[0] ? rt->effort_buf : NULL;
     cfg->url          = rt->url_buf[0] ? rt->url_buf : NULL;
-    cfg->key_env      = ((rt->key_env_explicit || rt->provider == PROVIDER_CUSTOM) && rt->key_env_buf[0])
+    cfg->key_env      = (rt->key_env_explicit && rt->key_env_buf[0])
                         ? rt->key_env_buf : NULL;
     cfg->store_dir    = opts->dir;
     cfg->odd_path     = rt->odd_buf[0] ? rt->odd_buf : NULL;
@@ -1292,6 +1307,101 @@ static bool exec_spawn_subagents_tool(RuntimeState *rt, const CliOpts *opts,
     buf_free(&full);
     if (ok_n == 0) *is_err_out = true;
     subagent_results_free(res, n);
+    return true;
+}
+
+typedef struct {
+    RuntimeState  *rt;
+    const CliOpts *opts;
+} RlmSpawnBridgeCtx;
+
+static bool rlm_spawn_bridge_cb(void *ctx, const SubagentSpec *specs, size_t n,
+                                int timeout_sec, SubagentResult *results_out,
+                                char *err_out, size_t err_cap) {
+    RlmSpawnBridgeCtx *bc = (RlmSpawnBridgeCtx *)ctx;
+    if (!bc || !bc->rt || !bc->opts) return false;
+    SubagentCfg scfg;
+    build_subagent_cfg(bc->rt, bc->opts, timeout_sec, &scfg);
+    SubagentUiState su = { .ui = &bc->rt->ui, .frame = 0u };
+    bool ran = subagent_run_batch(&scfg, specs, n, &bc->rt->store, &bc->rt->cfg,
+                                  &g_cancel, on_subagent_progress, &su,
+                                  results_out, err_out, err_cap);
+    ui_subagent_clear_progress(&bc->rt->ui);
+    if (ran) {
+        for (size_t i = 0; i < n; i++) {
+            ui_subagent_card(&bc->rt->ui, results_out[i].name, results_out[i].model,
+                             (int)results_out[i].state, results_out[i].dt_ms,
+                             results_out[i].mem_id, results_out[i].blob_id,
+                             results_out[i].output.data, results_out[i].err);
+        }
+    }
+    return ran;
+}
+
+static bool exec_rlm_tool(RuntimeState *rt, const CliOpts *opts,
+                          const char *args_json, size_t args_len,
+                          Buf *out, uint64_t *blob_id_out, bool *is_err_out,
+                          GoalSignal *sig_out, Buf *sig_text_out) {
+    *is_err_out = false;
+    *blob_id_out = 0;
+    if (opts->read_only || !rt->rlm_mode) {
+        buf_append_str(out, opts->read_only
+                       ? "error: rlm_exec is disabled in read-only (--ro) mode"
+                       : "error: RLM mode is disabled (enable with --rlm or /rlm on)");
+        *is_err_out = true;
+        return true;
+    }
+    Arena a;
+    arena_init(&a, 16384u);
+    const char *jerr = NULL;
+    const JsonVal *args = json_parse(args_json && args_len ? args_json : "{}",
+                                     args_json && args_len ? args_len : 2u, &a, &jerr);
+    if (!args || args->type != JSON_OBJ) {
+        buf_append_f(out, "error: invalid rlm_exec JSON (%s)", jerr ? jerr : "expected object");
+        *is_err_out = true;
+        arena_free(&a);
+        return true;
+    }
+    const char *code = json_get_str(args, "code", "");
+    bool reset = json_get_bool(args, "reset", false);
+    int to_sec = (int)json_get_i64(args, "timeout_sec", RLM_DEFAULT_TIMEOUT_SEC);
+    if (!code[0]) {
+        buf_append_str(out, "error: rlm_exec requires non-empty 'code'");
+        *is_err_out = true;
+        arena_free(&a);
+        return true;
+    }
+    if (reset) rlm_close(&rt->rlm);
+    RlmSpawnBridgeCtx sctx = { .rt = rt, .opts = opts };
+    RlmHost host;
+    memset(&host, 0, sizeof(host));
+    host.store       = &rt->store;
+    host.compact_cfg = &rt->cfg;
+    host.cwd         = rt->ui.cwd;
+    host.read_only   = opts->read_only;
+    host.cancel_flag = &g_cancel;
+    host.spawn_fn    = rlm_spawn_bridge_cb;
+    host.spawn_ctx   = &sctx;
+
+    RlmExecResult rres;
+    rlm_result_init(&rres);
+    bool ok = rlm_exec(&rt->rlm, &host, code, to_sec, &rres);
+    arena_free(&a);
+
+    if (rres.output.len > 0) buf_append(out, rres.output.data, rres.output.len);
+    else if (!ok) buf_append_f(out, "error: %s", rres.err[0] ? rres.err : "rlm_exec failed");
+    *blob_id_out = rres.blob_id;
+    *is_err_out = !ok;
+    if (ok && rres.final_set && sig_out) {
+        *sig_out = GOAL_SIG_DONE;
+        if (sig_text_out) {
+            buf_clear(sig_text_out);
+            buf_append(sig_text_out,
+                       rres.final_text.data ? rres.final_text.data : "completed",
+                       rres.final_text.len ? rres.final_text.len : 9u);
+        }
+    }
+    rlm_result_free(&rres);
     return true;
 }
 
@@ -2279,17 +2389,19 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     buf_init(&sys_buf);
     buf_append_str(&sys_buf, DEFAULT_SYSTEM);
     odd_build_prompt_block(&rt->odd, &sys_buf);
+    if (rt->rlm_mode && !opts->read_only) rlm_append_system_block(&sys_buf, opts->read_only);
     ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
     mcp_append_system_block(&rt->mcp, false, &sys_buf);
     const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
 
     Buf tools_json;
     buf_init(&tools_json);
-    tools_schema_json_ext(&tools_json, goal_mode,
-                          !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
-                          rt->ext.skill_len > 0,
-                          mcp_active_server_count(&rt->mcp, false) > 0,
-                          opts->read_only);
+    tools_schema_json_full(&tools_json, goal_mode,
+                           !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
+                           rt->ext.skill_len > 0,
+                           mcp_active_server_count(&rt->mcp, false) > 0,
+                           rt->rlm_mode && !opts->read_only,
+                           opts->read_only);
 
     uint64_t last_tc_hash = 0;
     int tc_repeat = 0;
@@ -2705,6 +2817,9 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             } else if (strcmp(tname, "spawn_subagents") == 0) {
                 ui_spinner_stop(&tool_sp);
                 exec_spawn_subagents_tool(rt, opts, args, alen, &tout, &bid, &is_err);
+            } else if (strcmp(tname, "rlm_exec") == 0) {
+                ui_spinner_stop(&tool_sp);
+                exec_rlm_tool(rt, opts, args, alen, &tout, &bid, &is_err, &step_sig, &sbuf);
             } else if (strcmp(tname, "skill_find") == 0 || strcmp(tname, "skill_read") == 0) {
                 Arena ea;
                 arena_init(&ea, 2048u);
@@ -3121,6 +3236,53 @@ static bool run_odd_verifier(RuntimeState *rt, const CliOpts *opts, Buf *report_
     return passed;
 }
 
+/* Blind --ro adversarial verifier gate for --rlm goal runs (prevents premature FINAL/goal_done). */
+static bool run_rlm_verifier(RuntimeState *rt, const CliOpts *opts,
+                             const char *claimed_summary, Buf *report_out) {
+    if (report_out) buf_clear(report_out);
+    if (subagent_current_depth() >= SUBAGENT_MAX_DEPTH) {
+        if (report_out) buf_append_str(report_out, "error: max subagent depth reached for RLM verifier");
+        return false;
+    }
+    SubagentSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    snprintf(sp.name, sizeof(sp.name), "rlm-verifier");
+    sp.read_only = true;
+    snprintf(sp.prompt, sizeof(sp.prompt),
+             "Blind READ-ONLY adversarial verifier. Independently verify whether the workspace actually satisfies "
+             "every requirement of the objective below—never trust the summary blindly.\n"
+             "Objective: %.1200s\n"
+             "Claimed summary: %.1200s\n"
+             "Inspect files/artifacts/memories using read-only tools, check edge cases and missing outputs, "
+             "and end your final line with EXACTLY 'VERDICT: PASS' or 'VERDICT: FAIL: <concrete blockers>'.",
+             rt->objective, (claimed_summary && claimed_summary[0]) ? claimed_summary : "(none)");
+
+    SubagentCfg scfg;
+    int sto = opts->timeout_explicit ? (opts->timeout_sec == 0 ? -1 : opts->timeout_sec)
+                                     : SUBAGENT_DEFAULT_TIMEOUT;
+    build_subagent_cfg(rt, opts, sto, &scfg);
+    SubagentResult sres;
+    subagent_results_init(&sres, 1u);
+    SubagentUiState su = { .ui = &rt->ui, .frame = 0u };
+    char berr[256] = {0};
+    bool ran = subagent_run_batch(&scfg, &sp, 1u, &rt->store, &rt->cfg,
+                                  &g_cancel, on_subagent_progress, &su, &sres,
+                                  berr, sizeof(berr));
+    ui_subagent_clear_progress(&rt->ui);
+    if (!ran || !sres.ok) {
+        if (report_out) {
+            buf_append_str(report_out, sres.err[0] ? sres.err : (berr[0] ? berr : "RLM verifier subagent failed"));
+        }
+        subagent_results_free(&sres, 1u);
+        return false;
+    }
+    const char *txt = sres.output.data ? sres.output.data : "";
+    if (report_out) buf_append(report_out, txt, sres.output.len);
+    bool passed = odd_verdict_is_pass(txt, sres.output.len);
+    subagent_results_free(&sres, 1u);
+    return passed;
+}
+
 static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *objective) {
     g_cancel = 0;
     if (objective && objective[0]) {
@@ -3241,6 +3403,34 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
                     continue;
                 }
                 buf_free(&ov_out);
+            }
+            /* Blind --ro RLM verifier gate when --rlm-verify is active (S49, fail-closed at max depth). */
+            if (!opts->read_only && rt->rlm_verify) {
+                Buf rv_out;
+                buf_init(&rv_out);
+                fprintf(stderr, "[zaiq goal] RLM verifier gate — running blind --ro verifier\n");
+                bool rv_pass = run_rlm_verifier(rt, opts,
+                                                sig_text.data && sig_text.data[0] ? sig_text.data : "",
+                                                &rv_out);
+                if (g_cancel) {
+                    fprintf(stderr, "\n[zaiq goal] cancelled during RLM verifier\n");
+                    buf_free(&rv_out);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    rc = 130;
+                    break;
+                }
+                if (!rv_pass) {
+                    fprintf(stderr, "[zaiq goal] RLM verifier FAILED; continuing loop\n");
+                    buf_append_f(&feedback, "goal_done REJECTED — RLM blind --ro verifier reported blockers:\n%s",
+                                 rv_out.data ? rv_out.data : "(no details)");
+                    rt_roll(rt, rt->goal_iters, "[ITER] RLM verifier blockers");
+                    buf_free(&rv_out);
+                    buf_free(&sig_text);
+                    buf_free(&last_msg);
+                    continue;
+                }
+                buf_free(&rv_out);
             }
             const char *sum = sig_text.data && sig_text.data[0] ? sig_text.data : "completed";
             printf("[GOAL DONE] %s\n", sum);
@@ -3370,6 +3560,9 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--max-retries") == 0 && *i + 1 < argc){ opts->max_retries = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); opts->timeout_explicit = true; return true; }
     if (strcmp(a, "--ro") == 0 || strcmp(a, "--read-only") == 0) { opts->read_only = true; return true; }
+    if (strcmp(a, "--rlm") == 0)                         { opts->rlm_mode = true; return true; }
+    if (strcmp(a, "--rlm-verify") == 0)                  { opts->rlm_verify = true; opts->rlm_verify_explicit = true; return true; }
+    if (strcmp(a, "--no-rlm-verify") == 0)               { opts->rlm_verify = false; opts->rlm_verify_explicit = true; return true; }
     if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
     if (strcmp(a, "--thinking") == 0)                    { opts->thinking = true; return true; }
     if (strcmp(a, "--verbose") == 0)                     { opts->verbose = true; return true; }
@@ -3428,6 +3621,7 @@ static void apply_provider_switch_ex(RuntimeState *rt, const CliOpts *opts,
                                      bool had_prior) {
     agy_close(&rt->agy);
     codex_reset(&rt->codex);
+    rlm_close(&rt->rlm);
     browser_session_close(&rt->browser);
     rt->last_stats.total_tokens = 0;
     rt->provider = np;
@@ -3609,7 +3803,7 @@ static void print_auth_status(const char *home_dir, ProviderKind active_prov,
                (ec7 && ec7[0]) ? "env:CONTEXT7_API_KEY" : (has_c7 ? "~/.zaiq/secrets.json" : "optional docs"),
                "zaiq auth search context7");
     }
-    printf("Presets: groq, deepseek, together, fireworks, xai, mistral, ollama\n");
+    printf("Presets: groq, deepseek, together, fireworks, xai, mistral, ollama, strata\n");
     printf("Search:  zero-key native federation enabled by default (/auth search <brave|tavily|context7|searxng>)\n");
 }
 
@@ -3983,7 +4177,7 @@ static int cmd_chat(int argc, char **argv) {
                 } else {
                     char msg[384];
                     snprintf(msg, sizeof(msg),
-                             "provider = %s (model = %s) · usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|ollama>",
+                             "provider = %s (model = %s) · usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|ollama|strata>",
                              provider_name(rt.provider), rt.model_buf);
                     ui_info(&rt.ui, msg);
                 }
@@ -3999,7 +4193,7 @@ static int cmd_chat(int argc, char **argv) {
                     print_auth_status(rt.ext.home_dir, rt.provider, rt.url_buf, rt.model_buf,
                                       rt.key_env_buf, rt.key_env_explicit);
                     ui_info(&rt.ui,
-                            "commands: /auth set <openai|openrouter|custom|groq|deepseek|xai|mistral|ollama> | "
+                            "commands: /auth set <openai|openrouter|custom|groq|deepseek|xai|mistral|ollama|strata> | "
                             "/auth url <url> [model] | /auth openai-device | /auth clear <provider>");
                 } else if (strcmp(arg, "openai-device") == 0 || strcmp(arg, "login") == 0 ||
                            strcmp(arg, "codex") == 0) {
@@ -4134,7 +4328,7 @@ static int cmd_chat(int argc, char **argv) {
                     const OpenAiPreset *pre = find_openai_preset(target);
                     ProviderKind tp = PROVIDER_CUSTOM;
                     if (!pre && (!parse_provider(target, &tp) || !provider_is_http(tp))) {
-                        ui_err(&rt.ui, "usage: /auth set <openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama> [env:VAR]");
+                        ui_err(&rt.ui, "usage: /auth set <openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama|strata> [env:VAR]");
                     } else {
                         if (pre) {
                             apply_provider_switch(&rt, &opts, PROVIDER_CUSTOM, pre, had_prior);
@@ -4435,6 +4629,44 @@ static int cmd_chat(int argc, char **argv) {
                     false, NULL, NULL);
                 if (po == PROMPT_CANCELLED) ui_warn(&rt.ui, "cancelled (state saved)");
                 else if (po == PROMPT_BUDGET) ui_warn(&rt.ui, "token budget reached");
+                continue;
+            }
+            if (strcmp(line, "/rlm") == 0 || strncmp(line, "/rlm ", 5) == 0) {
+                const char *arg = (line[4] == ' ') ? (line + 5) : "";
+                while (*arg == ' ' || *arg == '\t') arg++;
+                if (!arg[0] || strcmp(arg, "status") == 0) {
+                    char rmsg[1024];
+                    snprintf(rmsg, sizeof(rmsg),
+                             "RLM = %s · worker = %s · cells = %u · spawns = %u · blind-verify = %s%s%s",
+                             rt.rlm_mode ? "on" : "off",
+                             rlm_is_alive(&rt.rlm) ? "alive" : "idle",
+                             rt.rlm.cells_run, rt.rlm.spawns_run,
+                             rt.rlm_verify ? "on" : "off",
+                             rt.rlm.last_vars[0] ? " · vars: " : "",
+                             rt.rlm.last_vars);
+                    ui_info(&rt.ui, rmsg);
+                } else if (strcmp(arg, "on") == 0) {
+                    if (opts.read_only) {
+                        ui_err(&rt.ui, "RLM mode is disabled in --ro read-only mode");
+                    } else {
+                        rt.rlm_mode = true;
+                        ui_info(&rt.ui, "RLM persistent Python workbench enabled (rlm_exec + rlm.spawn/map)");
+                    }
+                } else if (strcmp(arg, "off") == 0) {
+                    rt.rlm_mode = false;
+                    rlm_close(&rt.rlm);
+                    ui_info(&rt.ui, "RLM mode disabled (worker closed)");
+                } else if (strcmp(arg, "reset") == 0) {
+                    rlm_close(&rt.rlm);
+                    ui_info(&rt.ui, "RLM Python REPL worker reset");
+                } else if (strcmp(arg, "vars") == 0) {
+                    ui_info(&rt.ui, rt.rlm.last_vars[0] ? rt.rlm.last_vars : "(no live RLM variables yet)");
+                } else if (strcmp(arg, "verify") == 0) {
+                    rt.rlm_verify = !rt.rlm_verify;
+                    ui_info(&rt.ui, rt.rlm_verify ? "RLM blind --ro verifier = on" : "RLM blind --ro verifier = off");
+                } else {
+                    ui_info(&rt.ui, "usage: /rlm [status|on|off|vars|reset|verify]");
+                }
                 continue;
             }
             if (strcmp(line, "/odd") == 0 || strncmp(line, "/odd ", 5) == 0) {
@@ -4930,7 +5162,7 @@ static int cmd_chat(int argc, char **argv) {
                 const OpenAiPreset *pre = find_openai_preset(arg);
                 ProviderKind np = PROVIDER_CUSTOM;
                 if (!pre && !parse_provider(arg, &np)) {
-                    ui_err(&rt.ui, "usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|together|fireworks|xai|mistral|ollama>");
+                    ui_err(&rt.ui, "usage: /provider <openai|openrouter|custom|codex|agy|groq|deepseek|together|fireworks|xai|mistral|ollama|strata>");
                     continue;
                 }
                 apply_provider_switch(&rt, &opts, np, pre, had_prior);
@@ -5581,8 +5813,8 @@ static int cmd_subagent(int argc, char **argv) {
     scfg.model        = opts.model;
     scfg.effort       = opts.effort;
     scfg.url          = opts.url;
-    scfg.key_env      = ((opts.key_env_explicit || opts.provider == PROVIDER_CUSTOM) &&
-                         opts.key_env && opts.key_env[0]) ? opts.key_env : NULL;
+    scfg.key_env      = (opts.key_env_explicit && opts.key_env && opts.key_env[0])
+                        ? opts.key_env : NULL;
     scfg.store_dir    = opts.dir;
     scfg.odd_path     = opts.odd_path;
     scfg.max_ctx      = ccfg.max_ctx_tokens;
@@ -6003,7 +6235,7 @@ static int cmd_auth(int argc, char **argv) {
             "  zaiq auth clear <openai|openrouter|custom>             Remove saved API key from ~/.zaiq/secrets.json\n"
             "\n"
             "Providers: openai, openrouter, custom\n"
-            "Presets:   groq, deepseek, together, fireworks, xai, mistral, ollama\n"
+            "Presets:   groq, deepseek, together, fireworks, xai, mistral, ollama, strata\n"
             "\n"
             "Options for `zaiq auth set`:\n"
             "  --url <url>          OpenAI-compatible base or chat/completions URL\n"
@@ -6163,7 +6395,7 @@ static int cmd_auth(int argc, char **argv) {
         const OpenAiPreset *pre = find_openai_preset(target);
         ProviderKind pk = PROVIDER_CUSTOM;
         if (!pre && (!parse_provider(target, &pk) || !provider_is_http(pk))) {
-            fprintf(stderr, "error: unknown provider/preset '%s' (use openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama)\n", target);
+            fprintf(stderr, "error: unknown provider/preset '%s' (use openai|openrouter|custom|groq|deepseek|together|fireworks|xai|mistral|ollama|strata)\n", target);
             return 2;
         }
         if (pre) pk = PROVIDER_CUSTOM;

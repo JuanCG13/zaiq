@@ -1,0 +1,92 @@
+#!/usr/bin/env sh
+# Harbor container bootstrap for ZaiQ static musl binary (<1s, zero Node/Python deps).
+set -eu
+
+LOCAL_BIN='{{ local_bin_path | default('') }}'
+REQ_VER='{{ zaiq_version | default('latest') }}'
+DEST="/usr/local/bin/zaiq"
+RELEASE_BASE="${ZAIQ_RELEASE_BASE:-https://github.com/JuanCG13/zaiq/releases}"
+
+mkdir -p /usr/local/bin
+
+if [ -n "$LOCAL_BIN" ] && [ -x "$LOCAL_BIN" ]; then
+  cp "$LOCAL_BIN" "$DEST"
+  chmod 755 "$DEST"
+  "$DEST" --version
+  exit 0
+fi
+
+RAW_ARCH="$(uname -m 2>/dev/null || echo x86_64)"
+case "$RAW_ARCH" in
+  x86_64|amd64)  ARCH_TAG="x86_64" ;;
+  aarch64|arm64) ARCH_TAG="arm64" ;;
+  *)
+    echo "zaiq-harbor: unsupported architecture '$RAW_ARCH'" >&2
+    exit 1
+    ;;
+esac
+
+if [ -n "$REQ_VER" ] && [ "$REQ_VER" != "latest" ]; then
+  case "$REQ_VER" in
+    *..*|*[!0-9A-Za-z._+-]*)
+      echo "zaiq-harbor: invalid zaiq_version '$REQ_VER'" >&2
+      exit 1
+      ;;
+  esac
+  case "$REQ_VER" in
+    v*) ;;
+    *) REQ_VER="v$REQ_VER" ;;
+  esac
+  DL_BASE="$RELEASE_BASE/download/$REQ_VER"
+else
+  REQ_VER=""
+  DL_BASE="$RELEASE_BASE/latest/download"
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/zaiq-harbor.XXXXXX")"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    LC_ALL=C sha256sum < "$1" | LC_ALL=C awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    LC_ALL=C openssl dgst -sha256 < "$1" | LC_ALL=C awk '{print tolower($NF)}'
+  else
+    echo "zaiq-harbor: missing sha256sum and openssl for integrity check" >&2
+    return 1
+  fi
+}
+
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 "$DL_BASE/SHA256SUMS.txt" -o "$WORK/SHA256SUMS.txt"
+
+MATCH="$(tr -d '\r' < "$WORK/SHA256SUMS.txt" | LC_ALL=C awk -v req="$REQ_VER" -v arch="$ARCH_TAG" '
+  NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+    f = $2
+    if (index(f, "/") || index(f, "..")) next
+    suffix = "-linux-" arch ".tar.gz"
+    if (req != "") {
+      if (f == "zaiq-" req suffix) { print tolower($1) " " f; exit }
+    } else if (f ~ /^zaiq-v[0-9A-Za-z._+-]+\.tar\.gz$/ && length(f) > length(suffix) && substr(f, length(f) - length(suffix) + 1) == suffix) {
+      print tolower($1) " " f; exit
+    }
+  }
+')"
+
+[ -n "$MATCH" ] || { echo "zaiq-harbor: no matching linux-$ARCH_TAG release asset in SHA256SUMS.txt" >&2; exit 1; }
+EXP_SHA="${MATCH%% *}"
+ASSET="${MATCH#* }"
+
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 "$DL_BASE/$ASSET" -o "$WORK/$ASSET"
+GOT_SHA="$(sha256_file "$WORK/$ASSET")"
+[ "$GOT_SHA" = "$EXP_SHA" ] || {
+  echo "zaiq-harbor: SHA-256 mismatch for $ASSET (expected $EXP_SHA, got $GOT_SHA)" >&2
+  exit 1
+}
+
+tar -xzf "$WORK/$ASSET" -C "$WORK"
+BIN_SRC="$(find "$WORK" -maxdepth 3 -type f -name zaiq | head -n 1)"
+[ -n "$BIN_SRC" ] && [ -f "$BIN_SRC" ] || { echo "zaiq-harbor: archive did not contain zaiq binary" >&2; exit 1; }
+
+install -m 755 "$BIN_SRC" "$DEST"
+"$DEST" --version

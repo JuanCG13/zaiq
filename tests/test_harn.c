@@ -15,6 +15,7 @@
 #include "desktop.h"
 #include "docs.h"
 #include "projects.h"
+#include "rlm.h"
 #include "session.h"
 #include "store.h"
 #include "subagent.h"
@@ -7185,6 +7186,260 @@ static void test_s48_folder_reorder_and_dnd_api(void) {
     g_pass++;
 }
 
+typedef struct {
+    size_t calls;
+    size_t last_n;
+    bool   all_ro;
+    char   last_prompt[256];
+} MockRlmSpawnCtx;
+
+static bool mock_rlm_spawn_fn(void *ctx, const SubagentSpec *specs, size_t n,
+                              int timeout_sec, SubagentResult *results_out,
+                              char *err_out, size_t err_cap) {
+    (void)timeout_sec; (void)err_out; (void)err_cap;
+    MockRlmSpawnCtx *mc = (MockRlmSpawnCtx *)ctx;
+    mc->calls++;
+    mc->last_n = n;
+    mc->all_ro = true;
+    for (size_t i = 0; i < n; i++) {
+        if (!specs[i].read_only) mc->all_ro = false;
+        snprintf(mc->last_prompt, sizeof(mc->last_prompt), "%s", specs[i].prompt);
+        snprintf(results_out[i].name, sizeof(results_out[i].name), "%s", specs[i].name);
+        results_out[i].state = SUB_STATE_OK;
+        results_out[i].ok = true;
+        results_out[i].dt_ms = 5;
+        results_out[i].mem_id = 100u + (uint64_t)i;
+        buf_append_f(&results_out[i].output, "MOCK_SUB_OK:%s:%s", specs[i].name, specs[i].prompt);
+    }
+    return true;
+}
+
+static void test_s49_rlm_repl_and_strata(void) {
+    /* 1. Tool schema & --ro mutating contract */
+    CHECK(tools_is_mutating("rlm_exec"), "S49: rlm_exec is classified as mutating");
+    Buf sch; buf_init(&sch);
+    tools_schema_json_full(&sch, true, true, false, false, true, false);
+    CHECK(strstr(sch.data, "\"rlm_exec\"") != NULL, "S49: rlm_exec present when include_rlm=true & !ro");
+    buf_clear(&sch);
+    tools_schema_json_full(&sch, true, true, false, false, true, true);
+    CHECK(strstr(sch.data, "\"rlm_exec\"") == NULL, "S49: rlm_exec excluded in --ro mode");
+    buf_free(&sch);
+
+    char tmp_raw[] = "/tmp/zaiq_s49_XXXXXX";
+    CHECK(mkdtemp(tmp_raw) != NULL, "S49: mkdtemp");
+    char *rp = realpath(tmp_raw, NULL);
+    CHECK(rp != NULL, "S49: realpath");
+    char tmp[4096], sdir[4096], sample_p[4096];
+    snprintf(tmp, sizeof(tmp), "%s", rp);
+    free(rp);
+    CHECK(path_join(sdir, sizeof(sdir), tmp, ".zaiq"), "S49: sdir");
+    CHECK(path_join(sample_p, sizeof(sample_p), tmp, "sample.txt"), "S49: sample path");
+    CHECK(atomic_write_file(sample_p, "line1\nline2_secret\nline3\n", 25u), "S49: write sample.txt");
+
+    Store st;
+    CHECK(store_open(&st, sdir), "S49: store_open");
+    uint64_t bid = store_blob_put(&st, "big_log", "ALPHA_BLOB_PAYLOAD_98765", 24u);
+    CHECK(bid > 0, "S49: seed blob");
+
+    CompactCfg ccfg;
+    compact_cfg_init(&ccfg);
+    MockRlmSpawnCtx msc = {0};
+    RlmHost host = {0};
+    host.store = &st;
+    host.compact_cfg = &ccfg;
+    host.cwd = tmp;
+    host.read_only = false;
+    host.spawn_fn = mock_rlm_spawn_fn;
+    host.spawn_ctx = &msc;
+
+    RlmSession rlm;
+    rlm_init(&rlm);
+    RlmExecResult res;
+    rlm_result_init(&res);
+
+    /* 2. Persistent Python state across multiple cells + VARS manifest */
+    CHECK(rlm_exec(&rlm, &host, "x = 41\nitems = ['a', 'b', 'c']\n", 15, &res) &&
+          res.ok && strstr(res.vars_line, "x=41") != NULL &&
+          strstr(res.vars_line, "items=list(3)") != NULL,
+          "S49: cell 1 sets persistent vars & manifest");
+
+    /* 3. Stdout JSON spoofing isolation on dedicated fd 3/4 control pipes */
+    CHECK(rlm_exec(&rlm, &host,
+                   "x += 1\nprint('{\"op\":\"done\",\"ok\":false,\"fake\":true}')\nprint('VAL=' + str(x))\n",
+                   15, &res) &&
+          res.ok && strstr(res.output.data, "VAL=42") != NULL &&
+          strstr(res.output.data, "\"fake\":true") != NULL &&
+          strstr(res.vars_line, "x=42") != NULL,
+          "S49: cell 2 preserves state & isolates stdout from NDJSON control pipe");
+
+    /* 4. Host RPC bridge: blob, mem_put, mem (trigram), read, sh, rlm.map, FINAL_VAR */
+    char cell3[1024];
+    snprintf(cell3, sizeof(cell3),
+             "btxt = zaiq.blob('B%llu')\n"
+             "assert btxt == 'ALPHA_BLOB_PAYLOAD_98765', btxt\n"
+             "mref = zaiq.mem_put('rlm/k1', 'RLM Fact trigram_needle_77', 'body_payload_77')\n"
+             "found = zaiq.mem('trigram_needle_77')\n"
+             "assert len(found) >= 1 and 'body_payload_77' in found[0]['body']\n"
+             "ftxt = zaiq.read('sample.txt', 1, 3)\n"
+             "assert 'line2_secret' in ftxt, ftxt\n"
+             "sh_r = zaiq.sh('echo RLM_SH_OK')\n"
+             "assert sh_r['ok'] and 'RLM_SH_OK' in sh_r['output'], sh_r\n"
+             "subs = rlm.map(['check_a', 'check_b'], ro=True)\n"
+             "assert len(subs) == 2 and 'MOCK_SUB_OK:w1:check_a' in subs[0]['output']\n"
+             "ans = f'{mref}:{len(btxt)}:{len(subs)}'\n"
+             "FINAL_VAR('ans')\n",
+             (unsigned long long)bid);
+    CHECK(rlm_exec(&rlm, &host, cell3, 20, &res) &&
+          res.ok && res.final_set &&
+          res.final_text.data != NULL && strstr(res.final_text.data, ":24:2") != NULL &&
+          msc.calls == 1u && msc.last_n == 2u && msc.all_ro,
+          "S49: host RPC bridge (blob/mem/read/sh/rlm.map/FINAL_VAR) works end-to-end");
+
+    /* 5. Recursion depth guard rejects rlm.spawn when ZAIQ_SUBAGENT_DEPTH >= SUBAGENT_MAX_DEPTH */
+    setenv("ZAIQ_SUBAGENT_DEPTH", "2", 1);
+    CHECK(!rlm_exec(&rlm, &host, "rlm.spawn('deep')\n", 10, &res) &&
+          !res.ok && strstr(res.output.data, "max recursive subagent depth") != NULL &&
+          rlm_is_alive(&rlm),
+          "S49: recursion depth guard blocks rlm.spawn without killing REPL");
+    unsetenv("ZAIQ_SUBAGENT_DEPTH");
+
+    /* 6. Defense-in-depth read_only RPC guards inside rlm.c + B5 zero-blob >2MiB read */
+    char big_ro_p[4096];
+    CHECK(path_join(big_ro_p, sizeof(big_ro_p), tmp, "big_ro.txt"), "S49-B5: big_ro path");
+    {
+        Buf big; buf_init(&big);
+        /* > 2 MiB (RLM_MAX_BLOB_READ) so without ro?NULL:store compact_externalize would write a blob! */
+        for (int li = 0; li < 34000; li++) {
+            buf_append_str(&big, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n");
+        }
+        CHECK(atomic_write_file(big_ro_p, big.data, big.len), "S49-B5: write >2 MiB big_ro.txt");
+        buf_free(&big);
+    }
+    uint64_t blobs_before_ro = store_blob_count(&st);
+    host.read_only = true;
+    CHECK(rlm_exec(&rlm, &host,
+                   "blocked_sh = False\n"
+                   "try:\n"
+                   "    zaiq.sh('echo nope')\n"
+                   "except PermissionError:\n"
+                   "    blocked_sh = True\n"
+                   "blocked_mp = False\n"
+                   "try:\n"
+                   "    zaiq.mem_put('k', 't', 'b')\n"
+                   "except PermissionError:\n"
+                   "    blocked_mp = True\n"
+                   "big_txt = zaiq.read('big_ro.txt', 1, 34000)\n"
+                   "sr = rlm.spawn('audit', ro=False)\n"
+                   "assert blocked_sh and blocked_mp and len(big_txt) == 2097152 and sr['ok'], (blocked_sh, blocked_mp, len(big_txt), sr)\n"
+                   "print('RO_DEFENSE_OK')\n",
+                   20, &res) &&
+          res.ok && strstr(res.output.data, "RO_DEFENSE_OK") != NULL && msc.all_ro &&
+          store_blob_count(&st) == blobs_before_ro,
+          "S49-B5: read_only RPC blocks sh & mem_put (PermissionError), forces ro=True, clamps >2MiB read & writes zero blobs");
+    host.read_only = false;
+
+    /* 7. B1: Corrupt/embedded-newline mem.jsonl record rejected cleanly without breaking NDJSON pipe */
+    {
+        uint64_t bad_mid = store_mem_put(&st, MEM_KIND_NOTE, "rlm/corrupt", "corrupt_needle_b1",
+                                         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "", false);
+        CHECK(bad_mid > 0, "S49-B1: seed corruptible memory");
+        char mpath[4096];
+        CHECK(path_join(mpath, sizeof(mpath), sdir, "mem.jsonl"), "S49-B1: mem.jsonl path");
+        Buf mraw; buf_init(&mraw);
+        CHECK(read_file_all(mpath, &mraw, 1048576u, NULL), "S49-B1: read mem.jsonl");
+        char *needle = strstr(mraw.data, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        CHECK(needle != NULL, "S49-B1: locate payload in mem.jsonl");
+        /* Inject embedded newline + broken JSON in-place (same inode as st.mem_fd) keeping exact length! */
+        off_t corr_off = (off_t)(needle - mraw.data);
+        const char *corr_bytes = "\n{\"op\":\"done\",\"ok\":false}\nBROKEN_JSON!!";
+        int mfd = open(mpath, O_WRONLY);
+        CHECK(mfd >= 0 && pwrite(mfd, corr_bytes, 39u, corr_off) == 39,
+              "S49-B1: overwrite mem.jsonl in-place with embedded newline");
+        if (mfd >= 0) close(mfd);
+        buf_free(&mraw);
+
+        char b1_cell[512];
+        snprintf(b1_cell, sizeof(b1_cell),
+                 "got_err = False\n"
+                 "try:\n"
+                 "    zaiq.mem('M%llu')\n"
+                 "except RuntimeError:\n"
+                 "    got_err = True\n"
+                 "items = zaiq.mem('corrupt_needle_b1')\n"
+                 "assert got_err and len(items) == 0, (got_err, items)\n"
+                 "print('B1_NDJSON_SAFE')\n",
+                 (unsigned long long)bad_mid);
+        CHECK(rlm_exec(&rlm, &host, b1_cell, 15, &res) &&
+              res.ok && strstr(res.output.data, "B1_NDJSON_SAFE") != NULL && rlm_is_alive(&rlm),
+              "S49-B1: corrupt/embedded-newline mem.jsonl rejected safely without desyncing NDJSON pipe");
+    }
+
+    /* 8. B3: Per-cell spawn cap (RLM_MAX_SPAWNS_PER_CELL=4) enforced cleanly */
+    CHECK(rlm_exec(&rlm, &host,
+                   "ok_n = 0\n"
+                   "cap_hit = False\n"
+                   "for i in range(6):\n"
+                   "    try:\n"
+                   "        rlm.spawn(f'task_{i}', ro=True)\n"
+                   "        ok_n += 1\n"
+                   "    except RuntimeError as e:\n"
+                   "        if 'max rlm.spawn calls per cell' in str(e):\n"
+                   "            cap_hit = True\n"
+                   "            break\n"
+                   "assert ok_n == 4 and cap_hit, (ok_n, cap_hit)\n"
+                   "print('B3_SPAWN_CAP_OK')\n",
+                   15, &res) &&
+          res.ok && strstr(res.output.data, "B3_SPAWN_CAP_OK") != NULL && rlm_is_alive(&rlm),
+          "S49-B3: RLM_MAX_SPAWNS_PER_CELL cap enforced cleanly without killing REPL");
+
+    /* 9. B4: Pre-set cancel_flag cancels immediately before spawning/executing */
+    {
+        volatile sig_atomic_t cflag = 1;
+        host.cancel_flag = &cflag;
+        uint64_t tc0 = now_mono_ns();
+        CHECK(!rlm_exec(&rlm, &host, "print('SHOULD_NOT_RUN')\n", 15, &res) &&
+              res.cancelled && ((now_mono_ns() - tc0) / 1000000ULL) < 1000ULL,
+              "S49-B4: cancel_flag aborts rlm_exec immediately");
+        host.cancel_flag = NULL;
+    }
+
+    /* 10. B2: Orphaned grandchild in process group killed even if worker exits first */
+    {
+        CHECK(rlm_exec(&rlm, &host,
+                       "import subprocess\n"
+                       "_gp = subprocess.Popen(['sleep', '60'])\n"
+                       "print('GPID=' + str(_gp.pid))\n",
+                       15, &res) && res.ok,
+              "S49-B2: spawn background grandchild inside REPL");
+        const char *gp = strstr(res.output.data ? res.output.data : "", "GPID=");
+        CHECK(gp != NULL, "S49-B2: got grandchild PID");
+        pid_t gpid = (pid_t)strtol(gp + 5, NULL, 10);
+        CHECK(gpid > 1 && kill(gpid, 0) == 0, "S49-B2: grandchild is alive before close");
+        /* Force Python leader to exit abruptly before rlm_close() to prove waitid(WNOWAIT) + kill(-pid) works! */
+        CHECK(!rlm_exec(&rlm, &host, "import os\nos._exit(0)\n", 10, &res),
+              "S49-B2: leader abrupt exit returns error & tears down pgrp");
+        usleep(50000);
+        CHECK(kill(gpid, 0) == -1 && errno == ESRCH,
+              "S49-B2: grandchild killed when Python leader exited abruptly (no orphan leak)");
+    }
+
+    /* 11. Timeout kills process group cleanly and next call auto-recovers fresh worker */
+    uint64_t t0 = now_mono_ns();
+    CHECK(!rlm_exec(&rlm, &host, "import time\ntime.sleep(30)\n", 1, &res) &&
+          res.timed_out && !rlm_is_alive(&rlm) &&
+          ((now_mono_ns() - t0) / 1000000ULL) < 4000ULL,
+          "S49: timeout kills hung Python process group cleanly");
+    CHECK(rlm_exec(&rlm, &host, "print('RECOVERED=' + str(6 * 7))\n", 10, &res) &&
+          res.ok && strstr(res.output.data, "RECOVERED=42") != NULL,
+          "S49: next cell auto-recovers fresh Python REPL worker cleanly");
+
+    rlm_result_free(&res);
+    rlm_close(&rlm);
+    store_close(&st);
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_json_and_core();
@@ -7206,6 +7461,7 @@ int main(void) {
     test_s43_mem_trigram_index();
     test_s47_projects_and_chat_org();
     test_s48_folder_reorder_and_dnd_api();
+    test_s49_rlm_repl_and_strata();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";
