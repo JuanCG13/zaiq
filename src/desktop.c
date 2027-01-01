@@ -2295,6 +2295,7 @@ static bool is_mutation_path(const char *path) {
         "/api/workspace/select", "/api/workspace/pick",
         "/api/projects/create", "/api/projects/update", "/api/projects/select",
         "/api/projects/folder/add", "/api/projects/folder/remove",
+        "/api/projects/folder/reorder",
         "/api/projects/delete", "/api/projects/import",
         "/api/chats/new", "/api/chats/select", "/api/chats/rename",
         "/api/chats/pin", "/api/chats/delete", "/api/chats/organize",
@@ -3081,6 +3082,53 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                 }
             }
         }
+    } else if (strcmp(req.path, "/api/projects/folder/reorder") == 0) {
+        if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
+        else {
+            const char *pid = json_get_str(v, "id", "");
+            const JsonVal *fv = json_get(v, "from_index");
+            const JsonVal *tv = json_get(v, "to_index");
+            bool bad_idx = (!fv || fv->type != JSON_NUM || !tv || tv->type != JSON_NUM ||
+                            !(fv->u.num >= 0.0 && fv->u.num < (double)PROJ_MAX_FOLDERS) ||
+                            !(tv->u.num >= 0.0 && tv->u.num < (double)PROJ_MAX_FOLDERS) ||
+                            (double)(size_t)fv->u.num != fv->u.num ||
+                            (double)(size_t)tv->u.num != tv->u.num);
+            if (!proj_valid_id(pid) || bad_idx) {
+                send_err_json(fd, 400, "Bad Request", "valid project id and integer from_index/to_index required");
+            } else {
+                pthread_mutex_lock(&srv->mu);
+                bool busy = srv->switching_ws;
+                if (!busy) srv->switching_ws = true;
+                pthread_mutex_unlock(&srv->mu);
+                if (busy) {
+                    send_err_json(fd, 409, "Conflict", "workspace switch in progress");
+                } else {
+                    ProjRec *prec = (ProjRec *)calloc(1u, sizeof(ProjRec));
+                    char perr[256] = {0};
+                    if (!prec) {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        send_err_json(fd, 500, "Internal Server Error", "oom");
+                    } else if (!projects_reorder_folder(srv->home_dir, pid,
+                                                        (size_t)fv->u.num, (size_t)tv->u.num,
+                                                        prec, perr, sizeof(perr))) {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        free(prec);
+                        send_err_json(fd, 400, "Bad Request", perr[0] ? perr : "failed reordering folders");
+                    } else {
+                        pthread_mutex_lock(&srv->mu); srv->switching_ws = false; pthread_mutex_unlock(&srv->mu);
+                        DeskWsSnap cur;
+                        desk_ws_snap(srv, &cur);
+                        Buf b; buf_init(&b);
+                        buf_append_str(&b, "{\"ok\":true,\"project\":");
+                        desk_emit_proj_json(&b, prec, cur.active_proj_id, cur.cwd, 0u);
+                        buf_append_ch(&b, '}');
+                        send_json_resp(fd, 200, "OK", b.data, b.len);
+                        buf_free(&b);
+                        free(prec);
+                    }
+                }
+            }
+        }
     } else if (strcmp(req.path, "/api/projects/delete") == 0) {
         if (srv->read_only) { send_err_json(fd, 403, "Forbidden", "read-only mode"); }
         else {
@@ -3314,30 +3362,53 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                 if (pid_opt && pid_opt[0] && !desk_proj_id_exists(srv->home_dir, pid_opt)) {
                     send_err_json(fd, 400, "Bad Request", "target project_id not found");
                 } else {
-                    const char *tptrs[PROJ_MAX_TAGS];
-                    int n_tags = -1;
-                    if (tv && tv->type == JSON_ARR) {
-                        n_tags = 0;
-                        size_t tl = json_arr_len(tv);
-                        for (size_t ti = 0; ti < tl && n_tags < (int)PROJ_MAX_TAGS; ti++) {
-                            const JsonVal *te = json_arr_get(tv, ti);
-                            if (te && te->type == JSON_STR && te->u.str.ptr) tptrs[n_tags++] = te->u.str.ptr;
+                    bool active_run_conflict = false;
+                    if ((pid_opt && pid_opt[0]) || arch_opt == 1) {
+                        pthread_mutex_lock(&srv->mu);
+                        bool leaves = (arch_opt == 1) ||
+                                      (pid_opt && pid_opt[0] && strcmp(pid_opt, srv->active_proj_id) != 0);
+                        if (leaves && srv->running && strcmp(srv->active_chat, id) == 0) {
+                            active_run_conflict = true;
                         }
+                        pthread_mutex_unlock(&srv->mu);
                     }
-                    /* Preserve or attach active project_id so group renames remain strictly project-scoped */
-                    const char *eff_pid = pid_opt;
-                    if (!eff_pid && ws.active_proj_id[0]) {
-                        ChatOrgMap cm = {0};
-                        (void)chat_org_load(srv->home_dir, &cm);
-                        const ChatOrgRec *ex = chat_org_find(&cm, id);
-                        if (!ex || !ex->project_id[0]) eff_pid = ws.active_proj_id;
-                        chat_org_free(&cm);
-                    }
-                    if (!chat_org_set(srv->home_dir, id, eff_pid, grp_opt,
-                                      n_tags >= 0 ? tptrs : NULL, n_tags, arch_opt)) {
-                        send_err_json(fd, 400, "Bad Request", "failed organizing chat");
+                    if (active_run_conflict) {
+                        send_err_json(fd, 409, "Conflict", "cannot move or archive active chat while agent is running");
                     } else {
-                        send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                        const char *tptrs[PROJ_MAX_TAGS];
+                        int n_tags = -1;
+                        if (tv && tv->type == JSON_ARR) {
+                            n_tags = 0;
+                            size_t tl = json_arr_len(tv);
+                            for (size_t ti = 0; ti < tl && n_tags < (int)PROJ_MAX_TAGS; ti++) {
+                                const JsonVal *te = json_arr_get(tv, ti);
+                                if (te && te->type == JSON_STR && te->u.str.ptr) tptrs[n_tags++] = te->u.str.ptr;
+                            }
+                        }
+                        /* Preserve or attach active project_id so group renames remain strictly project-scoped */
+                        const char *eff_pid = pid_opt;
+                        if (!eff_pid && ws.active_proj_id[0]) {
+                            ChatOrgMap cm = {0};
+                            (void)chat_org_load(srv->home_dir, &cm);
+                            const ChatOrgRec *ex = chat_org_find(&cm, id);
+                            if (!ex || !ex->project_id[0]) eff_pid = ws.active_proj_id;
+                            chat_org_free(&cm);
+                        }
+                        if (!chat_org_set(srv->home_dir, id, eff_pid, grp_opt,
+                                          n_tags >= 0 ? tptrs : NULL, n_tags, arch_opt)) {
+                            send_err_json(fd, 400, "Bad Request", "failed organizing chat");
+                        } else {
+                            if ((pid_opt && pid_opt[0]) || arch_opt == 1) {
+                                pthread_mutex_lock(&srv->mu);
+                                bool leaves = (arch_opt == 1) ||
+                                              (pid_opt && pid_opt[0] && strcmp(pid_opt, srv->active_proj_id) != 0);
+                                if (leaves && !srv->running && strcmp(srv->active_chat, id) == 0) {
+                                    srv->active_chat[0] = '\0';
+                                }
+                                pthread_mutex_unlock(&srv->mu);
+                            }
+                            send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                        }
                     }
                 }
             }
@@ -3370,36 +3441,69 @@ static void handle_client_request(DesktopServer *srv, int fd) {
                 if (pid_opt && pid_opt[0] && !desk_proj_id_exists(srv->home_dir, pid_opt)) {
                     send_err_json(fd, 400, "Bad Request", "target project_id not found");
                 } else {
-                    /* Preserve each chat's existing project_id when project_id is omitted (NOTE-5). */
-                    const char *add_list[PROJ_MAX_TAGS];
-                    size_t n_add = 0;
-                    if (tag_opt && tag_opt[0]) add_list[n_add++] = tag_opt;
-                    if (tarr && tarr->type == JSON_ARR) {
-                        size_t tl = json_arr_len(tarr);
-                        for (size_t ti = 0; ti < tl && n_add < PROJ_MAX_TAGS; ti++) {
-                            const JsonVal *te = json_arr_get(tarr, ti);
-                            if (te && te->type == JSON_STR && te->u.str.ptr && te->u.str.ptr[0]) {
-                                add_list[n_add++] = te->u.str.ptr;
+                    bool active_run_conflict = false;
+                    if ((pid_opt && pid_opt[0]) || arch_opt == 1) {
+                        pthread_mutex_lock(&srv->mu);
+                        bool leaves = (arch_opt == 1) ||
+                                      (pid_opt && pid_opt[0] && strcmp(pid_opt, srv->active_proj_id) != 0);
+                        if (leaves && srv->running && srv->active_chat[0]) {
+                            for (size_t i = 0; i < ni; i++) {
+                                if (strcmp(srv->active_chat, id_ptrs[i]) == 0) {
+                                    active_run_conflict = true;
+                                    break;
+                                }
                             }
                         }
+                        pthread_mutex_unlock(&srv->mu);
                     }
-                    bool bok = false;
-                    if (n_add == 0) {
-                        bok = chat_org_batch(srv->home_dir, id_ptrs, ni, pid_opt, grp_opt, NULL, arch_opt);
+                    if (active_run_conflict) {
+                        send_err_json(fd, 409, "Conflict", "cannot move or archive active chat while agent is running");
                     } else {
-                        bok = true;
-                        for (size_t ti = 0; ti < n_add && bok; ti++) {
-                            bok = chat_org_batch(srv->home_dir, id_ptrs, ni,
-                                                 ti == 0 ? pid_opt : NULL,
-                                                 ti == 0 ? grp_opt : NULL,
-                                                 add_list[ti],
-                                                 ti == 0 ? arch_opt : -1);
+                        /* Preserve each chat's existing project_id when project_id is omitted (NOTE-5). */
+                        const char *add_list[PROJ_MAX_TAGS];
+                        size_t n_add = 0;
+                        if (tag_opt && tag_opt[0]) add_list[n_add++] = tag_opt;
+                        if (tarr && tarr->type == JSON_ARR) {
+                            size_t tl = json_arr_len(tarr);
+                            for (size_t ti = 0; ti < tl && n_add < PROJ_MAX_TAGS; ti++) {
+                                const JsonVal *te = json_arr_get(tarr, ti);
+                                if (te && te->type == JSON_STR && te->u.str.ptr && te->u.str.ptr[0]) {
+                                    add_list[n_add++] = te->u.str.ptr;
+                                }
+                            }
                         }
-                    }
-                    if (!bok) {
-                        send_err_json(fd, 400, "Bad Request", "failed batch organizing chats");
-                    } else {
-                        send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                        bool bok = false;
+                        if (n_add == 0) {
+                            bok = chat_org_batch(srv->home_dir, id_ptrs, ni, pid_opt, grp_opt, NULL, arch_opt);
+                        } else {
+                            bok = true;
+                            for (size_t ti = 0; ti < n_add && bok; ti++) {
+                                bok = chat_org_batch(srv->home_dir, id_ptrs, ni,
+                                                     ti == 0 ? pid_opt : NULL,
+                                                     ti == 0 ? grp_opt : NULL,
+                                                     add_list[ti],
+                                                     ti == 0 ? arch_opt : -1);
+                            }
+                        }
+                        if (!bok) {
+                            send_err_json(fd, 400, "Bad Request", "failed batch organizing chats");
+                        } else {
+                            if ((pid_opt && pid_opt[0]) || arch_opt == 1) {
+                                pthread_mutex_lock(&srv->mu);
+                                bool leaves = (arch_opt == 1) ||
+                                              (pid_opt && pid_opt[0] && strcmp(pid_opt, srv->active_proj_id) != 0);
+                                if (leaves && !srv->running && srv->active_chat[0]) {
+                                    for (size_t i = 0; i < ni; i++) {
+                                        if (strcmp(srv->active_chat, id_ptrs[i]) == 0) {
+                                            srv->active_chat[0] = '\0';
+                                            break;
+                                        }
+                                    }
+                                }
+                                pthread_mutex_unlock(&srv->mu);
+                            }
+                            send_json_resp(fd, 200, "OK", "{\"ok\":true}", 11u);
+                        }
                     }
                 }
             }

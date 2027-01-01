@@ -6929,6 +6929,7 @@ static void test_s47_projects_and_chat_org(void) {
         static const char *const S47_MUT[] = {
             "/api/projects/create", "/api/projects/update", "/api/projects/select",
             "/api/projects/folder/add", "/api/projects/folder/remove",
+            "/api/projects/folder/reorder",
             "/api/projects/delete", "/api/projects/import",
             "/api/chats/organize", "/api/chats/batch",
             "/api/chats/group/rename", "/api/chats/merge", NULL
@@ -6944,13 +6945,242 @@ static void test_s47_projects_and_chat_org(void) {
                          S47_MUT[mi], (unsigned)rport, rtok);
             if (raw_loopback_http(rport, req.data, &resp, false) != 405) all_ro_ok = false;
         }
-        CHECK(all_ro_ok, "S47: all 11 new mutating routes return 403 in --ro and 405 on GET");
+        CHECK(all_ro_ok, "S47: all 12 project/chat mutating routes return 403 in --ro and 405 on GET");
         desktop_server_stop(rsrv);
         arena_free(&ja);
         buf_free(&req);
         buf_free(&resp);
     }
 
+    rm_tree_cmd(tmp);
+    g_pass++;
+}
+
+static void test_s48_folder_reorder_and_dnd_api(void) {
+    char tmp_raw[] = "/tmp/zaiq_s48_XXXXXX";
+    CHECK(mkdtemp(tmp_raw) != NULL, "S48: mkdtemp");
+    char *rp = realpath(tmp_raw, NULL);
+    CHECK(rp != NULL, "S48: realpath");
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s", rp);
+    free(rp);
+
+    char home[4096], f0[4096], f1[4096], f2[4096], f3[4096], p2d[4096], sdir[4096];
+    CHECK(path_join(home, sizeof(home), tmp, "home") && mkdir_p(home), "S48: mkdir home");
+    CHECK(path_join(f0, sizeof(f0), home, "alpha") && mkdir_p(f0), "S48: mkdir f0");
+    CHECK(path_join(f1, sizeof(f1), home, "beta")  && mkdir_p(f1), "S48: mkdir f1");
+    CHECK(path_join(f2, sizeof(f2), home, "gamma") && mkdir_p(f2), "S48: mkdir f2");
+    CHECK(path_join(f3, sizeof(f3), home, "delta") && mkdir_p(f3), "S48: mkdir f3");
+    CHECK(path_join(p2d, sizeof(p2d), home, "proj2") && mkdir_p(p2d), "S48: mkdir p2d");
+    CHECK(path_join(sdir, sizeof(sdir), f1, ".zaiq"), "S48: sdir path");
+
+    const char *dirs[4] = { f0, f1, f2, f3 };
+    const char *dirs2[1] = { p2d };
+    ProjRec *pr = (ProjRec *)calloc(1u, sizeof(ProjRec));
+    ProjRec *pr2 = (ProjRec *)calloc(1u, sizeof(ProjRec));
+    CHECK(pr != NULL && pr2 != NULL, "S48: alloc ProjRec");
+    char perr[256] = {0};
+    CHECK(projects_create(home, "QuadRepo", "sky", "manual", dirs, 4u, true, pr, perr, sizeof(perr)),
+          "S48: create 4-folder project");
+    CHECK(projects_create(home, "TargetProj", "emerald", "manual", dirs2, 1u, false,
+                          pr2, perr, sizeof(perr)),
+          "S48: create second project");
+
+    /* Select index 1 (beta) as active and verify active_folder tracks beta across all reorder directions */
+    CHECK(projects_select(home, pr->id, 1, pr, perr, sizeof(perr)) && pr->active_folder == 1u,
+          "S48: active_folder starts at 1 (beta)");
+    /* 1. Move active folder forward (1 -> 3): [alpha, gamma, delta, beta], active=3 */
+    CHECK(projects_reorder_folder(home, pr->id, 1u, 3u, pr, perr, sizeof(perr)), "S48: reorder 1->3");
+    CHECK(pr->active_folder == 3u && strcmp(pr->folders[pr->active_folder].path, f1) == 0 &&
+          strcmp(pr->folders[0].path, f0) == 0 && strcmp(pr->folders[1].path, f2) == 0 &&
+          strcmp(pr->folders[2].path, f3) == 0 && strcmp(pr->folders[3].path, f1) == 0,
+          "S48: active_folder tracks forward move (beta at 3)");
+    /* 2. Move active folder backward (3 -> 1): [alpha, beta, gamma, delta], active=1 */
+    CHECK(projects_reorder_folder(home, pr->id, 3u, 1u, pr, perr, sizeof(perr)), "S48: reorder 3->1");
+    CHECK(pr->active_folder == 1u && strcmp(pr->folders[pr->active_folder].path, f1) == 0,
+          "S48: active_folder tracks backward move (beta at 1)");
+    /* 3. Move item before active to after active (0 -> 2): [beta, gamma, alpha, delta], active=0 */
+    CHECK(projects_reorder_folder(home, pr->id, 0u, 2u, pr, perr, sizeof(perr)), "S48: reorder 0->2");
+    CHECK(pr->active_folder == 0u && strcmp(pr->folders[pr->active_folder].path, f1) == 0 &&
+          strcmp(pr->folders[2].path, f0) == 0,
+          "S48: active_folder decrements when crossing forward");
+    /* 4. Move item after active to before active (3 -> 0): [delta, beta, gamma, alpha], active=1 */
+    CHECK(projects_reorder_folder(home, pr->id, 3u, 0u, pr, perr, sizeof(perr)), "S48: reorder 3->0");
+    CHECK(pr->active_folder == 1u && strcmp(pr->folders[pr->active_folder].path, f1) == 0 &&
+          strcmp(pr->folders[0].path, f3) == 0,
+          "S48: active_folder increments when crossing backward");
+    /* 4b. Move items strictly outside active_folder (active=1, reorder 2 -> 3): active stays 1 */
+    CHECK(projects_reorder_folder(home, pr->id, 2u, 3u, pr, perr, sizeof(perr)), "S48: reorder 2->3 outside active");
+    CHECK(pr->active_folder == 1u && strcmp(pr->folders[pr->active_folder].path, f1) == 0 &&
+          strcmp(pr->folders[2].path, f0) == 0 && strcmp(pr->folders[3].path, f2) == 0,
+          "S48: active_folder unchanged when slice excludes it");
+    /* Move back 3 -> 2 to restore [delta, beta, gamma, alpha] */
+    CHECK(projects_reorder_folder(home, pr->id, 3u, 2u, pr, perr, sizeof(perr)) && pr->active_folder == 1u,
+          "S48: reorder 3->2 outside active");
+    /* 5. No-op move (2 -> 2) succeeds unchanged */
+    CHECK(projects_reorder_folder(home, pr->id, 2u, 2u, pr, perr, sizeof(perr)) && pr->active_folder == 1u,
+          "S48: no-op reorder succeeds");
+    /* 6. Out-of-bounds & bad id rejected */
+    CHECK(!projects_reorder_folder(home, pr->id, 0u, 4u, pr, perr, sizeof(perr)), "S48: reject to_idx OOB");
+    CHECK(!projects_reorder_folder(home, pr->id, 4u, 0u, pr, perr, sizeof(perr)), "S48: reject from_idx OOB");
+    CHECK(!projects_reorder_folder(home, "bad/id", 0u, 1u, pr, perr, sizeof(perr)), "S48: reject invalid id");
+
+    /* 7. HTTP API test for POST /api/projects/folder/reorder + drag-and-drop chat ops */
+    DesktopCfg dcfg = {0};
+    dcfg.cwd = f1;
+    dcfg.store_dir = sdir;
+    dcfg.home_dir = home;
+    dcfg.no_open = true;
+    dcfg.read_only = false;
+    char derr[256] = {0};
+    DesktopServer *srv = desktop_server_start(&dcfg, derr, sizeof(derr));
+    CHECK(srv != NULL, "S48: start desktop server");
+    uint16_t port = desktop_server_port(srv);
+    const char *tok = desktop_server_token(srv);
+    Buf req, resp; buf_init(&req); buf_init(&resp);
+
+    /* Unauthenticated -> 401 */
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 2\r\n\r\n{}",
+                 (unsigned)port);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 401, "S48: reorder requires auth");
+
+    /* Fractional, negative, string, missing, & OOB (n_folders <= idx < PROJ_MAX_FOLDERS) indices -> 400 */
+    char bad1[256], bad2[256], bad3[256], bad4[256], bad5[256], good[256];
+    snprintf(bad1, sizeof(bad1), "{\"id\":\"%s\",\"from_index\":1.5,\"to_index\":0}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad1), bad1);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 400, "S48: reject fractional index");
+
+    snprintf(bad2, sizeof(bad2), "{\"id\":\"%s\",\"from_index\":-1,\"to_index\":0}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad2), bad2);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 400, "S48: reject negative index");
+
+    snprintf(bad3, sizeof(bad3), "{\"id\":\"%s\",\"from_index\":\"0\",\"to_index\":1}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad3), bad3);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 400, "S48: reject string index");
+
+    snprintf(bad4, sizeof(bad4), "{\"id\":\"%s\",\"from_index\":0}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad4), bad4);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 400, "S48: reject missing to_index");
+
+    snprintf(bad5, sizeof(bad5), "{\"id\":\"%s\",\"from_index\":0,\"to_index\":5}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(bad5), bad5);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 400, "S48: reject OOB index >= n_folders");
+
+    /* Valid reorder: move index 0 (delta) -> index 3 => [beta, gamma, alpha, delta], active_folder=0 */
+    snprintf(good, sizeof(good), "{\"id\":\"%s\",\"from_index\":0,\"to_index\":3}", pr->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/projects/folder/reorder HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(good), good);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+          strstr(resp.data, "\"ok\":true") != NULL &&
+          strstr(resp.data, "\"active_folder\":0") != NULL,
+          "S48: HTTP reorder 0->3 returns 200 with updated active_folder=0");
+
+    /* Create a chat, tag it, move to group, then reassign to TargetProj (simulating sidebar DnD) */
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 19\r\n\r\n{\"title\":\"DnDChat\"}",
+                 (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S48: create DnD chat");
+    const char *jb = strstr(resp.data, "\r\n\r\n");
+    CHECK(jb != NULL, "S48: parse new chat body");
+    Arena ja; arena_init(&ja, 4096u);
+    JsonVal *jv = json_parse(jb + 4, strlen(jb + 4), &ja, NULL);
+    const char *cid = json_get_str(jv, "id", "");
+    CHECK(cid[0] != '\0', "S48: got chat id");
+
+    /* Drag onto TargetProj -> batch move */
+    char mv_body[384];
+    snprintf(mv_body, sizeof(mv_body), "{\"ids\":[\"%s\"],\"project_id\":\"%s\"}", cid, pr2->id);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/chats/batch HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(mv_body), mv_body);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S48: batch reassign chat to TargetProj");
+
+    /* BLOCKER-2 regression: GET /api/state MUST clear srv->active_chat after moving active chat across projects! */
+    buf_clear(&req);
+    buf_append_f(&req, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+          strstr(resp.data, "\"active_chat\":\"\"") != NULL,
+          "S48-B2: GET /api/state clears active_chat after batch cross-project move");
+
+    /* Also verify /api/chats/organize clears srv->active_chat on archive */
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/chats/new HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: 20\r\n\r\n{\"title\":\"ArchChat\"}",
+                 (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S48-B2: create ArchChat");
+    const char *jb2 = strstr(resp.data, "\r\n\r\n");
+    JsonVal *jv2 = jb2 ? json_parse(jb2 + 4, strlen(jb2 + 4), &ja, NULL) : NULL;
+    const char *cid2 = jv2 ? json_get_str(jv2, "id", "") : "";
+    CHECK(cid2[0] != '\0', "S48-B2: got ArchChat id");
+    char arch_body[256];
+    snprintf(arch_body, sizeof(arch_body), "{\"id\":\"%s\",\"archived\":true}", cid2);
+    buf_clear(&req);
+    buf_append_f(&req, "POST /api/chats/organize HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\nContent-Length: %zu\r\n\r\n%s",
+                 (unsigned)port, tok, strlen(arch_body), arch_body);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200, "S48-B2: organize archive active chat");
+    buf_clear(&req);
+    buf_append_f(&req, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+          strstr(resp.data, "\"active_chat\":\"\"") != NULL,
+          "S48-B2: GET /api/state clears active_chat after organize archive");
+
+    /* Active project QuadRepo no longer lists DnDChat; TargetProj now lists DnDChat */
+    buf_clear(&req);
+    buf_append_f(&req, "GET /api/chats HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+          strstr(resp.data, "DnDChat") == NULL,
+          "S48: moved chat leaves source project");
+
+    buf_clear(&req);
+    buf_append_f(&req, "GET /api/chats?project=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n\r\n",
+                 pr2->id, (unsigned)port, tok);
+    CHECK(raw_loopback_http(port, req.data, &resp, false) == 200 &&
+          strstr(resp.data, "DnDChat") != NULL,
+          "S48: moved chat appears in target project");
+
+    desktop_server_stop(srv);
+
+    /* 8. Fail-closed on corrupt projects.json & symlink refusal */
+    char pjson[4096], sym_tgt[4096];
+    CHECK(path_join(pjson, sizeof(pjson), home, ".zaiq/projects.json"), "S48: projects.json path");
+    CHECK(atomic_write_file_mode(pjson, "{corrupt", 8u, 0600), "S48: write corrupt json");
+    CHECK(!projects_reorder_folder(home, pr->id, 0u, 1u, pr, perr, sizeof(perr)),
+          "S48: reorder fails closed on corrupt projects.json");
+    Buf cbuf; buf_init(&cbuf);
+    CHECK(read_file_all(pjson, &cbuf, 1024u, NULL) &&
+          cbuf.len == 8u && memcmp(cbuf.data, "{corrupt", 8u) == 0,
+          "S48: corrupt projects.json preserved untouched");
+    CHECK(path_join(sym_tgt, sizeof(sym_tgt), tmp, "sym_secret.txt") &&
+          atomic_write_file_mode(sym_tgt, "DO_NOT_TOUCH", 12u, 0600) &&
+          unlink(pjson) == 0 && symlink(sym_tgt, pjson) == 0,
+          "S48: setup symlink projects.json");
+    CHECK(!projects_reorder_folder(home, pr->id, 0u, 1u, pr, perr, sizeof(perr)),
+          "S48: reorder refuses symlink projects.json");
+    buf_clear(&cbuf);
+    CHECK(read_file_all(sym_tgt, &cbuf, 1024u, NULL) &&
+          cbuf.len == 12u && memcmp(cbuf.data, "DO_NOT_TOUCH", 12u) == 0,
+          "S48: symlink target untouched");
+    buf_free(&cbuf);
+
+    arena_free(&ja);
+    buf_free(&req);
+    buf_free(&resp);
+    free(pr);
+    free(pr2);
     rm_tree_cmd(tmp);
     g_pass++;
 }
@@ -6975,6 +7205,7 @@ int main(void) {
     test_s42_trigram_index();
     test_s43_mem_trigram_index();
     test_s47_projects_and_chat_org();
+    test_s48_folder_reorder_and_dnd_api();
 
     char d1[] = "/tmp/harn_t1_XXXXXX";
     char d2[] = "/tmp/harn_t2_XXXXXX";

@@ -124,6 +124,10 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 }
 .proj-item:hover{background:#16181D;color:var(--tx)}
 .proj-item.act{background:var(--surf);color:var(--tx)}
+.proj-item.drop-over{
+  background:rgba(125,211,252,.13);color:var(--tx);
+  box-shadow:inset 0 0 0 1px rgba(125,211,252,.55);
+}
 .proj-item.act::before{
   content:"";position:absolute;left:0;top:6px;bottom:6px;width:2px;
   border-radius:2px;background:var(--acc);
@@ -161,12 +165,22 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
   padding:3px 2px 1px;
 }
 .dir-chip{
+  position:relative;
   height:22px;padding:0 7px;border-radius:5px;max-width:128px;
   background:rgba(255,255,255,.025);border:1px solid var(--bd);
   color:var(--tx3);font-family:var(--mono);font-size:10.8px;
   display:inline-flex;align-items:center;gap:4px;
-  transition:border-color .12s,color .12s,background .12s;
+  transition:border-color .12s,color .12s,background .12s,opacity .12s;
 }
+.dir-chip[draggable="true"]{cursor:grab;user-select:none;-webkit-user-select:none}
+.dir-chip[draggable="true"]:active{cursor:grabbing}
+.dir-chip.dragging{opacity:.4}
+.dir-chip.drop-before::before,.dir-chip.drop-after::after{
+  content:"";position:absolute;top:2px;bottom:2px;width:2px;border-radius:2px;
+  background:var(--acc);box-shadow:0 0 6px rgba(125,211,252,.55);pointer-events:none;
+}
+.dir-chip.drop-before::before{left:-4px}
+.dir-chip.drop-after::after{right:-4px}
 .dir-chip span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dir-chip:hover{border-color:var(--bd2);color:var(--tx2);background:var(--surf)}
 .dir-chip.act{border-color:var(--bd-acc);color:var(--acc);background:var(--acc-dim)}
@@ -211,6 +225,7 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 }
 .flt-pill:hover{border-color:var(--bd2);color:var(--tx2)}
 .flt-pill.act{border-color:var(--bd-acc);color:var(--acc);background:var(--acc-dim)}
+.flt-pill.drop-over{border-color:rgba(125,211,252,.65);background:rgba(125,211,252,.16);color:var(--acc);transform:scale(1.03)}
 
 /* Multi-select Batch Bar */
 .batch-bar{
@@ -241,7 +256,9 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 
 .chats{flex:1;min-height:0;overflow-y:auto;padding:2px 8px 10px}
 .chat-empty{padding:12px 8px;font-size:12px;color:var(--tx3)}
-.cgrp{margin-bottom:6px}
+.cgrp{margin-bottom:6px;border-radius:7px;transition:background .12s,box-shadow .12s}
+.cgrp.drop-over{background:rgba(125,211,252,.07);box-shadow:inset 0 0 0 1px rgba(125,211,252,.48)}
+.cgrp.drop-over > summary{color:var(--acc)}
 .cgrp > summary{
   list-style:none;cursor:pointer;user-select:none;
   height:25px;padding:0 6px;border-radius:6px;
@@ -258,15 +275,32 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible{
 .cgrp-ren{opacity:0;transition:opacity .1s}
 .cgrp > summary:hover .cgrp-ren{opacity:1}
 .cgrp-body{padding-left:6px;margin-top:2px;border-left:1px solid rgba(255,255,255,.05);margin-left:9px}
-.chat-sep{padding:6px 8px 3px;font-size:10.3px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)}
+.chat-sep{padding:6px 8px 3px;font-size:10.3px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3);border-radius:5px;transition:background .12s,color .12s}
+.chat-sep.drop-over{color:var(--acc);background:rgba(125,211,252,.09);box-shadow:inset 0 0 0 1px rgba(125,211,252,.42)}
+.ungroup-drop{
+  display:none;margin-top:6px;padding:7px 10px;border-radius:7px;
+  border:1px dashed var(--bd2);color:var(--tx3);font-size:11.2px;text-align:center;
+  transition:border-color .12s,background .12s,color .12s;
+}
+.side.dnd-ungroup .ungroup-drop{display:block}
+.ungroup-drop.drop-over{border-color:rgba(125,211,252,.62);background:rgba(125,211,252,.11);color:var(--acc)}
+.drag-ghost{
+  position:fixed;top:-200px;left:-200px;z-index:999;pointer-events:none;
+  padding:5px 10px;border-radius:7px;background:#161B24;border:1px solid rgba(125,211,252,.55);
+  color:var(--acc);font-size:11.8px;font-weight:600;font-family:var(--sans);
+  box-shadow:0 8px 24px rgba(0,0,0,.45);
+}
 
 .chat-item{
   position:relative;
   display:flex;flex-direction:column;justify-content:center;gap:3px;
   min-height:31px;padding:5px 10px 5px 10px;border-radius:6px;margin-bottom:2px;
   color:var(--tx2);cursor:pointer;overflow:hidden;
-  transition:background .12s ease,color .12s ease;
+  transition:background .12s ease,color .12s ease,opacity .12s ease;
 }
+.chat-item[draggable="true"]{cursor:grab;user-select:none;-webkit-user-select:none}
+.chat-item[draggable="true"]:active{cursor:grabbing}
+.chat-item.dragging{opacity:.42}
 .chat-row-top{display:flex;align-items:center;gap:6px;min-width:0}
 .chat-item:hover{background:#16181D;color:var(--tx)}
 .chat-item.act{background:var(--surf);color:var(--tx)}
@@ -1506,6 +1540,8 @@ const S={
   state:null, projects:[], activeProjId:"", projShowAll:false,
   chats:[], chatGroups:[], chatTags:[], activeChat:"", messages:[], running:false,
   fltMode:"all", fltTag:"", selMode:false, selIds:new Set(), grpOpen:{},
+  chatsProjId:"", drag:null, dragOpenTimer:null, dragOpenGrp:"",
+  pendingChatsRender:false, reorderingDirs:false,
   pmMode:"create", pmEditId:"", pmColor:"sky", pmDraftDirs:[],
   impItems:[], impSrc:"all", impSel:new Set(),
   orgMode:"single", orgIds:[],
@@ -1895,6 +1931,65 @@ async function loadProjects(){
   }catch(_){}
 }
 
+function dndCanMutate(){return !(S.state&&S.state.read_only);}
+
+function clearDragUI(){
+  const wasDragging=!!S.drag;
+  S.drag=null;
+  S.dragOpenGrp="";
+  if(S.dragOpenTimer){clearTimeout(S.dragOpenTimer);S.dragOpenTimer=null;}
+  const side=document.querySelector(".side");
+  if(side){
+    side.classList.remove("dnd-chats","dnd-ungroup");
+    side.querySelectorAll(".dragging,.drop-over,.drop-before,.drop-after").forEach(n=>{
+      n.classList.remove("dragging","drop-over","drop-before","drop-after");
+    });
+  }
+  if(wasDragging&&S.pendingChatsRender){
+    S.pendingChatsRender=false;
+    renderChats();
+  }
+}
+
+window.addEventListener("dragend",clearDragUI);
+window.addEventListener("drop",()=>setTimeout(clearDragUI,0));
+window.addEventListener("keydown",e=>{if(e.key==="Escape"&&S.drag)clearDragUI();});
+window.addEventListener("pointerdown",()=>{if(S.drag)clearDragUI();});
+
+async function dndMoveChats(ids,opts,msg){
+  const uniq=[...new Set((ids||[]).filter(Boolean))];
+  if(!uniq.length)return;
+  if(!dndCanMutate()){toast("Read-only mode");return;}
+  const movedAway=!!(opts.crossProject&&opts.project_id&&opts.project_id!==S.activeProjId);
+  const activeMoved=movedAway&&uniq.includes(S.activeChat);
+  if(activeMoved&&S.running){toast("Cannot move active chat while agent is running");return;}
+  try{
+    const body={ids:uniq};
+    if(opts.project_id!==undefined)body.project_id=opts.project_id;
+    if(opts.group!==undefined)body.group=opts.group;
+    if(opts.add_tag)body.add_tag=opts.add_tag;
+    await api("/api/chats/batch",{method:"POST",body:JSON.stringify(body)});
+    if(movedAway){
+      for(const id of uniq)S.selIds.delete(id);
+      if(activeMoved)S.activeChat="";
+      await loadProjects();
+    }
+    await loadChats();
+    if(activeMoved){
+      if(S.activeChat){
+        await api("/api/chats/select",{method:"POST",body:JSON.stringify({id:S.activeChat})});
+        await loadMessages(S.activeChat);
+      }else{
+        S.messages=[];
+        $("topTitle").textContent="New Chat";
+        renderFeed(true);
+      }
+      await loadState();
+    }
+    toast(msg);
+  }catch(err){toast(err.message);}
+}
+
 function renderProjects(){
   const el=$("projList"), ds=$("dirStrip"), hd=$("projSecTitle");
   if(!el)return;
@@ -1913,6 +2008,7 @@ function renderProjects(){
   for(const p of vis){
     const d=document.createElement("div");
     d.className="proj-item"+(p.id===S.activeProjId?" act":"");
+    d.dataset.pid=p.id;
     const pin=p.pinned?"★ ":"";
     const dirs=p.folders&&p.folders.length>1?`<span class="proj-dirs">${p.folders.length}d</span>`:"";
     const cnt=p.chat_count?`<span>${p.chat_count}</span>`:"";
@@ -1921,6 +2017,23 @@ function renderProjects(){
       if(e.target.closest("button[data-ed]")){e.stopPropagation();openProjModal(p);return;}
       selectProject(p.id,undefined);
     };
+    d.addEventListener("dragover",e=>{
+      if(!S.drag||S.drag.type!=="chats"||p.id===S.activeProjId||!dndCanMutate())return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect="move";
+      d.classList.add("drop-over");
+    });
+    d.addEventListener("dragleave",e=>{
+      if(!d.contains(e.relatedTarget))d.classList.remove("drop-over");
+    });
+    d.addEventListener("drop",e=>{
+      if(!S.drag||S.drag.type!=="chats"||p.id===S.activeProjId)return;
+      e.preventDefault();e.stopPropagation();
+      const ids=[...S.drag.ids];
+      clearDragUI();
+      dndMoveChats(ids,{project_id:p.id,crossProject:true},
+        `Moved ${ids.length} ${ids.length===1?"chat":"chats"} to ${p.name}`);
+    });
     el.appendChild(d);
   }
   if(S.projects.length>5){
@@ -1933,10 +2046,50 @@ function renderProjects(){
   const ap=S.projects.find(x=>x.id===S.activeProjId);
   if(ds){
     if(!ap){ds.innerHTML="";return;}
+    const canDragDirs=ap.folders.length>1&&dndCanMutate();
     ds.innerHTML=ap.folders.map((f,idx)=>
-      `<button class="dir-chip${f.active?" act":""}" type="button" data-fi="${idx}" title="${esc(f.path+(f.git_branch?(" · "+f.git_branch):""))}"><span>${esc(f.label)}</span></button>`
+      `<button class="dir-chip${f.active?" act":""}" type="button" data-fi="${idx}"${canDragDirs?' draggable="true"':""} title="${esc(f.path+(f.git_branch?(" · "+f.git_branch):"")+(canDragDirs?" · drag to reorder":""))}"><span>${esc(f.label)}</span></button>`
     ).join("")+`<button class="dir-chip add" type="button" data-add="1" title="Add folder to ${esc(ap.name)}">+</button>`;
-    ds.querySelectorAll("button[data-fi]").forEach(b=>b.onclick=()=>selectProject(ap.id,+b.dataset.fi));
+    ds.querySelectorAll("button[data-fi]").forEach(b=>{
+      const idx=+b.dataset.fi;
+      b.onclick=()=>selectProject(ap.id,idx);
+      if(!canDragDirs)return;
+      b.addEventListener("dragstart",e=>{
+        if(S.reorderingDirs){e.preventDefault();return;}
+        S.drag={type:"folder",projId:ap.id,fromIdx:idx};
+        e.dataTransfer.effectAllowed="move";
+        try{e.dataTransfer.setData("text/plain","folder:"+idx);}catch(_){}
+        b.classList.add("dragging");
+      });
+      b.addEventListener("dragover",e=>{
+        if(S.reorderingDirs||!S.drag||S.drag.type!=="folder"||S.drag.projId!==ap.id||S.drag.fromIdx===idx)return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect="move";
+        ds.querySelectorAll(".dir-chip").forEach(x=>x.classList.remove("drop-before","drop-after"));
+        b.classList.add(S.drag.fromIdx<idx?"drop-after":"drop-before");
+      });
+      b.addEventListener("dragleave",e=>{
+        if(!b.contains(e.relatedTarget))b.classList.remove("drop-before","drop-after");
+      });
+      b.addEventListener("drop",async e=>{
+        if(S.reorderingDirs||!S.drag||S.drag.type!=="folder"||S.drag.projId!==ap.id||S.drag.fromIdx===idx)return;
+        e.preventDefault();e.stopPropagation();
+        const fromIdx=S.drag.fromIdx;
+        clearDragUI();
+        S.reorderingDirs=true;
+        try{
+          await api("/api/projects/folder/reorder",{method:"POST",body:JSON.stringify({id:ap.id,from_index:fromIdx,to_index:idx})});
+          await loadProjects();
+          toast("Reordered folders");
+        }catch(err){
+          toast(err.message);
+          await loadProjects();
+        }finally{
+          S.reorderingDirs=false;
+        }
+      });
+      b.addEventListener("dragend",clearDragUI);
+    });
     const ab=ds.querySelector("button[data-add]");
     if(ab)ab.onclick=()=>{openProjModal(ap);setTimeout(()=>$("pmFolderInp").focus(),60);};
   }
@@ -1983,11 +2136,30 @@ function renderFilterStrip(){
     pills.push({k:"t:"+t,lbl:"#"+t,act:S.fltTag===t});
   }
   el.innerHTML=pills.map(p=>`<button class="flt-pill${p.act?" act":""}" type="button" data-k="${esc(p.k)}">${esc(p.lbl)}</button>`).join("");
-  el.querySelectorAll("button").forEach(b=>b.onclick=()=>{
+  el.querySelectorAll("button").forEach(b=>{
     const k=b.dataset.k;
-    if(k.startsWith("m:")){S.fltMode=k.slice(2);S.fltTag="";}
-    else{const t=k.slice(2);S.fltTag=(S.fltTag===t)?"":t;if(S.fltTag&&S.fltMode==="archived")S.fltMode="all";}
-    loadChats();
+    b.onclick=()=>{
+      if(k.startsWith("m:")){S.fltMode=k.slice(2);S.fltTag="";}
+      else{const t=k.slice(2);S.fltTag=(S.fltTag===t)?"":t;if(S.fltTag&&S.fltMode==="archived")S.fltMode="all";}
+      loadChats();
+    };
+    if(k.startsWith("t:")){
+      const tag=k.slice(2);
+      b.addEventListener("dragover",e=>{
+        if(!S.drag||S.drag.type!=="chats"||!dndCanMutate())return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect="copy";
+        b.classList.add("drop-over");
+      });
+      b.addEventListener("dragleave",()=>b.classList.remove("drop-over"));
+      b.addEventListener("drop",e=>{
+        if(!S.drag||S.drag.type!=="chats")return;
+        e.preventDefault();e.stopPropagation();
+        const ids=[...S.drag.ids];
+        clearDragUI();
+        dndMoveChats(ids,{add_tag:tag},`Tagged ${ids.length} ${ids.length===1?"chat":"chats"} with #${tag}`);
+      });
+    }
   });
 }
 
@@ -2007,12 +2179,14 @@ async function loadState(){
 }
 
 async function loadChats(){
+  const reqProjId=S.activeProjId;
   const q=$("chatSearch").value.trim();
   const qs=[];
   if(q)qs.push("q="+encodeURIComponent(q));
   if(S.fltTag)qs.push("tag="+encodeURIComponent(S.fltTag));
   if(S.fltMode==="archived")qs.push("archived=1");
   const res=await api("/api/chats"+(qs.length?("?"+qs.join("&")):""));
+  S.chatsProjId=reqProjId;
   let list=res.chats||[];
   if(S.fltMode==="pinned")list=list.filter(c=>c.pinned);
   S.chats=list;
@@ -2030,11 +2204,39 @@ function makeChatRow(c){
   const d=document.createElement("div");
   const isSel=S.selIds.has(c.id);
   d.className="chat-item"+(c.id===S.activeChat?" act":"")+(isSel?" sel-on":"");
+  d.dataset.cid=c.id;
+  if(dndCanMutate())d.draggable=true;
   const chkHtml=S.selMode?`<input class="chat-chk" type="checkbox" ${isSel?"checked":""} aria-label="Select chat">`:"";
   const pinHtml=c.pinned?'<span class="chat-pin" title="Pinned">★</span>':"";
   const tagsHtml=(c.tags&&c.tags.length)?`<div class="chat-tags">${c.tags.slice(0,3).map(t=>`<span class="ctag">#${esc(t)}</span>`).join("")}</div>`:"";
   const actsHtml=S.selMode?"":`<div class="chat-acts"><button class="ico-btn" data-a="pin" type="button" title="Pin"><svg width="11" height="11" viewBox="0 0 16 16" fill="${c.pinned?"currentColor":"none"}" stroke="currentColor" stroke-width="1.5"><path d="M8 2l1.9 3.8 4.2.6-3 2.9.7 4.2L8 11.5 4.2 13.5l.7-4.2-3-2.9 4.2-.6z"/></svg></button><button class="ico-btn" data-a="org" type="button" title="Group, tag or move"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8.2V3.5a1 1 0 011-1h4.7l5.3 5.3a1 1 0 010 1.4l-4.3 4.3a1 1 0 01-1.4 0L2.5 8.2z"/><circle cx="5.8" cy="5.8" r="1"/></svg></button><button class="ico-btn" data-a="ren" type="button" title="Rename"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M11.3 2.7l2 2L5.5 12.5 3 13l.5-2.5z"/></svg></button><button class="ico-btn del" data-a="del" type="button" title="Delete"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg></button></div>`;
   d.innerHTML=`<div class="chat-row-top">${chkHtml}${pinHtml}<span class="chat-title">${esc(c.title)}</span></div>${tagsHtml}${actsHtml}`;
+  d.addEventListener("dragstart",e=>{
+    if(!dndCanMutate()||!(e.target instanceof Element)||e.target.closest("button,input")){e.preventDefault();return;}
+    const ids=(S.selMode&&S.selIds.has(c.id))?[...S.selIds]:[c.id];
+    const anyGrouped=ids.some(id=>{const ch=S.chats.find(x=>x.id===id);return !!(ch&&String(ch.group||"").trim());});
+    S.drag={type:"chats",ids,anyGrouped};
+    e.dataTransfer.effectAllowed="copyMove";
+    try{e.dataTransfer.setData("text/plain",ids.join(","));}catch(_){}
+    if(ids.length>1&&e.dataTransfer.setDragImage){
+      const ghost=document.createElement("div");
+      ghost.className="drag-ghost";
+      ghost.textContent=`Moving ${ids.length} chats`;
+      document.body.appendChild(ghost);
+      try{e.dataTransfer.setDragImage(ghost,14,14);}catch(_){}
+      requestAnimationFrame(()=>ghost.remove());
+    }
+    const side=document.querySelector(".side");
+    if(side){
+      side.classList.add("dnd-chats");
+      if(anyGrouped)side.classList.add("dnd-ungroup");
+      for(const id of ids){
+        const r=side.querySelector(`.chat-item[data-cid="${CSS.escape(id)}"]`);
+        if(r)r.classList.add("dragging");
+      }
+    }
+  });
+  d.addEventListener("dragend",clearDragUI);
   d.onclick=async e=>{
     try{
       if(S.selMode){
@@ -2060,6 +2262,8 @@ function makeChatRow(c){
 }
 
 function renderChats(){
+  if(S.drag&&S.drag.type==="chats"){S.pendingChatsRender=true;return;}
+  S.pendingChatsRender=false;
   const el=$("chatList");
   el.innerHTML="";
   if(!S.chats.length){
@@ -2095,15 +2299,74 @@ function renderChats(){
     const body=document.createElement("div");
     body.className="cgrp-body";
     for(const c of list)body.appendChild(makeChatRow(c));
+    det.dataset.grp=gn;
+    det.addEventListener("dragover",e=>{
+      if(!S.drag||S.drag.type!=="chats"||!dndCanMutate())return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect="move";
+      el.querySelectorAll(".cgrp.drop-over").forEach(n=>{if(n!==det)n.classList.remove("drop-over");});
+      det.classList.add("drop-over");
+      if(S.dragOpenGrp&&S.dragOpenGrp!==gn&&S.dragOpenTimer){
+        clearTimeout(S.dragOpenTimer);S.dragOpenTimer=null;S.dragOpenGrp="";
+      }
+      if(!det.open&&!S.dragOpenTimer){
+        S.dragOpenGrp=gn;
+        S.dragOpenTimer=setTimeout(()=>{det.open=true;S.grpOpen[gn]=true;S.dragOpenTimer=null;S.dragOpenGrp="";},450);
+      }
+    });
+    det.addEventListener("dragleave",e=>{
+      if(!det.contains(e.relatedTarget)){
+        det.classList.remove("drop-over");
+        if(S.dragOpenGrp===gn&&S.dragOpenTimer){clearTimeout(S.dragOpenTimer);S.dragOpenTimer=null;S.dragOpenGrp="";}
+      }
+    });
+    det.addEventListener("drop",e=>{
+      if(!S.drag||S.drag.type!=="chats")return;
+      e.preventDefault();e.stopPropagation();
+      const ids=[...S.drag.ids];
+      clearDragUI();
+      const need=ids.some(id=>{const ch=S.chats.find(x=>x.id===id);return !ch||String(ch.group||"").trim()!==gn;});
+      if(!need)return;
+      const opts={group:gn};
+      if(S.chatsProjId&&S.chatsProjId===S.activeProjId)opts.project_id=S.chatsProjId;
+      dndMoveChats(ids,opts,`Moved ${ids.length} ${ids.length===1?"chat":"chats"} to "${gn}"`);
+    });
     det.append(sum,body);
     el.appendChild(det);
   }
+  const bindUngroupDrop=node=>{
+    node.addEventListener("dragover",e=>{
+      if(!S.drag||S.drag.type!=="chats"||!S.drag.anyGrouped||!dndCanMutate())return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect="move";
+      node.classList.add("drop-over");
+    });
+    node.addEventListener("dragleave",e=>{
+      if(!node.contains(e.relatedTarget))node.classList.remove("drop-over");
+    });
+    node.addEventListener("drop",e=>{
+      if(!S.drag||S.drag.type!=="chats"||!S.drag.anyGrouped)return;
+      e.preventDefault();e.stopPropagation();
+      const ids=[...S.drag.ids];
+      clearDragUI();
+      dndMoveChats(ids,{group:""},`Ungrouped ${ids.length} ${ids.length===1?"chat":"chats"}`);
+    });
+  };
   if(grpNames.length&&ungrouped.length){
     const sep=document.createElement("div");
     sep.className="chat-sep";sep.textContent="Threads";
+    bindUngroupDrop(sep);
     el.appendChild(sep);
   }
   for(const c of ungrouped)el.appendChild(makeChatRow(c));
+  if(grpNames.length){
+    const ug=document.createElement("div");
+    ug.className="ungroup-drop";
+    ug.id="ungroupDrop";
+    ug.textContent="Drop here to ungroup";
+    bindUngroupDrop(ug);
+    el.appendChild(ug);
+  }
 }
 
 async function loadMessages(id){

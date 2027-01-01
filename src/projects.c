@@ -708,6 +708,65 @@ bool projects_remove_folder(const char *home_dir, const char *id, const char *pa
     return ok;
 }
 
+bool projects_reorder_folder(const char *home_dir, const char *id,
+                             size_t from_idx, size_t to_idx,
+                             ProjRec *out_rec, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!proj_valid_id(id)) {
+        if (err && err_cap) snprintf(err, err_cap, "invalid project id");
+        return false;
+    }
+    int zfd = open_zaiq_home_dir(home_dir, true);
+    if (zfd < 0) return false;
+    if (flock_retry(zfd, LOCK_EX) != 0) { close(zfd); return false; }
+    ProjStore *st = (ProjStore *)calloc(1u, sizeof(ProjStore));
+    if (!st) { (void)flock_retry(zfd, LOCK_UN); close(zfd); return false; }
+    bool ok = false;
+    if (!proj_store_parse_unlocked(zfd, st)) {
+        if (err && err_cap) snprintf(err, err_cap, "refusing to overwrite unreadable or corrupt projects.json");
+    } else {
+        int idx = proj_find_by_id(st, id);
+        if (idx < 0) {
+            if (err && err_cap) snprintf(err, err_cap, "project not found");
+        } else {
+            ProjRec *r = &st->items[idx];
+            if (from_idx >= r->n_folders || to_idx >= r->n_folders) {
+                if (err && err_cap) snprintf(err, err_cap, "folder index out of range");
+            } else if (from_idx == to_idx) {
+                ok = true;
+                if (out_rec) *out_rec = *r;
+            } else {
+                ProjFolder *moved = (ProjFolder *)malloc(sizeof(ProjFolder));
+                if (!moved) {
+                    if (err && err_cap) snprintf(err, err_cap, "oom");
+                } else {
+                    *moved = r->folders[from_idx];
+                    if (from_idx < to_idx) {
+                        memmove(&r->folders[from_idx], &r->folders[from_idx + 1u],
+                                (to_idx - from_idx) * sizeof(ProjFolder));
+                        if (r->active_folder == from_idx) r->active_folder = to_idx;
+                        else if (r->active_folder > from_idx && r->active_folder <= to_idx) r->active_folder--;
+                    } else {
+                        memmove(&r->folders[to_idx + 1u], &r->folders[to_idx],
+                                (from_idx - to_idx) * sizeof(ProjFolder));
+                        if (r->active_folder == from_idx) r->active_folder = to_idx;
+                        else if (r->active_folder >= to_idx && r->active_folder < from_idx) r->active_folder++;
+                    }
+                    r->folders[to_idx] = *moved;
+                    free(moved);
+                    r->updated_at = now_unix_sec();
+                    ok = proj_store_write_unlocked(zfd, st);
+                    if (ok && out_rec) *out_rec = *r;
+                }
+            }
+        }
+    }
+    free(st);
+    (void)flock_retry(zfd, LOCK_UN);
+    close(zfd);
+    return ok;
+}
+
 bool projects_delete(const char *home_dir, const char *id, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     if (!proj_valid_id(id)) {

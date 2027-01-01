@@ -79,6 +79,9 @@ bool projects_add_folder(const char *home_dir, const char *id, const char *path,
                          const char *label_opt, ProjRec *out_rec, char *err, size_t err_cap);
 bool projects_remove_folder(const char *home_dir, const char *id, const char *path,
                             ProjRec *out_rec, char *err, size_t err_cap);
+bool projects_reorder_folder(const char *home_dir, const char *id,
+                             size_t from_idx, size_t to_idx,
+                             ProjRec *out_rec, char *err, size_t err_cap);
 bool projects_delete(const char *home_dir, const char *id, char *err, size_t err_cap);
 bool projects_match_cwd(const ProjStore *st, const char *cwd_abs,
                         char *proj_id_out, size_t cap, size_t *folder_idx_out);
