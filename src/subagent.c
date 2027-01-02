@@ -270,11 +270,12 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
         return false;
     }
 
-    char steps_s[24], ctx_s[24], wm_s[24], to_s[24], tok_s[32], depth_s[16];
+    char steps_s[24], ctx_s[24], wm_s[24], res_s[24], to_s[24], tok_s[32], depth_s[16];
     int steps = (cfg->max_steps > 0) ? cfg->max_steps : SUBAGENT_DEFAULT_STEPS;
     snprintf(steps_s, sizeof(steps_s), "%d", steps);
     snprintf(ctx_s, sizeof(ctx_s), "%zu", cfg->max_ctx ? cfg->max_ctx : HARN_MAX_CONTEXT_CEIL);
     snprintf(wm_s, sizeof(wm_s), "%zu", cfg->max_workmem ? cfg->max_workmem : HARN_MAX_WORKMEM_CEIL);
+    snprintf(res_s, sizeof(res_s), "%zu", cfg->reserve_out);
     snprintf(to_s, sizeof(to_s), "%d", timeout_sec > 0 ? timeout_sec : 0);
     snprintf(tok_s, sizeof(tok_s), "%llu", (unsigned long long)cfg->max_tokens);
     snprintf(depth_s, sizeof(depth_s), "%d", child_depth);
@@ -302,7 +303,7 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
         return false;
     }
 
-    char *argv[40];
+    char *argv[48];
     int ai = 0;
     argv[ai++] = exec_bin;
     argv[ai++] = "chat";
@@ -337,10 +338,18 @@ static bool spawn_worker(const char *bin, int child_depth, const SubagentCfg *cf
         argv[ai++] = "--odd";
         argv[ai++] = (char *)cfg->odd_path;
     }
+    if (cfg->odd_mode && cfg->odd_mode[0]) {
+        argv[ai++] = "--odd-mode";
+        argv[ai++] = (char *)cfg->odd_mode;
+    }
     argv[ai++] = "--max-ctx";
     argv[ai++] = ctx_s;
     argv[ai++] = "--max-workmem";
     argv[ai++] = wm_s;
+    if (cfg->reserve_out > 0) {
+        argv[ai++] = "--reserve-out";
+        argv[ai++] = res_s;
+    }
     argv[ai++] = "--max-steps";
     argv[ai++] = steps_s;
     argv[ai++] = "--timeout";

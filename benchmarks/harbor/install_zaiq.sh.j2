@@ -10,7 +10,7 @@ RELEASE_BASE="${ZAIQ_RELEASE_BASE:-https://github.com/JuanCG13/zaiq/releases}"
 mkdir -p /usr/local/bin
 
 if [ -n "$LOCAL_BIN" ] && [ -x "$LOCAL_BIN" ]; then
-  cp "$LOCAL_BIN" "$DEST"
+  cp -- "$LOCAL_BIN" "$DEST"
   chmod 755 "$DEST"
   "$DEST" --version
   exit 0

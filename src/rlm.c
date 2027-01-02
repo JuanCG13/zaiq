@@ -470,7 +470,10 @@ bool rlm_ensure_open(RlmSession *rlm, const char *cwd, bool read_only,
     /* Pre-resolve python3 before fork() so child uses async-signal-safe execv() (B4). */
     char py_bin[4096];
     if (!core_resolve_exec("python3", py_bin, sizeof(py_bin))) {
-        if (err_out && err_cap) snprintf(err_out, err_cap, "python3 executable not found in PATH");
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap,
+                     "python3 not found in PATH — use shell_exec directly (or install python3 if needed)");
+        }
         return false;
     }
 

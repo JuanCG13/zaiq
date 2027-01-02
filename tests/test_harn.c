@@ -7719,6 +7719,43 @@ static void test_s50_continual_harness_refine_eval(void) {
     CHECK(!refine_snapshot_create(b9_home, false, "b9-sym-pb", b9_snap, sizeof(b9_snap), err, sizeof(err)),
           "S50-B9: snapshot fails closed when playbooks is a symlink");
 
+    /* 10. UTF-8 sanitization in buf_append_json_str (prevents HTTP 400 on binary/SQLite/ELF outputs) */
+    Buf jb; buf_init(&jb);
+    const char raw_bin[] = { 'a', 0x00, (char)0xC3, (char)0xA9, ' ', (char)0xF0, (char)0x9F, (char)0x9A, (char)0x80,
+                             (char)0xBF, (char)0xC0, (char)0xAF,
+                             (char)0xE0, (char)0x9F, (char)0x80,           /* 3-byte overlong */
+                             (char)0xED, (char)0xA0, (char)0x80,           /* UTF-16 surrogate */
+                             (char)0xF0, (char)0x8F, (char)0x80, (char)0x80, /* 4-byte overlong */
+                             (char)0xF4, (char)0x90, (char)0x80, (char)0x80, /* >U+10FFFF */
+                             (char)0xE2, (char)0x82 };                     /* truncated tail */
+    CHECK(buf_append_json_str(&jb, raw_bin, sizeof(raw_bin)), "S50-UTF8: buf_append_json_str succeeds");
+    CHECK(strstr(jb.data, "\\u0000") != NULL, "S50-UTF8: embedded NUL escaped as \\u0000");
+    CHECK(strstr(jb.data, "\xC3\xA9 \xF0\x9F\x9A\x80") != NULL, "S50-UTF8: valid multi-byte UTF-8 preserved");
+    CHECK(strstr(jb.data, "\\ufffd") != NULL && memchr(jb.data, 0xBF, jb.len) == NULL &&
+          memchr(jb.data, 0xC0, jb.len) == NULL && memchr(jb.data, 0xE0, jb.len) == NULL &&
+          memchr(jb.data, 0xED, jb.len) == NULL && memchr(jb.data, 0xF4, jb.len) == NULL,
+          "S50-UTF8: invalid/overlong/surrogate/out-of-range/truncated bytes replaced with \\ufffd");
+    buf_free(&jb);
+
+    /* 11. tools_schema_json_v2 omits odd_state/odd_log when include_odd=false (fast mode hygiene) */
+    Buf sch_fast, sch_odd;
+    buf_init(&sch_fast);
+    buf_init(&sch_odd);
+    tools_schema_json_v2(&sch_fast, true, true, false, false, true, false, false);
+    tools_schema_json_v2(&sch_odd,  true, true, false, false, true, true,  false);
+    Arena ta; arena_init(&ta, 65536u);
+    const JsonVal *jf = json_parse(sch_fast.data, sch_fast.len, &ta, NULL);
+    const JsonVal *jo = json_parse(sch_odd.data, sch_odd.len, &ta, NULL);
+    CHECK(jf && jf->type == JSON_ARR && jo && jo->type == JSON_ARR,
+          "S50-ODD-FAST: tools_schema_json_v2 emits valid JSON arrays for both include_odd modes");
+    CHECK(strstr(sch_fast.data, "\"odd_state\"") == NULL && strstr(sch_fast.data, "\"odd_log\"") == NULL,
+          "S50-ODD-FAST: include_odd=false omits odd_state and odd_log");
+    CHECK(strstr(sch_odd.data, "\"odd_state\"") != NULL && strstr(sch_odd.data, "\"odd_log\"") != NULL,
+          "S50-ODD-FAST: include_odd=true retains odd_state and odd_log");
+    arena_free(&ta);
+    buf_free(&sch_fast);
+    buf_free(&sch_odd);
+
     rm_tree_cmd(tmp);
     g_pass++;
 }

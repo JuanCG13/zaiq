@@ -1624,8 +1624,12 @@ static void scan_trace_text(const char *label, const char *data, size_t len, Tra
     bool has_fail = strstr(data, "[GOAL BLOCKED]") != NULL || strstr(data, "\"passed\":false") != NULL ||
                     strstr(data, "\"reward\": 0") != NULL || strstr(data, "\"reward\":0") != NULL ||
                     strstr(data, "RLM verifier FAILED") != NULL || strstr(data, "goal_done REJECTED") != NULL;
-    if (has_done && !strstr(data, "\"passed\":false")) ts->passed_n++;
-    else if (has_fail) ts->failed_n++;
+    if (has_done && !strstr(data, "\"passed\":false") && !strstr(data, "\"reward\": 0") && !strstr(data, "\"reward\":0")) {
+        ts->passed_n++;
+    } else {
+        ts->failed_n++;
+        has_fail = true;
+    }
 
     const char *p = data;
     while ((p = strstr(p, "RLM verifier FAILED")) != NULL) { ts->verify_rejects++; p += 19; }

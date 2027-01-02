@@ -22,6 +22,10 @@ void tools_schema_json_full(Buf *out, bool include_goal_tools,
                             bool include_subagents, bool include_skills,
                             bool include_mcp, bool include_rlm,
                             bool read_only);
+void tools_schema_json_v2(Buf *out, bool include_goal_tools,
+                          bool include_subagents, bool include_skills,
+                          bool include_mcp, bool include_rlm,
+                          bool include_odd, bool read_only);
 bool tools_is_mutating(const char *name);
 
 bool tools_execute(Store *s, const CompactCfg *cfg,

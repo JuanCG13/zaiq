@@ -1946,9 +1946,12 @@ void ui_thinking_block(const UiState *ui, const char *reasoning, bool full) {
         if (has_text) {
             char line[128];
             size_t cap = (size_t)line_cap < sizeof(line) ? (size_t)line_cap : sizeof(line);
-            size_t n = copy_single_line_utf8(line, cap, reasoning + pos, llen);
-            if (llen > n && cap > 4u) {
-                line[cap - 4u] = '.'; line[cap - 3u] = '.'; line[cap - 2u] = '.'; line[cap - 1u] = '\0';
+            size_t n = 0;
+            if (llen >= cap && cap > 4u) {
+                n = copy_single_line_utf8(line, cap - 3u, reasoning + pos, llen);
+                memcpy(line + n, "...", 4u);
+            } else {
+                n = copy_single_line_utf8(line, cap, reasoning + pos, llen);
             }
             fprintf(stderr, "  %s│%s %s%s%s\n",
                     col(c, C_SOFT), col(c, C_RESET),
@@ -1986,9 +1989,12 @@ void ui_commentary(const UiState *ui, const char *text) {
         }
         if (has_text) {
             char line[160];
-            size_t n = copy_single_line_utf8(line, sizeof(line), text + pos, llen);
-            if (llen > n && sizeof(line) > 4u) {
-                line[sizeof(line) - 4u] = '.'; line[sizeof(line) - 3u] = '.'; line[sizeof(line) - 2u] = '.'; line[sizeof(line) - 1u] = '\0';
+            size_t n = 0;
+            if (llen >= sizeof(line) && sizeof(line) > 4u) {
+                n = copy_single_line_utf8(line, sizeof(line) - 3u, text + pos, llen);
+                memcpy(line + n, "...", 4u);
+            } else {
+                n = copy_single_line_utf8(line, sizeof(line), text + pos, llen);
             }
             if (first) {
                 fprintf(stderr, "\n  %s◆%s %s%s%s\n",

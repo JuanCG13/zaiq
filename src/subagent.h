@@ -45,8 +45,10 @@ typedef struct {
     const char *home_dir;     /* Optional ZAIQ_HOME override propagated pre-fork() to child workers */
     const char *cwd;          /* Optional child working directory */
     const char *odd_path;     /* Optional ODD path */
+    const char *odd_mode;     /* Optional --odd-mode override ("fast"|"auto"|"strict") */
     size_t      max_ctx;
     size_t      max_workmem;
+    size_t      reserve_out;  /* Optional --reserve-out cap (0 = default) */
     size_t      max_parallel; /* Clamped to 1..SUBAGENT_MAX_WORKERS */
     int         max_steps;    /* Per-worker step cap (<=0 uses SUBAGENT_DEFAULT_STEPS) */
     uint64_t    max_tokens;   /* Per-worker token budget (0 = unlimited) */

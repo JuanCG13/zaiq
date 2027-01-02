@@ -190,6 +190,37 @@ bool buf_append_json_str(Buf *b, const char *s, size_t len) {
             ubuf[5] = hex[c & 0x0Fu];
             ubuf[6] = '\0';
             esc = ubuf;
+        } else if (c >= 0x80u) {
+            /* Validate RFC 3629 UTF-8; replace invalid/overlong/surrogate bytes with \ufffd
+               so binary tool outputs (SQLite/ELF/WAL) never trigger HTTP 400 UTF-8 decode errors. */
+            size_t seq = 0;
+            if (c >= 0xC2u && c <= 0xDFu) {
+                if (i + 1u < len && ((unsigned char)s[i + 1u] & 0xC0u) == 0x80u) seq = 2u;
+            } else if (c >= 0xE0u && c <= 0xEFu) {
+                if (i + 2u < len) {
+                    unsigned char b1 = (unsigned char)s[i + 1u];
+                    unsigned char b2 = (unsigned char)s[i + 2u];
+                    bool ok1 = (c == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                             : (c == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                             : ((b1 & 0xC0u) == 0x80u);
+                    if (ok1 && (b2 & 0xC0u) == 0x80u) seq = 3u;
+                }
+            } else if (c >= 0xF0u && c <= 0xF4u) {
+                if (i + 3u < len) {
+                    unsigned char b1 = (unsigned char)s[i + 1u];
+                    unsigned char b2 = (unsigned char)s[i + 2u];
+                    unsigned char b3 = (unsigned char)s[i + 3u];
+                    bool ok1 = (c == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                             : (c == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                             : ((b1 & 0xC0u) == 0x80u);
+                    if (ok1 && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) seq = 4u;
+                }
+            }
+            if (seq > 0) {
+                i += seq - 1u;
+                continue;
+            }
+            esc = "\\ufffd";
         }
         if (esc) {
             if (i > start && !buf_append(b, s + start, i - start)) return false;

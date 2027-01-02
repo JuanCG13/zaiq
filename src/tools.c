@@ -25,10 +25,10 @@ bool tools_is_mutating(const char *name) {
            strcmp(name, "rlm_exec") == 0;
 }
 
-void tools_schema_json_full(Buf *out, bool include_goal_tools,
-                            bool include_subagents, bool include_skills,
-                            bool include_mcp, bool include_rlm,
-                            bool read_only) {
+void tools_schema_json_v2(Buf *out, bool include_goal_tools,
+                          bool include_subagents, bool include_skills,
+                          bool include_mcp, bool include_rlm,
+                          bool include_odd, bool read_only) {
     buf_append_str(out,
         "["
         "{\"type\":\"function\",\"function\":{\"name\":\"read_range\","
@@ -138,19 +138,22 @@ void tools_schema_json_full(Buf *out, bool include_goal_tools,
         "\"wait_ms\":{\"type\":\"integer\"}"
         "},\"required\":[\"url\"]}}},"
     );
+    if (include_odd) {
+        buf_append_str(out,
+            "{\"type\":\"function\",\"function\":{\"name\":\"odd_state\","
+            "\"description\":\"Inspect or advance the native ODD FSM (IDLE->EXPLORE->SPEC->IMPLEMENT->VERIFY->DONE), classify git diff risk, or update S#/T# in odd/tasks/<slug>.md.\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"classify\",\"init\",\"phase\",\"spec\",\"task\",\"done_task\",\"log\"]},"
+            "\"phase\":{\"type\":\"string\",\"enum\":[\"IDLE\",\"EXPLORE\",\"SPEC\",\"IMPLEMENT\",\"VERIFY\",\"DONE\"]},"
+            "\"slug\":{\"type\":\"string\"},"
+            "\"title\":{\"type\":\"string\"},"
+            "\"text\":{\"type\":\"string\"},"
+            "\"task_num\":{\"type\":\"integer\"},"
+            "\"ref\":{\"type\":\"string\"}"
+            "},\"required\":[\"action\"]}}},"
+        );
+    }
     buf_append_str(out,
-        "{\"type\":\"function\",\"function\":{\"name\":\"odd_state\","
-        "\"description\":\"Inspect or advance the native ODD FSM (IDLE->EXPLORE->SPEC->IMPLEMENT->VERIFY->DONE), classify git diff risk, or update S#/T# in odd/tasks/<slug>.md.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"classify\",\"init\",\"phase\",\"spec\",\"task\",\"done_task\",\"log\"]},"
-        "\"phase\":{\"type\":\"string\",\"enum\":[\"IDLE\",\"EXPLORE\",\"SPEC\",\"IMPLEMENT\",\"VERIFY\",\"DONE\"]},"
-        "\"slug\":{\"type\":\"string\"},"
-        "\"title\":{\"type\":\"string\"},"
-        "\"text\":{\"type\":\"string\"},"
-        "\"task_num\":{\"type\":\"integer\"},"
-        "\"ref\":{\"type\":\"string\"}"
-        "},\"required\":[\"action\"]}}},"
-
         "{\"type\":\"function\",\"function\":{\"name\":\"graph_find\","
         "\"description\":\"Search the native C11 CodeGraph mmap CSR index (.zaiq/graph.idx) for symbol definitions (path:L1-L2, fan-in, outgoing calls).\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -195,7 +198,7 @@ void tools_schema_json_full(Buf *out, bool include_goal_tools,
             "},\"required\":[\"action\"]}}}"
         );
     }
-    if (!read_only) {
+    if (!read_only && include_odd) {
         buf_append_str(out,
             ",{\"type\":\"function\",\"function\":{\"name\":\"odd_log\","
             "\"description\":\"Append a timestamped log entry under ## Log in an ODD markdown file atomically.\","
@@ -282,6 +285,15 @@ void tools_schema_json_full(Buf *out, bool include_goal_tools,
         );
     }
     buf_append_ch(out, ']');
+}
+
+void tools_schema_json_full(Buf *out, bool include_goal_tools,
+                            bool include_subagents, bool include_skills,
+                            bool include_mcp, bool include_rlm,
+                            bool read_only) {
+    tools_schema_json_v2(out, include_goal_tools, include_subagents,
+                         include_skills, include_mcp, include_rlm,
+                         true, read_only);
 }
 
 void tools_schema_json_ext(Buf *out, bool include_goal_tools,

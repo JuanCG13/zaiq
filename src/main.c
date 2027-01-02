@@ -68,6 +68,15 @@ static const char *DEFAULT_SYSTEM =
     "- Record durable milestones in the repo ODD file using odd_log or write_atomic.\n"
     "- Prefer read_range over reading huge files whole.";
 
+static const char *DEFAULT_SYSTEM_FAST =
+    "You are a concise, disciplined coding agent running inside the C11 ZaiQ harness.\n"
+    "Rules:\n"
+    "- Memory is pointer-indexed: do not ask for dumps. Use mem_find / mem_get(id) for details.\n"
+    "- Large tool outputs are externalized to B<id>; use blob_get(id, offset, max_bytes) to inspect slices.\n"
+    "- Record key decisions, bug root causes, and discoveries with mem_put (pin invariants).\n"
+    "- Prefer read_range over reading huge files whole.\n"
+    "- Never create untracked workflow notes or modify unrelated repository files.";
+
 #define OPENAI_DEFAULT_MODEL         "gpt-5"
 #define OPENAI_DEFAULT_URL           "https://api.openai.com/v1/chat/completions"
 #define OPENROUTER_DEFAULT_MODEL     "deepseek/deepseek-v4.1-flash-1214"
@@ -427,6 +436,8 @@ typedef struct {
     const char  *session_id;
     const char  *image_path;
     const char  *odd_path;
+    OddMode      odd_mode;
+    bool         odd_mode_explicit;
     const char  *prompt;
     const char  *verify_cmd;
     size_t       max_ctx;
@@ -438,6 +449,7 @@ typedef struct {
     int          max_iters;
     int          max_retries;
     int          timeout_sec;
+    int          max_wall_sec;
     bool         resume;
     bool         thinking;
     bool         verbose;
@@ -473,6 +485,9 @@ typedef struct {
     uint64_t     total_in_tok;
     uint64_t     total_out_tok;
     uint32_t     goal_iters;
+    uint64_t     goal_t0_ns;
+    bool         wall_warn_65;
+    bool         wall_warn_85;
     bool         thinking;
     bool         dirty_session;
     bool         recovered_interrupted;
@@ -550,6 +565,16 @@ static bool bin_in_path(const char *bin) {
     return false;
 }
 
+static int parse_nonneg_int_clamped(const char *s, int max_val) {
+    if (!s || !s[0]) return 0;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || v <= 0) return (v > 0 && errno == ERANGE) ? max_val : 0;
+    if (v > (long long)max_val) return max_val;
+    return (int)v;
+}
+
 static void opts_init(CliOpts *o) {
     memset(o, 0, sizeof(*o));
     const char *env_prov = getenv("ZAIQ_PROVIDER");
@@ -610,6 +635,8 @@ static void opts_init(CliOpts *o) {
     o->max_iters   = 25;
     o->max_retries = 4;
     o->timeout_sec = 120;
+    const char *env_wall = getenv("ZAIQ_MAX_WALL_SEC");
+    o->max_wall_sec = parse_nonneg_int_clamped(env_wall, 86400 * 7);
 }
 
 static void opts_finalize(CliOpts *o) {
@@ -795,6 +822,7 @@ static void print_usage(void) {
         "  --session <id>          Multi-chat session ID (.zaiq/sessions/<id>.jsonl)\n"
         "  --image <path>          Attach local image to initial prompt\n"
         "  --odd <path>            Active ODD feature markdown file\n"
+        "  --odd-mode <mode>       ODD workflow mode: auto|fast|strict\n"
         "  --resume                Load prior session.jsonl (after latest roll)\n"
         "  --thinking              Request and expand model reasoning blocks\n"
         "  --max-ctx <tokens>      Context cap (hard-clamped <= 131072)\n"
@@ -804,6 +832,7 @@ static void print_usage(void) {
         "  --max-tokens <N>        Cumulative in+out token budget (0 = unlimited)\n"
         "  --max-steps <N>         Max tool-call steps per prompt/iter (default: 0 = unlimited)\n"
         "  --max-iters <N>         Max goal iterations (default: 25, 0 = unlimited)\n"
+        "  --max-wall <sec>        Total goal wall-clock budget for pacing/deadline awareness (0 = unlimited)\n"
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
         "  --rlm                   Enable persistent Python RLM workbench (rlm_exec + rlm.spawn/map)\n"
@@ -831,8 +860,10 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     codex_init(&rt->codex);
     browser_session_init(&rt->browser);
     rlm_init(&rt->rlm);
-    rt->rlm_mode = opts->rlm_mode && !opts->read_only;
-    rt->rlm_verify = opts->rlm_verify_explicit ? opts->rlm_verify : rt->rlm_mode;
+    char py_probe[4096];
+    bool has_py3 = core_resolve_exec("python3", py_probe, sizeof(py_probe));
+    rt->rlm_mode = opts->rlm_mode && !opts->read_only && has_py3;
+    rt->rlm_verify = opts->rlm_verify_explicit ? opts->rlm_verify : (opts->rlm_mode && !opts->read_only);
     rt->harness_ro = refine_is_frozen(opts->harness_ro, opts->read_only);
     rt->provider = opts->provider;
     if (opts->url && opts->url[0]) {
@@ -869,6 +900,9 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     rt->has_gstore = store_open_global(&rt->gstore, rt->ext.home_dir);
     (void)store_detect_project_id(rt->ui.cwd, rt->project_id, sizeof(rt->project_id));
     (void)odd_load_in_repo(&rt->odd, opts->dir, rt->ui.cwd);
+    if (opts->odd_mode_explicit) {
+        rt->odd.mode = opts->odd_mode;
+    }
     if (opts->odd_path && opts->odd_path[0]) {
         (void)odd_attach_doc_in_repo(&rt->odd, rt->ui.cwd, opts->odd_path, NULL, 0);
     } else if (!rt->odd_buf[0] && rt->odd.doc_path[0]) {
@@ -2403,10 +2437,11 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
                                             rt->key_env_buf, rt->key_env_explicit,
                                             api_key_buf, sizeof(api_key_buf), NULL, 0);
     const char *api_key = has_key ? api_key_buf : NULL;
+    bool include_odd = (rt->odd.mode != ODD_MODE_FAST || rt->odd_buf[0] != '\0');
     Buf sys_buf;
     buf_init(&sys_buf);
-    buf_append_str(&sys_buf, DEFAULT_SYSTEM);
-    odd_build_prompt_block(&rt->odd, &sys_buf);
+    buf_append_str(&sys_buf, include_odd ? DEFAULT_SYSTEM : DEFAULT_SYSTEM_FAST);
+    if (include_odd) odd_build_prompt_block(&rt->odd, &sys_buf);
     if (rt->rlm_mode && !opts->read_only) rlm_append_system_block(&sys_buf, opts->read_only);
     {
         Buf hctx;
@@ -2418,16 +2453,17 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
     }
     ext_append_system_block(&rt->ext, &rt->calib, false, &sys_buf);
     mcp_append_system_block(&rt->mcp, false, &sys_buf);
-    const char *sys_text = sys_buf.data ? sys_buf.data : DEFAULT_SYSTEM;
+    const char *sys_text = sys_buf.data ? sys_buf.data : (include_odd ? DEFAULT_SYSTEM : DEFAULT_SYSTEM_FAST);
 
     Buf tools_json;
     buf_init(&tools_json);
-    tools_schema_json_full(&tools_json, goal_mode,
-                           !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
-                           rt->ext.skill_len > 0,
-                           mcp_active_server_count(&rt->mcp, false) > 0,
-                           rt->rlm_mode && !opts->read_only,
-                           opts->read_only);
+    tools_schema_json_v2(&tools_json, goal_mode,
+                         !opts->read_only && subagent_current_depth() < SUBAGENT_MAX_DEPTH,
+                         rt->ext.skill_len > 0,
+                         mcp_active_server_count(&rt->mcp, false) > 0,
+                         rt->rlm_mode && !opts->read_only,
+                         include_odd,
+                         opts->read_only);
 
     uint64_t last_tc_hash = 0;
     int tc_repeat = 0;
@@ -2445,6 +2481,56 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
         if (opts->max_tokens > 0 && (rt->total_in_tok + rt->total_out_tok) >= opts->max_tokens) {
             outcome = PROMPT_BUDGET;
             break;
+        }
+
+        bool force_final_text = (!goal_mode && opts->max_steps > 0 && step + 1 == opts->max_steps && step > 0);
+        if (force_final_text) {
+            const char *fnudge =
+                "[ZAIQ FINAL STEP] Tool budget reached. Do NOT call any tools; output your concise final answer "
+                "(or exact VERDICT: PASS / VERDICT: FAIL line) directly now.";
+            rt_push_turn(rt, TURN_USER, fnudge, "[ZAIQ] final synthesis step", false, 0, NULL, NULL, NULL);
+        }
+
+        if (goal_mode && (step == 12 || step == 22 || step == 32)) {
+            uint64_t el_s = (now_mono_ns() - (rt->goal_t0_ns ? rt->goal_t0_ns : turn_t0)) / 1000000000ULL;
+            char pmsg[320];
+            if (step == 12) {
+                snprintf(pmsg, sizeof(pmsg),
+                         "[ZAIQ PACE] Step 12 (%llus elapsed). Focus on writing the exact required output file(s) now, "
+                         "run one concise verification check, and call goal_done(summary) once passing—avoid rabbit holes or unnecessary rewrites.",
+                         (unsigned long long)el_s);
+            } else if (step == 22) {
+                snprintf(pmsg, sizeof(pmsg),
+                         "[ZAIQ PACE] Step 22 (%llus elapsed). Finalize and write your best verified solution to the required output path(s) NOW, "
+                         "run one quick end-to-end check, and call goal_done(summary).",
+                         (unsigned long long)el_s);
+            } else {
+                snprintf(pmsg, sizeof(pmsg),
+                         "[ZAIQ PACE] Step 32 (%llus elapsed). Stop open-ended exploration: materialize your best candidate solution to the required output path(s) immediately, verify, and call goal_done(summary).",
+                         (unsigned long long)el_s);
+            }
+            rt_push_turn(rt, TURN_USER, pmsg, "[ZAIQ] pace checkpoint", false, 0, NULL, NULL, NULL);
+        }
+        if (goal_mode && opts->max_wall_sec > 0 && rt->goal_t0_ns > 0) {
+            uint64_t el_s = (now_mono_ns() - rt->goal_t0_ns) / 1000000000ULL;
+            uint64_t lim_s = (uint64_t)opts->max_wall_sec;
+            uint64_t rem_s = (el_s < lim_s) ? (lim_s - el_s) : 0ULL;
+            if (!rt->wall_warn_85 && el_s * 100ULL >= lim_s * 85ULL) {
+                rt->wall_warn_85 = true;
+                rt->wall_warn_65 = true;
+                char wmsg[320];
+                snprintf(wmsg, sizeof(wmsg),
+                         "[ZAIQ PACE] URGENT: %llus/%llus wall-clock elapsed (~%llus left). Write your best candidate output to the target path(s) IMMEDIATELY, run one fast sanity check, and call goal_done(summary) before timeout.",
+                         (unsigned long long)el_s, (unsigned long long)lim_s, (unsigned long long)rem_s);
+                rt_push_turn(rt, TURN_USER, wmsg, "[ZAIQ] wall 85% urgent", false, 0, NULL, NULL, NULL);
+            } else if (!rt->wall_warn_65 && el_s * 100ULL >= lim_s * 65ULL) {
+                rt->wall_warn_65 = true;
+                char wmsg[320];
+                snprintf(wmsg, sizeof(wmsg),
+                         "[ZAIQ PACE] Wall-clock notice: %llus/%llus elapsed (~%llus left). Converge on writing the required output file(s) and verifying end-to-end.",
+                         (unsigned long long)el_s, (unsigned long long)lim_s, (unsigned long long)rem_s);
+                rt_push_turn(rt, TURN_USER, wmsg, "[ZAIQ] wall 65% notice", false, 0, NULL, NULL, NULL);
+            }
         }
 
         Buf msgs_json, req_body;
@@ -2578,12 +2664,13 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
         buf_append(&req_body, msgs_json.data, msgs_json.len);
         buf_append_str(&req_body, ",\"tools\":");
         buf_append(&req_body, tools_json.data, tools_json.len);
+        const char *tc_mode = force_final_text ? "none" : "auto";
         if (rt->provider == PROVIDER_OPENAI) {
-            buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_completion_tokens\":%zu",
-                         rt->cfg.reserve_out_tokens);
+            buf_append_f(&req_body, ",\"tool_choice\":\"%s\",\"max_completion_tokens\":%zu",
+                         tc_mode, rt->cfg.reserve_out_tokens);
         } else {
-            buf_append_f(&req_body, ",\"tool_choice\":\"auto\",\"max_tokens\":%zu",
-                         rt->cfg.reserve_out_tokens);
+            buf_append_f(&req_body, ",\"tool_choice\":\"%s\",\"max_tokens\":%zu",
+                         tc_mode, rt->cfg.reserve_out_tokens);
         }
         if (rt->thinking && rt->provider == PROVIDER_OPENROUTER) {
             buf_append_str(&req_body, ",\"include_reasoning\":true");
@@ -2699,6 +2786,12 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             fprintf(stderr, "[zaiq] llm=%llums in=%lld out=%lld finish=%s tool_calls=%zu\n",
                     (unsigned long long)dt_ms, (long long)ptok, (long long)ctok,
                     finish_reason[0] ? finish_reason : "-", n_tc);
+        } else if (!rt->ui.tty_err && goal_mode) {
+            fprintf(stderr, "[zaiq] iter=%u step=%d in=%lld out=%lld tot_tok=%llu tc=%zu dt=%llums\n",
+                    rt->goal_iters, step + 1, (long long)ptok, (long long)ctok,
+                    (unsigned long long)(rt->total_in_tok + rt->total_out_tok),
+                    n_tc, (unsigned long long)dt_ms);
+            fflush(stderr);
         }
 
         /* Show reasoning block if returned by the provider (never stored in <=5K workmem). */
@@ -3262,31 +3355,57 @@ static bool run_odd_verifier(RuntimeState *rt, const CliOpts *opts, Buf *report_
     return passed;
 }
 
+typedef enum {
+    RLM_VERIFY_FAIL = 0,
+    RLM_VERIFY_PASS = 1,
+    RLM_VERIFY_SKIPPED_WALL = 2
+} RlmVerifyStatus;
+
 /* Blind --ro adversarial verifier gate for --rlm goal runs (prevents premature FINAL/goal_done). */
-static bool run_rlm_verifier(RuntimeState *rt, const CliOpts *opts,
-                             const char *claimed_summary, Buf *report_out) {
+static RlmVerifyStatus run_rlm_verifier(RuntimeState *rt, const CliOpts *opts,
+                                        const char *full_objective,
+                                        const char *claimed_summary, Buf *report_out) {
     if (report_out) buf_clear(report_out);
     if (subagent_current_depth() >= SUBAGENT_MAX_DEPTH) {
         if (report_out) buf_append_str(report_out, "error: max subagent depth reached for RLM verifier");
-        return false;
+        return RLM_VERIFY_FAIL;
     }
+    const char *obj_txt = (full_objective && full_objective[0]) ? full_objective : rt->objective;
     SubagentSpec sp;
     memset(&sp, 0, sizeof(sp));
     snprintf(sp.name, sizeof(sp.name), "rlm-verifier");
     sp.read_only = true;
     snprintf(sp.prompt, sizeof(sp.prompt),
-             "Blind READ-ONLY adversarial verifier. Independently verify whether the workspace actually satisfies "
+             "Blind READ-ONLY adversarial verifier. Independently check whether the workspace satisfies "
              "every requirement of the objective below—never trust the summary blindly.\n"
-             "Objective: %.1200s\n"
-             "Claimed summary: %.1200s\n"
-             "Inspect files/artifacts/memories using read-only tools, check edge cases and missing outputs, "
-             "and end your final line with EXACTLY 'VERDICT: PASS' or 'VERDICT: FAIL: <concrete blockers>'.",
-             rt->objective, (claimed_summary && claimed_summary[0]) ? claimed_summary : "(none)");
+             "IMPORTANT: You are in READ-ONLY mode (shell_exec/rlm_exec are intentionally disabled) with a tight budget (<= 8 tool calls). "
+             "Be fast and surgical: inspect ONLY the required output files, exact paths mentioned in the objective/summary, code logic, formats, and key edge cases via "
+             "read_range/mem_find/mem_get/blob_get/graph_find/graph_map—do NOT waste calls searching for nonexistent tools or reading huge raw input files. "
+             "Do NOT fail merely because you cannot run shell commands or list directories. Fail ONLY on a concrete missing/wrong output file, wrong format/value, syntax/logic bug, or unmet requirement.\n\n"
+             "Objective:\n%.2200s\n\n"
+             "Claimed summary:\n%.650s\n\n"
+             "End your final line with EXACTLY 'VERDICT: PASS' or 'VERDICT: FAIL: <concrete blockers>'.",
+             obj_txt, (claimed_summary && claimed_summary[0]) ? claimed_summary : "(none)");
 
     SubagentCfg scfg;
-    int sto = opts->timeout_explicit ? (opts->timeout_sec == 0 ? -1 : opts->timeout_sec)
-                                     : SUBAGENT_DEFAULT_TIMEOUT;
+    int sto = opts->timeout_explicit ? (opts->timeout_sec == 0 ? 90 : opts->timeout_sec)
+                                     : 90;
+    if (sto <= 0 || sto > 90) sto = 90;
+    if (opts->max_wall_sec > 0 && rt->goal_t0_ns > 0) {
+        uint64_t el_s = (now_mono_ns() - rt->goal_t0_ns) / 1000000000ULL;
+        int rem_s = (el_s < (uint64_t)opts->max_wall_sec) ? (int)((uint64_t)opts->max_wall_sec - el_s) : 0;
+        if (rem_s < 25) {
+            fprintf(stderr, "[zaiq goal] skipping blind verifier (%ds wall budget remaining; omitting goal_verified)\n", rem_s);
+            return RLM_VERIFY_SKIPPED_WALL;
+        }
+        int cap_sto = rem_s - 10;
+        if (cap_sto < 20) cap_sto = 20;
+        if (sto > cap_sto) sto = cap_sto;
+    }
     build_subagent_cfg(rt, opts, sto, &scfg);
+    scfg.max_steps = 9;
+    scfg.reserve_out = (opts->reserve_out > 0 && opts->reserve_out < 4096u) ? opts->reserve_out : 4096u;
+    scfg.odd_mode = "fast";
     SubagentResult sres;
     subagent_results_init(&sres, 1u);
     SubagentUiState su = { .ui = &rt->ui, .frame = 0u };
@@ -3300,13 +3419,16 @@ static bool run_rlm_verifier(RuntimeState *rt, const CliOpts *opts,
             buf_append_str(report_out, sres.err[0] ? sres.err : (berr[0] ? berr : "RLM verifier subagent failed"));
         }
         subagent_results_free(&sres, 1u);
-        return false;
+        return RLM_VERIFY_FAIL;
     }
     const char *txt = sres.output.data ? sres.output.data : "";
-    if (report_out) buf_append(report_out, txt, sres.output.len);
+    if (report_out) {
+        if (sres.output.len > 0) buf_append(report_out, txt, sres.output.len);
+        else buf_append_str(report_out, "RLM verifier produced empty output (no verdict)");
+    }
     bool passed = odd_verdict_is_pass(txt, sres.output.len);
     subagent_results_free(&sres, 1u);
-    return passed;
+    return passed ? RLM_VERIFY_PASS : RLM_VERIFY_FAIL;
 }
 
 static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *objective) {
@@ -3314,13 +3436,17 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
     if (objective && objective[0]) {
         copy_single_line_utf8(rt->objective, sizeof(rt->objective), objective, strlen(objective));
     }
-    if (!rt->objective[0]) {
+    const char *full_obj = (objective && objective[0]) ? objective : rt->objective;
+    if (!full_obj[0]) {
         fprintf(stderr, "error: goal requires an objective\n");
         return 2;
     }
 
-    fprintf(stderr, "[zaiq goal] start max_iters=%d max_tokens=%llu verify=%s odd=%s\n",
-            opts->max_iters, (unsigned long long)opts->max_tokens,
+    rt->goal_t0_ns = now_mono_ns();
+    rt->wall_warn_65 = false;
+    rt->wall_warn_85 = false;
+    fprintf(stderr, "[zaiq goal] start max_iters=%d max_tokens=%llu max_wall=%d verify=%s odd=%s\n",
+            opts->max_iters, (unsigned long long)opts->max_tokens, opts->max_wall_sec,
             opts->verify_cmd ? opts->verify_cmd : "-",
             rt->odd_buf[0] ? rt->odd_buf : "-");
 
@@ -3356,11 +3482,21 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
         buf_init(&prompt);
         buf_init(&sig_text);
         buf_init(&last_msg);
-        buf_append_f(&prompt,
-                     "[GOAL ITER %u] Objective: %s\n"
-                     "Work strictly toward completion using pointer memories (mem_find/mem_get/mem_put) "
-                     "and repo ODD docs. Call goal_done(summary) once verified, or goal_blocked(reason) if stuck.",
-                     rt->goal_iters, rt->objective);
+        if (!rt->odd_buf[0] && rt->odd.mode == ODD_MODE_FAST) {
+            buf_append_f(&prompt,
+                         "[GOAL ITER %u] Objective:\n%s\n\n"
+                         "Keep thinking concise and action-oriented. Batch related shell checks; when rlm_exec is available, "
+                         "keep parsed files, binary buffers, and test suites in persistent Python variables instead of repeating "
+                         "one-shot python heredocs. Verify every requirement and edge case directly, then immediately stop tinkering "
+                         "and call goal_done(summary) (or FINAL(summary) in rlm_exec) listing exact output/modified file paths and observed verification results. Call goal_blocked(reason) only if impossible.",
+                         rt->goal_iters, full_obj);
+        } else {
+            buf_append_f(&prompt,
+                         "[GOAL ITER %u] Objective:\n%s\n\n"
+                         "Work strictly toward completion using pointer memories (mem_find/mem_get/mem_put) "
+                         "and repo ODD docs. Call goal_done(summary) once verified, or goal_blocked(reason) if stuck.",
+                         rt->goal_iters, full_obj);
+        }
         if (feedback.len > 0) {
             buf_append_f(&prompt, "\n\nPrevious feedback:\n%s", feedback.data);
             buf_clear(&feedback);
@@ -3431,13 +3567,14 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
                 buf_free(&ov_out);
             }
             /* Blind --ro RLM verifier gate when --rlm-verify is active (S49, fail-closed at max depth). */
+            bool goal_verified = true;
             if (!opts->read_only && rt->rlm_verify) {
                 Buf rv_out;
                 buf_init(&rv_out);
                 fprintf(stderr, "[zaiq goal] RLM verifier gate — running blind --ro verifier\n");
-                bool rv_pass = run_rlm_verifier(rt, opts,
-                                                sig_text.data && sig_text.data[0] ? sig_text.data : "",
-                                                &rv_out);
+                RlmVerifyStatus rv_st = run_rlm_verifier(rt, opts, full_obj,
+                                                         sig_text.data && sig_text.data[0] ? sig_text.data : "",
+                                                         &rv_out);
                 if (g_cancel) {
                     fprintf(stderr, "\n[zaiq goal] cancelled during RLM verifier\n");
                     buf_free(&rv_out);
@@ -3446,21 +3583,31 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
                     rc = 130;
                     break;
                 }
-                if (!rv_pass) {
-                    fprintf(stderr, "[zaiq goal] RLM verifier FAILED; continuing loop\n");
+                if (rv_st == RLM_VERIFY_FAIL) {
+                    char rprev[180];
+                    copy_single_line_utf8(rprev, sizeof(rprev),
+                                          rv_out.data ? rv_out.data : "", rv_out.len);
+                    fprintf(stderr, "[zaiq goal] RLM verifier FAILED; continuing loop (%s)\n",
+                            rprev[0] ? rprev : "no details");
                     buf_append_f(&feedback, "goal_done REJECTED — RLM blind --ro verifier reported blockers:\n%s",
-                                 rv_out.data ? rv_out.data : "(no details)");
-                    rt_roll(rt, rt->goal_iters, "[ITER] RLM verifier blockers");
+                                 (rv_out.data && rv_out.data[0]) ? rv_out.data : "(no details)");
+                    (void)rt_roll_keep_recent(rt, rt->goal_iters, "[ITER] RLM verifier blockers", 4u, NULL, true);
                     buf_free(&rv_out);
                     buf_free(&sig_text);
                     buf_free(&last_msg);
                     continue;
                 }
+                if (rv_st == RLM_VERIFY_SKIPPED_WALL) {
+                    /* S50-B7: Never emit goal_verified into session.jsonl when blind verifier was skipped. */
+                    goal_verified = false;
+                }
                 buf_free(&rv_out);
             }
             const char *sum = sig_text.data && sig_text.data[0] ? sig_text.data : "completed";
             printf("[GOAL DONE] %s\n", sum);
-            (void)session_append_goal_verified(&rt->sess, rt->goal_iters, sum);
+            if (goal_verified) {
+                (void)session_append_goal_verified(&rt->sess, rt->goal_iters, sum);
+            }
             if (rt->odd_buf[0]) {
                 Buf loge;
                 buf_init(&loge);
@@ -3530,7 +3677,12 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
             strcpy(snippet, "step window exhausted");
         }
         snprintf(rsum, sizeof(rsum), "[ITER %u] %s", rt->goal_iters, snippet);
-        rt_roll(rt, rt->goal_iters, rsum);
+        (void)rt_roll_keep_recent(rt, rt->goal_iters, rsum, 4u, NULL, true);
+        if (out == PROMPT_OK) {
+            buf_append_str(&feedback,
+                           "Previous iteration ended with a text reply instead of calling goal_done(summary) or goal_blocked(reason). "
+                           "Run direct verification checks to confirm every requirement is satisfied, then call goal_done(summary).");
+        }
         /* Carry any queued steer messages into the next iteration's feedback AFTER rolling. */
         (void)drain_steer_to_feedback(rt, &feedback);
         buf_free(&sig_text);
@@ -3578,6 +3730,15 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     }
     if (strcmp(a, "--image") == 0 && *i + 1 < argc)      { opts->image_path = argv[++(*i)]; return true; }
     if (strcmp(a, "--odd") == 0 && *i + 1 < argc)        { opts->odd_path = argv[++(*i)]; return true; }
+    if (strcmp(a, "--odd-mode") == 0 && *i + 1 < argc) {
+        const char *om = argv[++(*i)];
+        if (!odd_mode_from_str(om, &opts->odd_mode)) {
+            fprintf(stderr, "error: invalid --odd-mode '%s' (use auto|fast|strict)\n", om);
+            exit(2);
+        }
+        opts->odd_mode_explicit = true;
+        return true;
+    }
     if (strcmp(a, "--verify-cmd") == 0 && *i + 1 < argc) { opts->verify_cmd = argv[++(*i)]; return true; }
     if (strcmp(a, "--max-ctx") == 0 && *i + 1 < argc)    { opts->max_ctx = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
     if (strcmp(a, "--max-workmem") == 0 && *i + 1 < argc){ opts->max_workmem = (size_t)strtoull(argv[++(*i)], NULL, 10); return true; }
@@ -3586,6 +3747,7 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--max-tokens") == 0 && *i + 1 < argc) { opts->max_tokens = strtoull(argv[++(*i)], NULL, 10); return true; }
     if (strcmp(a, "--max-steps") == 0 && *i + 1 < argc)  { opts->max_steps = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--max-iters") == 0 && *i + 1 < argc)  { opts->max_iters = atoi(argv[++(*i)]); return true; }
+    if (strcmp(a, "--max-wall") == 0 && *i + 1 < argc)   { opts->max_wall_sec = parse_nonneg_int_clamped(argv[++(*i)], 86400 * 7); return true; }
     if (strcmp(a, "--max-retries") == 0 && *i + 1 < argc){ opts->max_retries = atoi(argv[++(*i)]); return true; }
     if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); opts->timeout_explicit = true; return true; }
     if (strcmp(a, "--ro") == 0 || strcmp(a, "--read-only") == 0) { opts->read_only = true; return true; }
@@ -7985,10 +8147,10 @@ static bool refine_llm_propose(const CliOpts *opts, const char *home_dir,
         "You are ZaiQ's Continual Harness Optimizer. Given verified failure traces from DISJOINT training tasks "
         "and the current mutable harness state H, propose ONE minimal, general, non-overfitted update (<=150 tokens) "
         "that fixes a recurring root cause without touching immutable core safety rules. "
-        "Return ONLY one valid JSON object matching one of these exact schemas:\n"
-        "1) {\"kind\":\"playbook\",\"slug\":\"lowercase-slug\",\"keywords\":\"k1,k2,k3\",\"body\":\"<=150 tok concise rule\",\"rationale\":\"why\"}\n"
-        "2) {\"kind\":\"pattern\",\"domain\":\"shell|python|build|git\",\"pattern\":\"trigger keywords\",\"cause\":\"root cause\",\"remedy\":\"concrete fix\",\"rationale\":\"why\"}\n"
-        "3) {\"kind\":\"template\",\"name\":\"short_name\",\"domain\":\"rlm\",\"keywords\":\"k1,k2\",\"snippet\":\"compact python RLM recipe\",\"rationale\":\"why\"}";
+        "Return ONLY one compact valid JSON object (keep body or pattern+cause+remedy combined <= 90 words / <= 500 chars) matching one of these exact schemas:\n"
+        "1) {\"kind\":\"playbook\",\"slug\":\"lowercase-slug\",\"keywords\":\"k1,k2,k3\",\"body\":\"<=90 words concise actionable rule\",\"rationale\":\"1 short sentence\"}\n"
+        "2) {\"kind\":\"pattern\",\"domain\":\"shell|python|build|git\",\"pattern\":\"2-5 trigger words\",\"cause\":\"<=25 words root cause\",\"remedy\":\"<=40 words concrete fix\",\"rationale\":\"1 short sentence\"}\n"
+        "3) {\"kind\":\"template\",\"name\":\"short_name\",\"domain\":\"rlm\",\"keywords\":\"k1,k2\",\"snippet\":\"<=400 char compact python RLM recipe\",\"rationale\":\"1 short sentence\"}";
 
     Buf user_msg, req_body;
     buf_init(&user_msg);
@@ -8001,7 +8163,7 @@ static bool refine_llm_propose(const CliOpts *opts, const char *home_dir,
 
     buf_append_str(&req_body, "{\"model\":");
     buf_append_json_str(&req_body, opts->model, strlen(opts->model));
-    buf_append_str(&req_body, ",\"temperature\":0.2,\"max_tokens\":512,\"messages\":[{\"role\":\"system\",\"content\":");
+    buf_append_str(&req_body, ",\"temperature\":0.2,\"max_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":");
     buf_append_json_str(&req_body, sys_prompt, strlen(sys_prompt));
     buf_append_str(&req_body, "},{\"role\":\"user\",\"content\":");
     buf_append_json_str(&req_body, user_msg.data, user_msg.len);
