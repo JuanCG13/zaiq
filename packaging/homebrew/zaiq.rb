@@ -1,5 +1,5 @@
 cask "zaiq" do
-  version "1.12.0"
+  version "1.13.0"
   sha256 :no_check # Replace with release SHA256SUMS.txt digest for ZaiQ-v#{version}-universal.dmg when publishing tap
 
   url "https://github.com/JuanCG13/zaiq/releases/download/v#{version}/ZaiQ-v#{version}-universal.dmg"

@@ -16,13 +16,14 @@
 
 ---
 
-**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native Obsidian Precision Multi-Project Desktop App (~1.03 MB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and runs a native **Obsidian Precision Multi-Project Command Center (`zaiq app`)** using thin OS WebViews (`~55 KB` `WKWebView` on macOS, `~19 KB` `dlopen` WebKitGTK on Linux, zero Electron) with multi-folder workspaces, collapsible chat groups, `#tags`, non-destructive chat merging, live structured execution timelines, and 1-click project import from **Claude Code**, **OpenAI Codex**, and **Antigravity**.
+**ZaiQ** (*from the InzaiQ philosophy: Innovation, Intelligence, Quality*) is an all-in-one **pure C11 agent harness & native Obsidian Precision Multi-Project Desktop App (~1.1 MB stripped, 0 external runtime deps)** that compiles in under two seconds. Instead of letting context drift until an expensive LLM summarizes itself—or burning hundreds of megabytes of RAM on Electron/Node/Python wrappers—ZaiQ keeps durable state in **`mmap` + `pread` O(1) pointer indexes + inverted trigram sidecars (`mem.tri`)** (both per-project `.zaiq/` and global `~/.zaiq/global_mem/`), hard-caps every turn at **≤128K tokens**, deterministically rolls working memory down to **≤5K tokens in ~47–71 µs**, ships a native **C11 Recursive Language Model (RLM) runtime + adaptive blind `--ro` verifier (`--rlm-verify=always|auto|off`)** and **validation-gated continual harness learning (`/refine`, `/eval`, `ZAIQ_HARNESS_RO=1`)** that boost any connected model, searches multi-million-symbol monorepos and multi-million-record memory vaults in **microseconds** via native **C11 inverted trigram indexes**, schedules **zero-idle OS crons**, looks up live library docs via **Context7 + zero-key `/llms.txt` fallback**, and runs a native **Obsidian Precision Multi-Project Command Center (`zaiq app`)** using thin OS WebViews (`~55 KB` `WKWebView` on macOS, `~19 KB` `dlopen` WebKitGTK on Linux, zero Electron) with drag-and-drop multi-folder workspaces, collapsible chat groups, `#tags`, non-destructive chat merging, live structured execution timelines, and 1-click project import from **Claude Code**, **OpenAI Codex**, and **Antigravity**.
 
-### By the Numbers (`v1.12.0`)
+### By the Numbers (`v1.13.0`)
 
 | Metric | Measured Result | Why It Matters |
 | :--- | :--- | :--- |
-| **Binary size (all-in-one)** | **~1.03 MB** stripped (`0` external deps) | CLI + Multi-Project Desktop HTTP/SSE + Trigram CodeGraph & Memory + Micro-Browser + Crons + Global Vault |
+| **Binary size (all-in-one)** | **~1.1 MB** stripped (`0` external deps) | CLI + Multi-Project Desktop HTTP/SSE + RLM & `/refine` + Trigram CodeGraph & Memory + Micro-Browser + Crons + Global Vault |
+| **Terminal-Bench 2.1 (Harbor `0.32+`)** | **`26/40` (`65.0%`) first-shot · `28/40` (`70.0%`) recheck · `4/4` (`100%`) Systems/Security** | Contamination-free held-out eval on 1× L4 (`Qwen4-35B-A3B`) with ZaiQ-RLM + frozen `H*` (`ZAIQ_HARNESS_RO=1`) + `33` verified SFT trajectories exported |
 | **Resident memory (RSS)** | **~2.0 MB** idle (`-100 KB` anon heap drift over `260K` soak ops) | ~30–100× lighter than Electron/Node/Python agent apps; zero leaks under ASan/LSan |
 | **50-Year Global Vault (`2,000,000` records)** | **`mem_find` `1.47 µs` (10K) · `7 µs` miss / `112 µs` hit / `847 µs` proj (2M)** | **`mem.tri` LSM trigram sidecar (`17,912×` faster global miss at 2M, `0` parity errors)** + flat `O(1)` put (`3 µs`) & `2 µs` pread get across `200` projects |
 | **Linux Kernel CodeGraph v2 (Trigram)** | **`66,338` files · `2.49M` syms · `31.2M` trigram postings -> `60 µs` p50 find** | **`958×` faster** than linear scan (`57.5 ms -> 60 µs`), `0 µs` miss, `0` parity errors vs brute-force; also `kubernetes` (`49 µs`) & `vscode` (`43 µs`) |
@@ -39,16 +40,17 @@
 
 ## How ZaiQ Compares to Modern Agent Harnesses
 
-Modern coding agents optimize for different constraints. The table below compares **ZaiQ v1.12.0** honestly against the leading open-source and vendor CLIs based on their published architectures:
+Modern coding agents optimize for different constraints. The table below compares **ZaiQ v1.13.0** honestly against the leading open-source and vendor CLIs based on their published architectures:
 
-| Capability | **ZaiQ (`v1.12.0`)** | **Claude Code** | **OpenAI Codex CLI** | **Pi (`pi-coding-agent`)** | **OpenCode** | **Gemini CLI** |
+| Capability | **ZaiQ (`v1.13.0`)** | **Claude Code** | **OpenAI Codex CLI** | **Pi (`pi-coding-agent`)** | **OpenCode** | **Gemini CLI** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Runtime & Binary** | **~959 KB pure C11** (`0` runtime deps; static musl Linux / native macOS) | TypeScript / Bun standalone (~100+ MB runtime) | Rust (`codex-rs`) native binary + app-server | TypeScript (Node.js / Bun + `pi-tui`) | TypeScript / Bun server + SolidJS TUI / Tauri desktop | TypeScript (Node.js / Bun + React / Ink) |
+| **Runtime & Binary** | **~1.1 MB pure C11** (`0` runtime deps; static musl Linux / native macOS) | TypeScript / Bun standalone (~100+ MB runtime) | Rust (`codex-rs`) native binary + app-server | TypeScript (Node.js / Bun + `pi-tui`) | TypeScript / Bun server + SolidJS TUI / Tauri desktop | TypeScript (Node.js / Bun + React / Ink) |
 | **Idle RAM Footprint** | **~2.0 MB RSS** | ~100–300+ MB | ~20–60 MB | ~50–120 MB | ~100–300 MB (higher with Tauri webview) | ~100–250 MB |
 | **Context Compaction** | **Deterministic `≤5K` tiered roll in `~47–71 µs`** (`0` LLM calls, pinned invariants never evicted) | LLM-based `/compact` summarization | LLM-based compaction / thread roll | LLM-based tree-session compaction | LLM-based compaction | LLM-based `/compress` |
 | **Durable Memory** | **O(1) `mmap` + `pread` + `mem.tri` trigram sidecar** (`2M` records tested: `7 µs` miss / `112 µs` hit, `flock`-safe) | Markdown files (`CLAUDE.md` / auto-memory notes) | `AGENTS.md` + local session rollout files | Tree-structured JSONL sessions + extensions | SQLite (Drizzle) sessions + `AGENTS.md` | `GEMINI.md` + file-based memory |
+| **RLM & Continual Harness** | **Built-in C11 RLM (`rlm_exec`) + adaptive `--ro` verifier + validation-gated `/refine` & `/eval`** (auto-rollback, `ZAIQ_HARNESS_RO=1`) | Manual `CLAUDE.md` edits | Manual `AGENTS.md` edits | Via custom extensions | Manual `AGENTS.md` edits | Manual `GEMINI.md` edits |
 | **Monorepo CodeGraph** | **Built-in C11 incremental v2 trigram CSR (`graph.idx`)** — `60 µs` p50 on Linux kernel (`2.49M` syms) | Shell `grep` / `ripgrep` + optional LSP/MCP | Shell `ripgrep` + optional MCP | 4-tool minimalist core (`read`/`write`/`edit`/`bash`) | Built-in `ripgrep` + optional LSP/MCP | Shell `grep` / `glob` + optional MCP |
-| **Native Desktop App** | **Built-in `zaiq app` (`28.9 KB` gzip Obsidian Precision UI)** over `127.0.0.1:0` HTTP/SSE (`0` Electron) | Separate Electron desktop app / web UI | Separate Codex app / IDE extension | Terminal-first (extensible via RPC/SDK) | Separate Tauri desktop / web client | Terminal-first / IDE companion |
+| **Native Desktop App** | **Built-in `zaiq app` (`42.9 KB` gzip Obsidian Precision UI)** over `127.0.0.1:0` HTTP/SSE (`0` Electron, drag-and-drop, visual-stress verified) | Separate Electron desktop app / web UI | Separate Codex app / IDE extension | Terminal-first (extensible via RPC/SDK) | Separate Tauri desktop / web client | Terminal-first / IDE companion |
 | **Web Search & Browser** | **Built-in zero-key federated C11 search + pure-C11 CDP micro-browser** (Lightpanda / Chrome) | Provider web search tool + MCP | Built-in OpenAI web search (`--search`) | Via extensions / MCP | Provider web search + MCP | Built-in Google Search grounding |
 | **OS Automations / Crons** | **Built-in zero-idle OS crons** (`systemd`/`launchd`/`crontab`, `flock`, auto log rotation) | Cloud / desktop scheduled tasks or external cron | External scheduler / CI / cloud tasks | Via custom extensions or external cron | External scheduler / SDK | External scheduler / headless `-p` |
 | **LLM Providers** | **Multi-provider**: OpenAI, Codex Device Code, OpenRouter, any OpenAI-compatible API, Ollama/vLLM, optional local CLI | Anthropic Claude (API / Claude Max / Bedrock / Vertex) | OpenAI / ChatGPT Codex (plus custom OpenAI-compat providers) | **Multi-provider** (`pi-ai`: OpenAI, Anthropic, Google, Ollama, etc.) | **Multi-provider** (Vercel AI SDK: 75+ providers + local) | Google Gemini (API / Vertex / Google account) |
@@ -67,8 +69,8 @@ Modern coding agents optimize for different constraints. The table below compare
 
 | Dimension | Typical Node / Python Agent CLIs | **ZaiQ (`zaiq`)** |
 | :--- | :--- | :--- |
-| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~1.03 MB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
-| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **38.7 KB gzip** Obsidian Precision Multi-Project Command Center (multi-folder workspaces, chat groups, `#tags`, chat merge, Claude/Codex/Antigravity import, live execution timeline) + `~19–55 KB` native WebView over `127.0.0.1:0` HTTP/1.1 + SSE |
+| **Footprint & startup** | 80–300 MB runtime + Electron/dependency tree | **~1.1 MB pure C11 all-in-one binary**, ~2.0 MB RSS, zero external deps |
+| **Desktop GUI** | 250–600 MB Electron app + separate daemon | **`zaiq app`**: embedded **42.9 KB gzip** Obsidian Precision Multi-Project Command Center (drag-and-drop multi-folder workspaces, project quick-filter, chat groups, `#tags`, chat merge, Claude/Codex/Antigravity import, live execution timeline) + `~19–55 KB` native WebView over `127.0.0.1:0` HTTP/1.1 + SSE |
 | **Memory lookup** | Scans full JSON/Markdown logs or runs a separate DB | **O(1) `mmap` + `mem.tri` trigram sidecar** (`1.47 µs` at 10K · `7 µs` miss / `112 µs` hit at `2M` records, `flock`-safe) |
 | **Codebase navigation** | Repeated blind `grep` calls burning tokens | **Native C11 CodeGraph v2 trigram CSR (`60 µs` on Linux kernel)**: `graph_find`, `graph_refs`, `graph_map` |
 | **Workflow & Automations** | Heavy prompt packs or always-on background daemons | **Native ODD FSM (`< 250` tok)** with auto `--ro` verifier + **zero-idle OS crons (`1.4 ms` tick, 50-yr verified)** |
@@ -118,7 +120,7 @@ Switch backends anytime with `--provider`, `/provider`, or `zaiq auth` — your 
 
 ## Install (Linux, macOS, Windows)
 
-The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% static musl on Linux x86_64/arm64, native Apple Silicon & Intel binaries on macOS — **no compiler required**) in under 2 seconds, and falls back transparently to compiling from source if needed (pass `--from-source` or `--version v1.12.0` to customize).
+The one-line installer downloads a **SHA-256 verified prebuilt binary** (100% static musl on Linux x86_64/arm64, native Apple Silicon & Intel binaries on macOS — **no compiler required**) in under 2 seconds, and falls back transparently to compiling from source if needed (pass `--from-source` or `--version v1.13.0` to customize).
 
 ### Linux (Ubuntu / Debian / Fedora / Arch / Alpine)
 

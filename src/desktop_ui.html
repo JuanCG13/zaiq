@@ -1173,7 +1173,7 @@ button:focus-visible,summary:focus-visible,.chat-item:focus-visible,.proj-item:f
         </svg>
       </div>
       <span class="brand-name">ZaiQ</span>
-      <span class="ver-pill" id="verBadge">v1.12</span>
+      <span class="ver-pill" id="verBadge">v1.13</span>
       <div class="brand-acts">
         <button class="ico-btn" id="btnOpenImport" type="button" title="Import projects from Claude Code, Codex &amp; Antigravity" aria-label="Import projects">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v7.5M5 7.5L8 10.5l3-3M2.5 12.5h11" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -2288,7 +2288,7 @@ function renderFilterStrip(){
 async function loadState(){
   const st=await api("/api/state");
   S.state=st;
-  $("verBadge").textContent="v"+(st.version||"1.12.0");
+  $("verBadge").textContent="v"+(st.version||"1.13.0");
   $("provSel").value=st.provider||"agy";
   $("modelInp").value=st.model||"";
   $("oddSel").value=st.odd_mode||"auto";
