@@ -183,6 +183,18 @@ class TestZaiqHarborAdapter(unittest.TestCase):
         self.assertNotIn("ZAIQ_HARNESS_RO=1", cmd)
         self.assertIn("--max-wall 450", cmd)
 
+        auto_agent = ZaiqAgent(ZaiqAgentOptions(rlm=True, rlm_verify="auto"))
+        auto_cmd = auto_agent.build_run_command("Fast shell task")
+        self.assertIn("--rlm-verify=auto", auto_cmd)
+        with self.assertRaises(ValueError):
+            ZaiqAgent(ZaiqAgentOptions(rlm=True, rlm_verify="bogus"))
+        auto_tel = parse_trial_telemetry(
+            "[zaiq goal] RLM verifier auto-skipped (fast deterministic task: steps=3 mut=2 rlm=0)\n"
+            "[GOAL DONE] ok\n"
+            "[zaiq goal] finish rc=0 iters=1 (tok=4200)\n"
+        )
+        self.assertEqual(auto_tel["verify_auto_skips"], 1)
+
     @unittest.skipUnless(_HAS_HARBOR, "requires Harbor 0.32+ runtime")
     def test_harbor_032_install_configure_run_and_frozen_harness_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:

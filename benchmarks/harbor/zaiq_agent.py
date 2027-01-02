@@ -104,6 +104,7 @@ _RE_FINISH = re.compile(r"\[zaiq goal\] finish rc=(\d+) iters=(\d+) \(tok=(\d+)\
 _RE_DONE = re.compile(r"\[GOAL DONE\]\s*(.*)")
 _RE_BLOCKED = re.compile(r"\[GOAL BLOCKED\]\s*(.*)")
 _RE_VERIFY_FAIL = re.compile(r"goal_done REJECTED|RLM verifier FAILED|ODD verifier FAILED")
+_RE_VERIFY_AUTO_SKIP = re.compile(r"\[zaiq goal\] RLM verifier auto-skipped")
 _RE_RLM_CELL = re.compile(r"\brlm_exec\b|\[zaiq rlm\] cell")
 _RE_SPAWN = re.compile(r"\[SUBAGENT BATCH:|\brlm\.(?:spawn|map)\b")
 
@@ -144,6 +145,20 @@ def validate_local_bin_path(path_str: str) -> str:
     return validate_safe_path(path_str, field_name="local_bin_path")
 
 
+def normalize_rlm_verify(val: bool | str) -> str:
+    """Normalize rlm_verify option to 'always', 'auto', or 'off'."""
+    if isinstance(val, bool):
+        return "always" if val else "off"
+    s = str(val).strip().lower()
+    if s in ("always", "on", "true", "1"):
+        return "always"
+    if s in ("auto", "adaptive"):
+        return "auto"
+    if s in ("off", "none", "false", "0"):
+        return "off"
+    raise ValueError(f"invalid rlm_verify mode: {val!r} (use always|auto|off or bool)")
+
+
 if _HAS_HARBOR:
     class ZaiqAgentOptions(InstalledAgentOptions):  # type: ignore[misc,no-redef]
         """Harbor 0.32+ Pydantic options for ZaiQ + ZaiQ-RLM + Continual Harness evaluation trials."""
@@ -153,7 +168,7 @@ if _HAS_HARBOR:
         model: str = "qwen4-fable5-strata"
         api_key_env: str = "STRATA_API_KEY"
         rlm: bool = True
-        rlm_verify: bool = True
+        rlm_verify: bool | str = True
         max_iters: int = 12
         max_steps: int = 0
         max_tokens: int = 0
@@ -172,6 +187,7 @@ if _HAS_HARBOR:
             validate_local_bin_path(self.local_bin_path)
             validate_safe_path(self.harness_state_dir, field_name="harness_state_dir")
             validate_safe_path(self.store_dir, field_name="store_dir")
+            normalize_rlm_verify(self.rlm_verify)
 else:
     @dataclass
     class ZaiqAgentOptions(InstalledAgentOptions):  # type: ignore[no-redef]
@@ -182,7 +198,7 @@ else:
         model: str = "qwen4-fable5-strata"
         api_key_env: str = "STRATA_API_KEY"
         rlm: bool = True
-        rlm_verify: bool = True
+        rlm_verify: bool | str = True
         max_iters: int = 12
         max_steps: int = 0
         max_tokens: int = 0
@@ -201,6 +217,7 @@ else:
             validate_local_bin_path(self.local_bin_path)
             validate_safe_path(self.harness_state_dir, field_name="harness_state_dir")
             validate_safe_path(self.store_dir, field_name="store_dir")
+            normalize_rlm_verify(self.rlm_verify)
 
 
 def parse_trial_telemetry(log_text: str) -> dict[str, Any]:
@@ -231,6 +248,7 @@ def parse_trial_telemetry(log_text: str) -> dict[str, Any]:
         "iters": iters,
         "total_tokens": last_tok,
         "verify_rejects": len(_RE_VERIFY_FAIL.findall(log_text)),
+        "verify_auto_skips": len(_RE_VERIFY_AUTO_SKIP.findall(log_text)),
         "rlm_cells": len(_RE_RLM_CELL.findall(log_text)),
         "spawns": len(_RE_SPAWN.findall(log_text)),
     }
@@ -391,7 +409,13 @@ class ZaiqAgent(BaseInstalledAgent):
             argv.append("--harness-ro")
         if opt.rlm:
             argv.append("--rlm")
-            argv.append("--rlm-verify" if opt.rlm_verify else "--no-rlm-verify")
+            vm = normalize_rlm_verify(opt.rlm_verify)
+            if vm == "off":
+                argv.append("--no-rlm-verify")
+            elif vm == "auto":
+                argv.append("--rlm-verify=auto")
+            else:
+                argv.append("--rlm-verify")
         # End-of-options sentinel prevents leading-dash instructions from option injection.
         argv.append("--")
         argv.append(instruction)
@@ -483,7 +507,7 @@ class ZaiqAgent(BaseInstalledAgent):
         if rc_override is not None:
             tel["exit_code"] = rc_override
         tel["rlm"] = bool(self.options.rlm)
-        tel["rlm_verify"] = bool(self.options.rlm_verify)
+        tel["rlm_verify"] = normalize_rlm_verify(self.options.rlm_verify) if self.options.rlm else "off"
         tel["harness_ro"] = bool(self.options.harness_ro)
         tel["harness_state_loaded"] = bool(self._remote_harness_state_dir)
         if tel["total_tokens"] > 0:

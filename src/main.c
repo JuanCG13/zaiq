@@ -417,6 +417,39 @@ static bool valid_effort(const char *s) {
            strcmp(s, "xhigh") == 0 || strcmp(s, "max") == 0;
 }
 
+typedef enum {
+    RLM_VERIFY_MODE_OFF = 0,
+    RLM_VERIFY_MODE_ALWAYS = 1,
+    RLM_VERIFY_MODE_AUTO = 2
+} RlmVerifyMode;
+
+static const char *rlm_verify_mode_str(RlmVerifyMode m) {
+    switch (m) {
+        case RLM_VERIFY_MODE_ALWAYS: return "always";
+        case RLM_VERIFY_MODE_AUTO:   return "auto";
+        default:                     return "off";
+    }
+}
+
+static bool parse_rlm_verify_mode(const char *s, RlmVerifyMode *out) {
+    if (!s || !out) return false;
+    if (strcasecmp(s, "always") == 0 || strcasecmp(s, "on") == 0 ||
+        strcasecmp(s, "true") == 0 || strcmp(s, "1") == 0) {
+        *out = RLM_VERIFY_MODE_ALWAYS;
+        return true;
+    }
+    if (strcasecmp(s, "auto") == 0 || strcasecmp(s, "adaptive") == 0) {
+        *out = RLM_VERIFY_MODE_AUTO;
+        return true;
+    }
+    if (strcasecmp(s, "off") == 0 || strcasecmp(s, "none") == 0 ||
+        strcasecmp(s, "false") == 0 || strcmp(s, "0") == 0) {
+        *out = RLM_VERIFY_MODE_OFF;
+        return true;
+    }
+    return false;
+}
+
 typedef struct {
     ProviderKind provider;
     bool         provider_explicit;
@@ -455,7 +488,7 @@ typedef struct {
     bool         verbose;
     bool         read_only;
     bool         rlm_mode;
-    bool         rlm_verify;
+    RlmVerifyMode rlm_verify_mode;
     bool         rlm_verify_explicit;
     bool         harness_ro;
 } CliOpts;
@@ -485,6 +518,10 @@ typedef struct {
     uint64_t     total_in_tok;
     uint64_t     total_out_tok;
     uint32_t     goal_iters;
+    uint32_t     goal_steps;
+    uint32_t     goal_rlm_calls;
+    uint32_t     goal_mut_tools;
+    uint32_t     goal_tool_errs;
     uint64_t     goal_t0_ns;
     bool         wall_warn_65;
     bool         wall_warn_85;
@@ -498,7 +535,7 @@ typedef struct {
     OddEngine      odd;
     RlmSession     rlm;
     bool           rlm_mode;
-    bool           rlm_verify;
+    RlmVerifyMode  rlm_verify_mode;
     bool           harness_ro;
 } RuntimeState;
 
@@ -836,7 +873,7 @@ static void print_usage(void) {
         "  --max-retries <N>       Retries on 429/5xx/transient errors (default: 4)\n"
         "  --verify-cmd <cmd>      Must exit 0 before goal_done is accepted\n"
         "  --rlm                   Enable persistent Python RLM workbench (rlm_exec + rlm.spawn/map)\n"
-        "  --rlm-verify            Require blind --ro verifier pass before goal_done/FINAL (default with --rlm)\n"
+        "  --rlm-verify [mode]     Blind --ro verifier mode: always|auto|off (bare flag = always; auto skips trivial <=5-step runs)\n"
         "  --no-rlm-verify         Disable automatic blind --ro verifier in --rlm goal runs\n"
         "  --harness-ro            Freeze ~/.zaiq/harness_state read-only (anti-leakage; env: ZAIQ_HARNESS_RO=1)\n"
         "  --timeout <sec>         HTTP timeout (120s); agy idle (0=off in chat, 600s in goal/-p)\n"
@@ -863,7 +900,9 @@ static bool rt_open(RuntimeState *rt, const CliOpts *opts) {
     char py_probe[4096];
     bool has_py3 = core_resolve_exec("python3", py_probe, sizeof(py_probe));
     rt->rlm_mode = opts->rlm_mode && !opts->read_only && has_py3;
-    rt->rlm_verify = opts->rlm_verify_explicit ? opts->rlm_verify : (opts->rlm_mode && !opts->read_only);
+    rt->rlm_verify_mode = opts->rlm_verify_explicit
+        ? opts->rlm_verify_mode
+        : ((opts->rlm_mode && !opts->read_only) ? RLM_VERIFY_MODE_ALWAYS : RLM_VERIFY_MODE_OFF);
     rt->harness_ro = refine_is_frozen(opts->harness_ro, opts->read_only);
     rt->provider = opts->provider;
     if (opts->url && opts->url[0]) {
@@ -2482,6 +2521,7 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             outcome = PROMPT_BUDGET;
             break;
         }
+        if (goal_mode) rt->goal_steps++;
 
         bool force_final_text = (!goal_mode && opts->max_steps > 0 && step + 1 == opts->max_steps && step > 0);
         if (force_final_text) {
@@ -3197,6 +3237,11 @@ static PromptOutcome run_agent_prompt_ex(RuntimeState *rt, const CliOpts *opts,
             ui_tool_detail(&rt->ui, tname, tout.data ? tout.data : "", is_err);
             snprintf(last_tool, sizeof(last_tool), "%s%s%s", tname, preview[0] ? " " : "", preview);
             turn_tool_count++;
+            if (goal_mode) {
+                if (strcmp(tname, "rlm_exec") == 0) rt->goal_rlm_calls++;
+                if (tools_is_mutating(tname)) rt->goal_mut_tools++;
+                if (is_err) rt->goal_tool_errs++;
+            }
             /* S33-B2: Any mutating tool execution invalidates prior ODD verification! */
             if (!is_err && tools_is_mutating(tname) && rt->odd.verified) {
                 rt->odd.verified = false;
@@ -3442,11 +3487,16 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
         return 2;
     }
 
+    rt->goal_steps = 0;
+    rt->goal_rlm_calls = 0;
+    rt->goal_mut_tools = 0;
+    rt->goal_tool_errs = 0;
     rt->goal_t0_ns = now_mono_ns();
     rt->wall_warn_65 = false;
     rt->wall_warn_85 = false;
-    fprintf(stderr, "[zaiq goal] start max_iters=%d max_tokens=%llu max_wall=%d verify=%s odd=%s\n",
+    fprintf(stderr, "[zaiq goal] start max_iters=%d max_tokens=%llu max_wall=%d rlm_verify=%s verify=%s odd=%s\n",
             opts->max_iters, (unsigned long long)opts->max_tokens, opts->max_wall_sec,
+            rlm_verify_mode_str(rt->rlm_verify_mode),
             opts->verify_cmd ? opts->verify_cmd : "-",
             rt->odd_buf[0] ? rt->odd_buf : "-");
 
@@ -3566,9 +3616,28 @@ static int run_goal_loop(RuntimeState *rt, const CliOpts *opts, const char *obje
                 }
                 buf_free(&ov_out);
             }
-            /* Blind --ro RLM verifier gate when --rlm-verify is active (S49, fail-closed at max depth). */
+            /* Blind --ro RLM verifier gate when --rlm-verify (always|auto) is active (S49/S51, fail-closed at max depth). */
             bool goal_verified = true;
-            if (!opts->read_only && rt->rlm_verify) {
+            bool run_blind_v = false;
+            if (!opts->read_only && rt->rlm_verify_mode == RLM_VERIFY_MODE_ALWAYS) {
+                run_blind_v = true;
+            } else if (!opts->read_only && rt->rlm_verify_mode == RLM_VERIFY_MODE_AUTO) {
+                bool multi_iter = (done_iters > 1u) || (opts->resume && rt->goal_iters > 1u);
+                bool complex_or_suspicious = (rt->goal_rlm_calls > 0u ||
+                                              rt->goal_steps >= 6u ||
+                                              rt->goal_mut_tools >= 3u ||
+                                              rt->goal_mut_tools == 0u ||
+                                              rt->goal_tool_errs > 0u ||
+                                              multi_iter);
+                if (complex_or_suspicious) {
+                    run_blind_v = true;
+                } else {
+                    fprintf(stderr,
+                            "[zaiq goal] RLM verifier auto-skipped (fast deterministic task: steps=%u mut=%u rlm=%u err=%u)\n",
+                            rt->goal_steps, rt->goal_mut_tools, rt->goal_rlm_calls, rt->goal_tool_errs);
+                }
+            }
+            if (run_blind_v) {
                 Buf rv_out;
                 buf_init(&rv_out);
                 fprintf(stderr, "[zaiq goal] RLM verifier gate — running blind --ro verifier\n");
@@ -3752,8 +3821,33 @@ static bool parse_common_opt(int argc, char **argv, int *i, CliOpts *opts) {
     if (strcmp(a, "--timeout") == 0 && *i + 1 < argc)    { opts->timeout_sec = atoi(argv[++(*i)]); opts->timeout_explicit = true; return true; }
     if (strcmp(a, "--ro") == 0 || strcmp(a, "--read-only") == 0) { opts->read_only = true; return true; }
     if (strcmp(a, "--rlm") == 0)                         { opts->rlm_mode = true; return true; }
-    if (strcmp(a, "--rlm-verify") == 0)                  { opts->rlm_verify = true; opts->rlm_verify_explicit = true; return true; }
-    if (strcmp(a, "--no-rlm-verify") == 0)               { opts->rlm_verify = false; opts->rlm_verify_explicit = true; return true; }
+    if (strcmp(a, "--rlm-verify") == 0) {
+        opts->rlm_verify_mode = RLM_VERIFY_MODE_ALWAYS;
+        opts->rlm_verify_explicit = true;
+        if (*i + 1 < argc) {
+            RlmVerifyMode pm;
+            if (parse_rlm_verify_mode(argv[*i + 1], &pm)) {
+                opts->rlm_verify_mode = pm;
+                (*i)++;
+            }
+        }
+        return true;
+    }
+    if (strncmp(a, "--rlm-verify=", 13u) == 0) {
+        RlmVerifyMode pm;
+        if (!parse_rlm_verify_mode(a + 13, &pm)) {
+            fprintf(stderr, "error: invalid --rlm-verify mode '%s' (use always|auto|off)\n", a + 13);
+            exit(2);
+        }
+        opts->rlm_verify_mode = pm;
+        opts->rlm_verify_explicit = true;
+        return true;
+    }
+    if (strcmp(a, "--no-rlm-verify") == 0) {
+        opts->rlm_verify_mode = RLM_VERIFY_MODE_OFF;
+        opts->rlm_verify_explicit = true;
+        return true;
+    }
     if (strcmp(a, "--harness-ro") == 0)                  { opts->harness_ro = true; return true; }
     if (strcmp(a, "--resume") == 0)                      { opts->resume = true; return true; }
     if (strcmp(a, "--thinking") == 0)                    { opts->thinking = true; return true; }
@@ -4835,7 +4929,7 @@ static int cmd_chat(int argc, char **argv) {
                              rt.rlm_mode ? "on" : "off",
                              rlm_is_alive(&rt.rlm) ? "alive" : "idle",
                              rt.rlm.cells_run, rt.rlm.spawns_run,
-                             rt.rlm_verify ? "on" : "off",
+                             rlm_verify_mode_str(rt.rlm_verify_mode),
                              rt.rlm.last_vars[0] ? " · vars: " : "",
                              rt.rlm.last_vars);
                     ui_info(&rt.ui, rmsg);
@@ -4855,11 +4949,36 @@ static int cmd_chat(int argc, char **argv) {
                     ui_info(&rt.ui, "RLM Python REPL worker reset");
                 } else if (strcmp(arg, "vars") == 0) {
                     ui_info(&rt.ui, rt.rlm.last_vars[0] ? rt.rlm.last_vars : "(no live RLM variables yet)");
-                } else if (strcmp(arg, "verify") == 0) {
-                    rt.rlm_verify = !rt.rlm_verify;
-                    ui_info(&rt.ui, rt.rlm_verify ? "RLM blind --ro verifier = on" : "RLM blind --ro verifier = off");
+                } else if (strcmp(arg, "verify") == 0 || strncmp(arg, "verify ", 7u) == 0 || strncmp(arg, "verify\t", 7u) == 0) {
+                    const char *vm = (arg[6] == ' ' || arg[6] == '\t') ? (arg + 7) : "";
+                    while (*vm == ' ' || *vm == '\t') vm++;
+                    char vbuf[32];
+                    size_t vlen = strlen(vm);
+                    while (vlen > 0 && (vm[vlen - 1] == ' ' || vm[vlen - 1] == '\t')) vlen--;
+                    if (vlen > 0) {
+                        if (vlen >= sizeof(vbuf)) vlen = sizeof(vbuf) - 1;
+                        memcpy(vbuf, vm, vlen);
+                        vbuf[vlen] = '\0';
+                        RlmVerifyMode pm;
+                        if (parse_rlm_verify_mode(vbuf, &pm)) {
+                            rt.rlm_verify_mode = pm;
+                        } else {
+                            ui_err(&rt.ui, "usage: /rlm verify [always|auto|off]");
+                            continue;
+                        }
+                    } else {
+                        rt.rlm_verify_mode = (rt.rlm_verify_mode == RLM_VERIFY_MODE_OFF)
+                            ? RLM_VERIFY_MODE_AUTO
+                            : ((rt.rlm_verify_mode == RLM_VERIFY_MODE_AUTO)
+                               ? RLM_VERIFY_MODE_ALWAYS
+                               : RLM_VERIFY_MODE_OFF);
+                    }
+                    char vmsg[64];
+                    snprintf(vmsg, sizeof(vmsg), "RLM blind --ro verifier = %s",
+                             rlm_verify_mode_str(rt.rlm_verify_mode));
+                    ui_info(&rt.ui, vmsg);
                 } else {
-                    ui_info(&rt.ui, "usage: /rlm [status|on|off|vars|reset|verify]");
+                    ui_info(&rt.ui, "usage: /rlm [status|on|off|vars|reset|verify [always|auto|off]]");
                 }
                 continue;
             }
@@ -7975,7 +8094,13 @@ static bool eval_run_suite_internal(const char *self_exe, const char *suite_path
         argv_z[na++] = (char *)"--timeout";   argv_z[na++] = to_s;
         if (opts->rlm_mode) argv_z[na++] = (char *)"--rlm";
         if (opts->rlm_verify_explicit) {
-            argv_z[na++] = (char *)(opts->rlm_verify ? "--rlm-verify" : "--no-rlm-verify");
+            if (opts->rlm_verify_mode == RLM_VERIFY_MODE_OFF) {
+                argv_z[na++] = (char *)"--no-rlm-verify";
+            } else if (opts->rlm_verify_mode == RLM_VERIFY_MODE_AUTO) {
+                argv_z[na++] = (char *)"--rlm-verify=auto";
+            } else {
+                argv_z[na++] = (char *)"--rlm-verify";
+            }
         } else if (opts->rlm_mode) {
             argv_z[na++] = (char *)"--rlm-verify";
         }
@@ -8034,7 +8159,7 @@ static bool eval_run_suite_internal(const char *self_exe, const char *suite_path
 static int cmd_eval(int argc, char **argv, const char *self_exe) {
     if (argc < 1 || strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
         puts("usage:\n"
-             "  zaiq eval --suite <suite.json> [--rlm] [--rlm-verify|--no-rlm-verify] [--provider P --model M --url U --key-env E] [--out <report.json>] [--no-harness-ro]\n"
+             "  zaiq eval --suite <suite.json> [--rlm] [--rlm-verify[=always|auto|off]|--no-rlm-verify] [--provider P --model M --url U --key-env E] [--out <report.json>] [--no-harness-ro]\n"
              "  zaiq eval compare <reportA.json> <reportB.json>");
         return argc < 1 ? 2 : 0;
     }
@@ -8085,9 +8210,15 @@ static int cmd_eval(int argc, char **argv, const char *self_exe) {
     if (refine_is_frozen(opts.harness_ro, opts.read_only)) freeze_harness = true;
 
     char mode[64];
+    const char *vtag = "";
+    RlmVerifyMode eff_vm = opts.rlm_verify_explicit
+        ? opts.rlm_verify_mode
+        : (opts.rlm_mode ? RLM_VERIFY_MODE_ALWAYS : RLM_VERIFY_MODE_OFF);
+    if (eff_vm == RLM_VERIFY_MODE_ALWAYS) vtag = "+verify";
+    else if (eff_vm == RLM_VERIFY_MODE_AUTO) vtag = "+vauto";
     snprintf(mode, sizeof(mode), "%s%s%s",
              opts.rlm_mode ? "rlm" : "base",
-             (opts.rlm_mode && (!opts.rlm_verify_explicit || opts.rlm_verify)) ? "+verify" : "",
+             vtag,
              freeze_harness ? "+ro" : "");
 
     RefineEvalReport rep;
